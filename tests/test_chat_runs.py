@@ -38,7 +38,7 @@ def _sse_chunk(
         payload["usage"] = usage
     if prompt_progress is not None:
         payload["prompt_progress"] = prompt_progress
-    return f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
 
 def _parse_sse_events(raw_text: str) -> list[tuple[int, str, dict]]:
@@ -506,3 +506,91 @@ def test_proxy_forwards_mcp_session_for_chat_run_start_only_with_cookie(monkeypa
     )
     assert r2.status_code == 200
     assert config.INTERNAL_MCP_SESSION_HEADER not in captured[-1]["headers"]
+
+
+def test_mcp_discovery_split_utf8_and_partial_persist_on_round2_error(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-mcp-utf8", "name": "Existing"})
+
+        async def fake_list_tools(self, **_kw):
+            return [
+                {
+                    "name": "search",
+                    "description": "Search docs",
+                    "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                }
+            ]
+
+        async def fake_call_tool(self, name, args, **_kw):
+            return {"content": [{"type": "text", "text": f"Found {args.get('q')}"}], "isError": False}
+
+        monkeypatch.setattr("grimoire.chat_mcp.ServerMcpClient.list_tools", fake_list_tools)
+        monkeypatch.setattr("grimoire.chat_mcp.ServerMcpClient.call_tool", fake_call_tool)
+
+        korean_sse = _sse_chunk({"content": "안녕하세요"}, finish_reason=None)
+        # Split directly inside the first 3-byte UTF-8 Korean character.
+        split_at = korean_sse.index("안".encode("utf-8")) + 1
+
+        def make_stream(idx, _payload, _kwargs):
+            if idx == 0:
+                async def gen0():
+                    yield korean_sse[:split_at]
+                    yield korean_sse[split_at:]
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_mcp_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "mcp__exa__search",
+                                        "arguments": json.dumps({"q": "layers"}),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+
+                return 200, gen0()
+
+            async def gen1():
+                yield _sse_chunk({"content": "Partial round 2"})
+                raise RuntimeError("Upstream connection reset")
+
+            return 200, gen1()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="search layers",
+            model="test-model",
+            mcp_servers=[McpServerConfig(id="exa", name="Exa", url="https://mcp.exa.ai/mcp")],
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "error"
+        assert "Upstream connection reset" in (run.error or "")
+        assert run.final_node is not None
+        assert "안녕하세요" in run.final_node["content"]
+        assert "\ufffd" not in run.final_node["content"]
+        assert "Partial round 2" in run.final_node["content"]
+
+        # Verify SQLite persisted Round 1 assistant + tool result + Round 2 partial output!
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        roles = [m["role"] for m in saved["messages"]]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        assert saved["messages"][1]["content"] == "안녕하세요"
+        assert "Found layers" in saved["messages"][2]["content"]
+        assert saved["messages"][3]["content"] == "Partial round 2"
+
+    asyncio.run(scenario())

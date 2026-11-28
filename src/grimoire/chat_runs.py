@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import copy
 import json
 import logging
@@ -1287,10 +1288,12 @@ class ChatRun:
 # ============================================================================
 
 
-async def _run_cancellable(run: ChatRun, coro) -> Any:
+async def _run_cancellable(run: ChatRun, awaitable) -> Any:
     if run.stop_requested:
+        if asyncio.iscoroutine(awaitable):
+            awaitable.close()
         raise asyncio.CancelledError()
-    task = asyncio.create_task(coro)
+    task = asyncio.ensure_future(awaitable)
     run._active_step_task = task
     try:
         return await task
@@ -1394,17 +1397,29 @@ async def _stream_completion_inprocess(
                 raise ChatHttpError(status_code, err_text)
 
             processor = _ChatSseProcessor()
+            decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            done_seen = False
             async for chunk in body_iter:
                 if run.stop_requested:
                     raise asyncio.CancelledError()
-                text = chunk if isinstance(chunk, str) else bytes(chunk).decode("utf-8", errors="replace")
-                if processor.feed_text(
+                text = chunk if isinstance(chunk, str) else decoder.decode(bytes(chunk), final=False)
+                if text and processor.feed_text(
                     text,
                     on_prefill=on_prefill,
                     on_reasoning=on_reasoning,
                     on_content=on_content,
                 ):
+                    done_seen = True
                     break
+            if not done_seen:
+                trailing = decoder.decode(b"", final=True)
+                if trailing:
+                    processor.feed_text(
+                        trailing,
+                        on_prefill=on_prefill,
+                        on_reasoning=on_reasoning,
+                        on_content=on_content,
+                    )
             processor.finish(
                 on_prefill=on_prefill,
                 on_reasoning=on_reasoning,
@@ -1774,13 +1789,13 @@ class ChatRunManager:
             tools = await client.list_tools(timeout_s=MCP_DISCOVERY_TIMEOUT_S)
             return order, srv, client, tools
 
-        results = await _run_cancellable(
-            run,
-            asyncio.gather(
+        async def _discover_all():
+            return await asyncio.gather(
                 *(_discover(idx, srv, cl) for idx, (srv, cl) in enumerate(clients)),
                 return_exceptions=True,
-            ),
-        )
+            )
+
+        results = await _run_cancellable(run, _discover_all())
 
         used_names = {TOOL_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME}
         mcp_tools: list[dict[str, Any]] = []
@@ -2154,7 +2169,22 @@ class ChatRunManager:
                             last_observed_tokens = None
                             run.apply_delta({"compacting": False})
                             continue
-                    raise
+                    if round_reasoning.strip():
+                        reasoning_parts.append(round_reasoning)
+                        _push_reasoning_segment(segments, round_reasoning)
+                    if round_content.strip():
+                        content_parts.append(round_content)
+                        _push_text_segment(segments, round_content)
+                    if round_reasoning or round_content:
+                        rounds.append({
+                            "content": round_content,
+                            "reasoning": round_reasoning,
+                            "toolCalls": [],
+                            "timings": None,
+                        })
+                    finish_error = str(exc.detail if isinstance(exc, HTTPException) else exc)
+                    summary = None
+                    break
 
             if summary is None:
                 break
@@ -2617,6 +2647,13 @@ class ChatRunManager:
                 "streaming": False,
                 "error": str(err_msg),
             }
+            if (
+                final_node.get("content")
+                or final_node.get("reasoningContent")
+                or final_node.get("toolCalls")
+                or final_node.get("images")
+            ):
+                self._persist_rounds(run, {"rounds": [], "timings": None}, final_node)
             run.final_node = final_node
             run.status = "error"
             run.error = str(err_msg)
