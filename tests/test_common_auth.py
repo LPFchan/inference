@@ -134,6 +134,9 @@ def test_login_route_returns_to_chat_root():
         lambda req: proxy_app.auth_tokens(req),
         lambda req: proxy_app.auth_token_mode(req),
         lambda req: proxy_app.auth_token_delete(req, "token-id"),
+        lambda req: proxy_app.auth_fleet_agents_md(req),
+        lambda req: proxy_app.auth_fleet_skills(req),
+        lambda req: proxy_app.auth_fleet_skill_files(req),
     ],
 )
 def test_token_management_rejects_explicit_credentials_with_cookie(operation):
@@ -141,6 +144,54 @@ def test_token_management_rejects_explicit_credentials_with_cookie(operation):
     with pytest.raises(HTTPException) as caught:
         asyncio.run(operation(req))
     assert caught.value.status_code == 401
+
+
+def test_fleet_proxy_routes_forward_cookie_and_query_params(monkeypatch):
+    seen = []
+
+    async def handler(upstream):
+        seen.append((upstream.method, str(upstream.url), dict(upstream.headers)))
+        if upstream.url.path == "/api/whoami":
+            return httpx.Response(200, json={"sub": "7", "role": "user", "services": ["chat"]})
+        return httpx.Response(
+            200,
+            json={"ok": True, "path": upstream.url.path},
+            headers={"cache-control": "no-store"},
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(auth, "get_proxy_client", lambda: client)
+    monkeypatch.setattr(proxy_app, "get_proxy_client", lambda: client)
+
+    def req_with_query(path: str, query: str = ""):
+        return Request({
+            "type": "http",
+            "method": "GET",
+            "path": path,
+            "query_string": query.encode(),
+            "headers": [(b"cookie", b"lp_auth=browser-secret")],
+        })
+
+    r1 = asyncio.run(proxy_app.auth_fleet_agents_md(req_with_query("/auth/fleet/agents-md")))
+    r2 = asyncio.run(proxy_app.auth_fleet_skills(req_with_query("/auth/fleet/skills")))
+    r3 = asyncio.run(
+        proxy_app.auth_fleet_skill_files(
+            req_with_query("/auth/fleet/skills/files", "folder=fleet&path=references%2Fmachines.md")
+        )
+    )
+    asyncio.run(client.aclose())
+
+    assert r1.status_code == 200
+    assert r1.headers.get("cache-control") == "no-store"
+    assert r2.status_code == 200
+    assert r3.status_code == 200
+
+    proxied = [url for _m, url, _h in seen if "/api/fleet/" in url]
+    assert proxied == [
+        f"{config.AUTH_ORIGIN}/api/fleet/agents-md",
+        f"{config.AUTH_ORIGIN}/api/fleet/skills/mine",
+        f"{config.AUTH_ORIGIN}/api/fleet/skills/files?folder=fleet&path=references%2Fmachines.md",
+    ]
 
 
 def test_token_management_requires_chat_visibility(monkeypatch):

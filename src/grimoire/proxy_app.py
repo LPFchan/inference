@@ -416,6 +416,8 @@ async def _auth_management(request: Request, method: str, path: str) -> Response
     response_headers = {}
     if upstream.headers.get("content-type"):
         response_headers["content-type"] = upstream.headers["content-type"]
+    if upstream.headers.get("cache-control"):
+        response_headers["cache-control"] = upstream.headers["cache-control"]
     return Response(upstream.content, status_code=upstream.status_code, headers=response_headers)
 
 
@@ -441,6 +443,21 @@ async def auth_me(request: Request):
 @app.get("/auth/services")
 async def auth_services(request: Request):
     return await _auth_management(request, "GET", "/api/services")
+
+
+@app.get("/auth/fleet/agents-md")
+async def auth_fleet_agents_md(request: Request):
+    return await _auth_management(request, "GET", "/api/fleet/agents-md")
+
+
+@app.get("/auth/fleet/skills")
+async def auth_fleet_skills(request: Request):
+    return await _auth_management(request, "GET", "/api/fleet/skills/mine")
+
+
+@app.get("/auth/fleet/skills/files")
+async def auth_fleet_skill_files(request: Request):
+    return await _auth_management(request, "GET", "/api/fleet/skills/files")
 
 
 @app.api_route("/auth/tokens", methods=["GET", "POST"])
