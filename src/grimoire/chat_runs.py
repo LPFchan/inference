@@ -21,6 +21,8 @@ import json
 import logging
 import re
 import time
+import unicodedata
+import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -84,6 +86,37 @@ RUN_RETENTION_S = 600.0
 MAX_RETAINED_FINISHED_RUNS = 50
 
 WEB_FETCH_TOOL_NAME = "web_fetch"
+FLEET_READ_SKILL_TOOL_NAME = "fleet_read_skill"
+_MAX_LISTED_EXTRA_SKILL_FILES = 50
+
+FLEET_READ_SKILL_TOOL_DEFINITION: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": FLEET_READ_SKILL_TOOL_NAME,
+        "description": (
+            "Read the full SKILL.md instructions or a reference file (such as references/machines.md) "
+            "for an installed Fleet skill by name."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The exact name of the Fleet skill to read.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": (
+                        "Optional relative file path inside the skill folder (defaults to SKILL.md). "
+                        "Use this to read reference docs listed by the skill."
+                    ),
+                },
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+    },
+}
 WEB_FETCH_TOOL_DEFINITION: dict[str, Any] = {
     "type": "function",
     "function": {
@@ -161,9 +194,32 @@ def infer_model_vendor(model_id: str) -> str:
     return "lost.plus"
 
 
-def assemble_system_prompt(model_id: str, local_date: str, user_instructions: str) -> str:
+def assemble_system_prompt(
+    model_id: str,
+    local_date: str,
+    user_instructions: str,
+    fleet: dict[str, Any] | None = None,
+) -> str:
     vendor = infer_model_vendor(model_id)
     prompt = f"You are {model_id}, a large language model from {vendor}. Today's date is {local_date}."
+    if isinstance(fleet, dict) and fleet.get("enabled"):
+        md = str(fleet.get("agentsMd") or "").strip()
+        if md:
+            prompt += f"\n\n## Fleet Instructions (AGENTS.md)\n\n{md}"
+        skills = fleet.get("skills")
+        if isinstance(skills, list) and skills:
+            prompt += (
+                "\n\n## Available Fleet Skills\n"
+                "When a task matches a skill below, call `fleet_read_skill` with its name "
+                "to load the full instructions before proceeding:\n"
+            )
+            lines = []
+            for sk in skills:
+                if not isinstance(sk, dict) or not isinstance(sk.get("name"), str):
+                    continue
+                desc = str(sk.get("description") or "").strip()
+                lines.append(f"- {sk['name']}: {desc}" if desc else f"- {sk['name']}")
+            prompt += "\n".join(lines)
     user = (user_instructions or "").strip()
     if user:
         prompt += f"\n\n## User Instructions\n\n{user}"
@@ -1085,6 +1141,7 @@ class ChatRun:
     reasoning_effort: str | None = None
     mcp_servers: list[McpServerConfig] = field(default_factory=list)
     mcp_session: str = ""
+    fleet: dict[str, Any] | None = None
 
     status: str = "running"  # running | completed | stopped | error
     stream_closed: bool = False
@@ -1340,6 +1397,138 @@ async def _execute_web_fetch_tool(args: dict[str, Any]) -> tuple[str, str | None
     if truncated:
         text = f"{text}\n\n[truncated at {max_chars} characters]"
     return text, None
+
+
+def _normalize_skill_relative_path(raw: Any) -> str | None:
+    if raw is None:
+        return "SKILL.md"
+    if not isinstance(raw, str):
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return "SKILL.md"
+    while trimmed.startswith("./"):
+        trimmed = trimmed[2:]
+    trimmed = trimmed.rstrip("/")
+    if not trimmed:
+        return "SKILL.md"
+    if trimmed.startswith("/") or any(ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in trimmed):
+        return None
+    segments = trimmed.split("/")
+    if any(not seg or seg in (".", "..") for seg in segments):
+        return None
+    return "/".join(segments)
+
+
+def _skill_source_params(entry: dict[str, Any]) -> dict[str, str]:
+    if entry.get("sourceKind") == "install" and isinstance(entry.get("installId"), str) and entry["installId"]:
+        return {"install": entry["installId"]}
+    folder = entry.get("folder") or entry.get("name") or ""
+    return {"folder": str(folder)}
+
+
+async def _execute_fleet_read_skill_tool(run: ChatRun, args: dict[str, Any]) -> str:
+    from grimoire.proxy.client import get_proxy_client
+
+    raw_name = str(args.get("name") or "").strip() if isinstance(args.get("name"), str) else ""
+    if not raw_name:
+        raise ValueError("Missing required argument `name`.")
+
+    skills = (run.fleet or {}).get("skills") if isinstance(run.fleet, dict) else None
+    entry: dict[str, Any] | None = None
+    if isinstance(skills, list):
+        folded = unicodedata.normalize("NFC", raw_name).lower()
+        for item in skills:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                continue
+            if item["name"] == raw_name or unicodedata.normalize("NFC", item["name"]).lower() == folded:
+                entry = item
+                break
+    if entry is None:
+        raise ValueError(f"fleet skill `{raw_name}` not found")
+
+    normalized_path = _normalize_skill_relative_path(args.get("path"))
+    if not normalized_path:
+        raise ValueError(f"invalid file path for fleet skill `{entry['name']}`")
+
+    if not run.mcp_session:
+        raise RuntimeError("Browser session required to read Fleet skill files")
+
+    headers = {"Cookie": f"{config.AUTH_COOKIE_NAME}={run.mcp_session}"}
+    base_params = _skill_source_params(entry)
+    client = get_proxy_client()
+    files_url = f"{config.AUTH_ORIGIN}/api/fleet/skills/files"
+
+    async def _list_files() -> list[str] | None:
+        try:
+            resp = await client.get(files_url, headers=headers, params=base_params, timeout=config.AUTH_TIMEOUT_S)
+            if resp.status_code != 200:
+                return None
+            body = resp.json()
+            raw_files = body.get("files") if isinstance(body, dict) else None
+            if not isinstance(raw_files, list):
+                return None
+            return [
+                item["path"]
+                for item in raw_files
+                if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"].strip()
+            ]
+        except Exception:
+            return None
+
+    file_params = {**base_params, "path": normalized_path}
+    if normalized_path == "SKILL.md":
+        file_resp, extra_files = await asyncio.gather(
+            client.get(files_url, headers=headers, params=file_params, timeout=config.AUTH_TIMEOUT_S),
+            _list_files(),
+        )
+        if file_resp.status_code == 404:
+            raise ValueError(f"fleet skill `{entry['name']}` not found")
+        if file_resp.status_code != 200:
+            raise RuntimeError(file_resp.text.strip() or f"HTTP {file_resp.status_code}")
+        body = file_resp.json()
+        text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(text, str):
+            raise RuntimeError(f"fleet skill `{entry['name']}` SKILL.md is not UTF-8 text")
+        siblings = [p for p in (extra_files or []) if p != "SKILL.md"]
+        if not siblings:
+            return text
+        listed = siblings[:_MAX_LISTED_EXTRA_SKILL_FILES]
+        lines = [f"- {p}" for p in listed]
+        if len(siblings) > _MAX_LISTED_EXTRA_SKILL_FILES:
+            lines.append(f"- ... ({len(siblings) - _MAX_LISTED_EXTRA_SKILL_FILES} more files)")
+        return (
+            f"{text}\n\n---\nAdditional files in skill `{entry['name']}` "
+            f"(pass `path` to `fleet_read_skill` to read):\n" + "\n".join(lines)
+        )
+
+    file_resp = await client.get(files_url, headers=headers, params=file_params, timeout=config.AUTH_TIMEOUT_S)
+    if file_resp.status_code == 404:
+        all_files = await _list_files()
+        if all_files:
+            prefix = f"{normalized_path}/"
+            under_dir = [p for p in all_files if p.startswith(prefix)]
+            if under_dir:
+                listed = under_dir[:_MAX_LISTED_EXTRA_SKILL_FILES]
+                return (
+                    f"Files in `{entry['name']}/{normalized_path}/` "
+                    f"(pass `path` to `fleet_read_skill` to read):\n"
+                    + "\n".join(f"- {p}" for p in listed)
+                )
+            avail = ", ".join(all_files[:_MAX_LISTED_EXTRA_SKILL_FILES])
+            raise ValueError(
+                f"file `{normalized_path}` not found in fleet skill `{entry['name']}` (available: {avail})"
+            )
+        raise ValueError(f"file `{normalized_path}` not found in fleet skill `{entry['name']}`")
+    if file_resp.status_code != 200:
+        raise RuntimeError(file_resp.text.strip() or f"HTTP {file_resp.status_code}")
+    body = file_resp.json()
+    text = body.get("text") if isinstance(body, dict) else None
+    if not isinstance(text, str):
+        raise RuntimeError(
+            f"file `{normalized_path}` in fleet skill `{entry['name']}` is binary and cannot be read as UTF-8 text"
+        )
+    return text
 
 
 async def _stream_completion_inprocess(
@@ -1659,6 +1848,7 @@ class ChatRunManager:
         local_date: str | None = None,
         mcp_servers: list[McpServerConfig] | None = None,
         mcp_session: str = "",
+        fleet: dict[str, Any] | None = None,
     ) -> tuple[ChatRun, dict[str, Any], dict[str, Any]]:
         from grimoire.entrypoint import history_store
 
@@ -1742,6 +1932,7 @@ class ChatRunManager:
             reasoning_effort=reasoning_effort,
             mcp_servers=filtered_servers,
             mcp_session=mcp_session,
+            fleet=fleet if isinstance(fleet, dict) else None,
             title=expected_title,
         )
         self._runs[run.run_id] = run
@@ -1797,7 +1988,7 @@ class ChatRunManager:
 
         results = await _run_cancellable(run, _discover_all())
 
-        used_names = {TOOL_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME}
+        used_names = {TOOL_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME, FLEET_READ_SKILL_TOOL_NAME}
         mcp_tools: list[dict[str, Any]] = []
         routes: dict[str, dict[str, Any]] = {}
         all_ok = True
@@ -1847,7 +2038,9 @@ class ChatRunManager:
         messages, image_registry, active_compaction, active_start_idx = build_completion_context(path)
         persisted_compaction: dict[str, Any] | None = None
 
-        assembled_sys = assemble_system_prompt(run.model, run.local_date, run.system_prompt)
+        assembled_sys = assemble_system_prompt(
+            run.model, run.local_date, run.system_prompt, run.fleet
+        )
         explicit_sys: str | None = None
         if path and path[0].get("role") == "system":
             sys_msgs, _ = build_completion_messages_from_index([path[0]], 0)
@@ -1860,7 +2053,16 @@ class ChatRunManager:
         mcp_tools, routes = ([], {}) if image_gen else await self._gather_mcp_tools(run)
         loaded_mcp_tools = extract_unlocked_tool_names_from_history(path)
         context_length = None if image_gen else resolve_model_context_length(run.model)
-        direct_tools = [] if image_gen else [WEB_FETCH_TOOL_DEFINITION]
+        direct_tools: list[dict[str, Any]] = []
+        if not image_gen:
+            direct_tools.append(WEB_FETCH_TOOL_DEFINITION)
+            if (
+                isinstance(run.fleet, dict)
+                and run.fleet.get("enabled")
+                and isinstance(run.fleet.get("skills"), list)
+                and len(run.fleet["skills"]) > 0
+            ):
+                direct_tools.append(FLEET_READ_SKILL_TOOL_DEFINITION)
 
         active_node_tokens = [
             estimate_messages_tokens(build_completion_messages_from_index([node], 0)[0])
@@ -2248,14 +2450,23 @@ class ChatRunManager:
 
                 is_tool_search = fn_name == TOOL_SEARCH_TOOL_NAME
                 is_web_fetch = fn_name == WEB_FETCH_TOOL_NAME
-                route = None if (is_tool_search or is_web_fetch) else routes.get(fn_name)
+                is_fleet_read_skill = fn_name == FLEET_READ_SKILL_TOOL_NAME
+                route = (
+                    None
+                    if (is_tool_search or is_web_fetch or is_fleet_read_skill)
+                    else routes.get(fn_name)
+                )
                 if route is not None:
                     loaded_mcp_tools.add(fn_name)
 
                 record: dict[str, Any] = {
                     "id": call_id,
                     "name": fn_name,
-                    "source": "local" if (is_tool_search or is_web_fetch) else "mcp",
+                    "source": (
+                        "local"
+                        if (is_tool_search or is_web_fetch or is_fleet_read_skill)
+                        else "mcp"
+                    ),
                     "status": "pending",
                     "args": parsed_args,
                     "startedAt": _now_ms(),
@@ -2307,6 +2518,31 @@ class ChatRunManager:
                         record["finishedAt"] = _now_ms()
                         run.apply_tool_call(record)
                         model_output = f"web_fetch error: {detail}"
+                elif is_fleet_read_skill:
+                    try:
+                        model_output = await _run_cancellable(
+                            run, _execute_fleet_read_skill_tool(run, parsed_args)
+                        )
+                        record["status"] = "completed"
+                        record["output"] = model_output
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                    except asyncio.CancelledError:
+                        record["status"] = "error"
+                        record["error"] = "Cancelled"
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        round_tool_records.append(copy.deepcopy(record))
+                        all_tool_records.append(copy.deepcopy(record))
+                        stopped = True
+                        break
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        record["status"] = "error"
+                        record["error"] = err_msg
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"Error: {err_msg}"
                 elif route is not None:
                     ok, resolved = resolve_attachment_tool_args(
                         parsed_args, image_registry, route.get("inputSchema")
@@ -2579,107 +2815,135 @@ class ChatRunManager:
         image_gen = is_image_gen_model_id(run.model)
         should_generate_title = False
         try:
-            outcome = await self._execute_rounds(run, image_gen)
-            error = outcome.get("error")
-            if (
-                not error
-                and not outcome["stopped"]
-                and not outcome["content"].strip()
-                and not outcome["reasoning"]
-                and not outcome["toolCalls"]
-                and not outcome["images"]
-            ):
-                error = "The model returned an empty response."
+            try:
+                outcome = await self._execute_rounds(run, image_gen)
+                error = outcome.get("error")
+                if (
+                    not error
+                    and not outcome["stopped"]
+                    and not outcome["content"].strip()
+                    and not outcome["reasoning"]
+                    and not outcome["toolCalls"]
+                    and not outcome["images"]
+                ):
+                    error = "The model returned an empty response."
 
-            final_node: dict[str, Any] = {
-                "id": run.assistant_message_id,
-                "role": "assistant",
-                "content": outcome["content"],
-                "parent": run.user_message_id,
-                "children": [],
-                "model": run.model,
-                "timestamp": run.assistant_timestamp,
-                "compacting": False,
-                "streaming": False,
-            }
-            if outcome["reasoning"]:
-                final_node["reasoningContent"] = outcome["reasoning"]
-            if outcome["toolCalls"]:
-                final_node["toolCalls"] = outcome["toolCalls"]
-            if outcome["segments"]:
-                final_node["segments"] = outcome["segments"]
-            if outcome["images"]:
-                final_node["images"] = outcome["images"]
-            if outcome["compaction"]:
-                final_node["compaction"] = outcome["compaction"]
-            if error:
-                final_node["error"] = error
+                final_node: dict[str, Any] = {
+                    "id": run.assistant_message_id,
+                    "role": "assistant",
+                    "content": outcome["content"],
+                    "parent": run.user_message_id,
+                    "children": [],
+                    "model": run.model,
+                    "timestamp": run.assistant_timestamp,
+                    "compacting": False,
+                    "streaming": False,
+                }
+                if outcome["reasoning"]:
+                    final_node["reasoningContent"] = outcome["reasoning"]
+                if outcome["toolCalls"]:
+                    final_node["toolCalls"] = outcome["toolCalls"]
+                if outcome["segments"]:
+                    final_node["segments"] = outcome["segments"]
+                if outcome["images"]:
+                    final_node["images"] = outcome["images"]
+                if outcome["compaction"]:
+                    final_node["compaction"] = outcome["compaction"]
+                if error:
+                    final_node["error"] = error
 
-            self._persist_rounds(run, outcome, final_node)
+                self._persist_rounds(run, outcome, final_node)
 
-            run.final_node = final_node
-            run.status = "stopped" if outcome["stopped"] else ("error" if error else "completed")
-            run.error = error
-            done_payload: dict[str, Any] = {
-                "conversationId": run.conversation_id,
-                "messageId": run.assistant_message_id,
-                "node": final_node,
-            }
-            if error:
-                done_payload["error"] = error
-            if outcome["stopped"]:
-                done_payload["stopped"] = True
-            run.push_event("done", done_payload)
-
-            should_generate_title = (
-                run.was_blank_conversation
-                and not image_gen
-                and not outcome["stopped"]
-                and not error
-                and bool(outcome["content"].strip())
-            )
-        except Exception as exc:
-            logger.exception("Background chat run %s failed: %s", run.run_id, exc)
-            err_msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
-            final_node = {
-                **run.snapshot_node(),
-                "compacting": False,
-                "streaming": False,
-                "error": str(err_msg),
-            }
-            if (
-                final_node.get("content")
-                or final_node.get("reasoningContent")
-                or final_node.get("toolCalls")
-                or final_node.get("images")
-            ):
-                self._persist_rounds(run, {"rounds": [], "timings": None}, final_node)
-            run.final_node = final_node
-            run.status = "error"
-            run.error = str(err_msg)
-            run.push_event(
-                "done",
-                {
+                run.final_node = final_node
+                run.status = "stopped" if outcome["stopped"] else ("error" if error else "completed")
+                run.error = error
+                done_payload: dict[str, Any] = {
                     "conversationId": run.conversation_id,
                     "messageId": run.assistant_message_id,
                     "node": final_node,
-                    "error": str(err_msg),
-                },
-            )
-        finally:
-            # Drop the browser auth cookie immediately once the tool loop finishes.
-            run.mcp_session = ""
-            if self._active_by_conv.get((run.user_hash, run.conversation_id)) == run.run_id:
-                self._active_by_conv.pop((run.user_hash, run.conversation_id), None)
+                }
+                if error:
+                    done_payload["error"] = error
+                if outcome["stopped"]:
+                    done_payload["stopped"] = True
+                run.push_event("done", done_payload)
 
-        if should_generate_title:
-            try:
-                await _generate_turn1_title_for_run(run)
+                should_generate_title = (
+                    run.was_blank_conversation
+                    and not image_gen
+                    and not outcome["stopped"]
+                    and not error
+                    and bool(outcome["content"].strip())
+                )
+            except asyncio.CancelledError:
+                final_node = {
+                    **run.snapshot_node(),
+                    "compacting": False,
+                    "streaming": False,
+                }
+                if (
+                    final_node.get("content")
+                    or final_node.get("reasoningContent")
+                    or final_node.get("toolCalls")
+                    or final_node.get("images")
+                    or final_node.get("compaction")
+                ):
+                    self._persist_rounds(run, {"rounds": [], "timings": None}, final_node)
+                run.final_node = final_node
+                run.status = "stopped"
+                run.error = None
+                run.push_event(
+                    "done",
+                    {
+                        "conversationId": run.conversation_id,
+                        "messageId": run.assistant_message_id,
+                        "node": final_node,
+                        "stopped": True,
+                    },
+                )
             except Exception as exc:
-                logger.warning("Turn 1 title generation failed for %s: %s", run.conversation_id, exc)
+                logger.exception("Background chat run %s failed: %s", run.run_id, exc)
+                err_msg = exc.detail if isinstance(exc, HTTPException) else str(exc)
+                final_node = {
+                    **run.snapshot_node(),
+                    "compacting": False,
+                    "streaming": False,
+                    "error": str(err_msg),
+                }
+                if (
+                    final_node.get("content")
+                    or final_node.get("reasoningContent")
+                    or final_node.get("toolCalls")
+                    or final_node.get("images")
+                    or final_node.get("compaction")
+                ):
+                    self._persist_rounds(run, {"rounds": [], "timings": None}, final_node)
+                run.final_node = final_node
+                run.status = "error"
+                run.error = str(err_msg)
+                run.push_event(
+                    "done",
+                    {
+                        "conversationId": run.conversation_id,
+                        "messageId": run.assistant_message_id,
+                        "node": final_node,
+                        "error": str(err_msg),
+                    },
+                )
+            finally:
+                # Drop the browser auth cookie immediately once the tool loop finishes.
+                run.mcp_session = ""
+                if self._active_by_conv.get((run.user_hash, run.conversation_id)) == run.run_id:
+                    self._active_by_conv.pop((run.user_hash, run.conversation_id), None)
 
-        run.close_stream()
-        self.prune_expired()
+            if should_generate_title:
+                try:
+                    await _generate_turn1_title_for_run(run)
+                except Exception as exc:
+                    logger.warning("Turn 1 title generation failed for %s: %s", run.conversation_id, exc)
+        finally:
+            run.close_stream()
+            self.prune_expired()
 
 
 chat_run_manager = ChatRunManager()

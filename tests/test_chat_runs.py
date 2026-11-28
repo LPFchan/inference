@@ -594,3 +594,140 @@ def test_mcp_discovery_split_utf8_and_partial_persist_on_round2_error(isolated_e
         assert saved["messages"][3]["content"] == "Partial round 2"
 
     asyncio.run(scenario())
+
+
+def test_stop_during_mcp_discovery_finalizes_stopped_and_closes_stream(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-mcp-cancel", "name": "Existing"})
+
+        discovery_started = asyncio.Event()
+
+        async def slow_list_tools(self, **_kw):
+            discovery_started.set()
+            await asyncio.sleep(30)
+            return []
+
+        monkeypatch.setattr("grimoire.chat_mcp.ServerMcpClient.list_tools", slow_list_tools)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="search something",
+            model="test-model",
+            mcp_servers=[McpServerConfig(id="exa", name="Exa", url="https://mcp.exa.ai/mcp")],
+            mcp_session="cookie-secret",
+        )
+        await asyncio.wait_for(discovery_started.wait(), timeout=2.0)
+
+        stopped = await mgr.stop_run(run)
+        assert stopped is True
+        await asyncio.wait_for(run.task, timeout=2.0)
+
+        assert run.status == "stopped"
+        assert run.stream_closed is True
+        assert run.finished_at is not None
+        assert run.mcp_session == ""
+        assert mgr.get_active_run(user_hash, conv["id"]) is None
+        done_events = [json.loads(ev[2]) for ev in run.events if ev[1] == "done"]
+        assert len(done_events) == 1
+        assert done_events[0]["stopped"] is True
+
+    asyncio.run(scenario())
+
+
+def test_fleet_agents_md_and_read_skill_tool_execution(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-fleet", "name": "Existing"})
+
+        class FakeResp:
+            def __init__(self, status_code: int, body: dict):
+                self.status_code = status_code
+                self._body = body
+                self.text = json.dumps(body)
+
+            def json(self):
+                return self._body
+
+        class FakeHttpClient:
+            async def get(self, url, headers=None, params=None, timeout=None):
+                assert headers and "cookie-fleet" in headers.get("Cookie", "")
+                if params and params.get("path") == "SKILL.md":
+                    return FakeResp(200, {"text": "# Bro Skill\nExplain plainly."})
+                return FakeResp(200, {"files": [{"path": "SKILL.md"}, {"path": "notes.md"}]})
+
+        monkeypatch.setattr("grimoire.proxy.client.get_proxy_client", lambda: FakeHttpClient())
+
+        def make_stream(idx, payload, _kwargs):
+            if idx == 0:
+                async def gen0():
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_skill_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fleet_read_skill",
+                                        "arguments": json.dumps({"name": "bro"}),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+
+                return 200, gen0()
+
+            async def gen1():
+                yield _sse_chunk({"content": "Plain answer."}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen1()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="explain this simply",
+            model="test-model",
+            mcp_session="cookie-fleet",
+            fleet={
+                "enabled": True,
+                "agentsMd": "Always keep replies concise.",
+                "skills": [
+                    {
+                        "name": "bro",
+                        "description": "Restate in plain language",
+                        "folder": "bro",
+                        "sourceKind": "folder",
+                    }
+                ],
+            },
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        assert len(calls) == 2
+        sys_msg = calls[0]["payload"]["messages"][0]["content"]
+        assert "Always keep replies concise." in sys_msg
+        assert "fleet_read_skill" in sys_msg
+        tool_names = [t["function"]["name"] for t in (calls[0]["payload"].get("tools") or [])]
+        assert "fleet_read_skill" in tool_names
+        tool_msg = next(m for m in calls[1]["payload"]["messages"] if m["role"] == "tool")
+        assert "Explain plainly." in tool_msg["content"]
+        assert "notes.md" in tool_msg["content"]
+
+    asyncio.run(scenario())

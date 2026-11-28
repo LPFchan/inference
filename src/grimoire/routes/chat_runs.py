@@ -74,6 +74,7 @@ async def start_chat_run(conversation_id: str, request: Request):
     system_prompt = data.get("systemPrompt") if isinstance(data.get("systemPrompt"), str) else ""
     local_date = data.get("localDate") if isinstance(data.get("localDate"), str) else None
     mcp_servers = _parse_mcp_servers(data.get("mcpServers"))
+    fleet = data.get("fleet") if isinstance(data.get("fleet"), dict) else None
     mcp_session = request.headers.get(config.INTERNAL_MCP_SESSION_HEADER, "")
 
     try:
@@ -93,6 +94,7 @@ async def start_chat_run(conversation_id: str, request: Request):
             local_date=local_date,
             mcp_servers=mcp_servers,
             mcp_session=mcp_session,
+            fleet=fleet,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
