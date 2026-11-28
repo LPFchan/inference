@@ -731,3 +731,85 @@ def test_fleet_agents_md_and_read_skill_tool_execution(isolated_env, monkeypatch
         assert "notes.md" in tool_msg["content"]
 
     asyncio.run(scenario())
+
+
+def test_stop_during_llama_header_wait_releases_kv_slot_lock(isolated_env, monkeypatch):
+    from grimoire.proxy import llama as llama_proxy
+
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-lock", "name": "Existing"})
+
+        class FakeActive:
+            name = "test-model"
+            backend_type = "llama"
+            supports_kv_slots = True
+            port = 19999
+            gpu = 0
+            gpus = [0]
+            cfg = {"ctx-size": 8192}
+            inflight = 0
+
+            async def get_backend_model_id(self):
+                return "test-model"
+
+        class FakeKvStore:
+            async def save_conv(self, *_a, **_kw):
+                pass
+
+            async def restore_conv(self, *_a, **_kw):
+                pass
+
+        class FakeHttpClient:
+            def build_request(self, method, url, headers=None, json=None):
+                return {"method": method, "url": url, "headers": headers, "json": json}
+
+        active = FakeActive()
+        header_wait_started = asyncio.Event()
+
+        async def fake_with_fallback(_model_name, _req, attempt, replica=None, *, evict=None):
+            return await attempt(active)
+
+        async def blocked_send(_client, _req, _request):
+            header_wait_started.set()
+            await asyncio.sleep(30)
+
+        monkeypatch.setattr(entrypoint, "_with_fallback", fake_with_fallback)
+        monkeypatch.setattr(llama_proxy, "_kv_store", lambda _a: FakeKvStore())
+        monkeypatch.setattr(llama_proxy, "get_proxy_client", lambda: FakeHttpClient())
+        monkeypatch.setattr(llama_proxy, "send_while_connected", blocked_send)
+        monkeypatch.setattr(llama_proxy.plugin_manager, "before_request", lambda p, *a: p)
+
+        async def passthrough_before_backend(p, *a):
+            return p
+
+        monkeypatch.setattr(
+            llama_proxy.plugin_manager, "before_backend_request", passthrough_before_backend
+        )
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="trigger header wait",
+            model="test-model",
+        )
+        await asyncio.wait_for(header_wait_started.wait(), timeout=2.0)
+
+        slot_lock = llama_proxy._slot_lock(active)
+        assert slot_lock.locked() is True
+        assert active.inflight == 1
+
+        stopped = await mgr.stop_run(run)
+        assert stopped is True
+        await asyncio.wait_for(run.task, timeout=2.0)
+
+        assert run.status == "stopped"
+        assert run.stream_closed is True
+        assert slot_lock.locked() is False
+        assert active.inflight == 0
+
+    asyncio.run(scenario())

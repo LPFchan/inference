@@ -312,7 +312,7 @@ async def _forward_chat(
             ),
             request,
         )
-    except Exception:
+    except BaseException:
         if slot_guard is not None:
             slot_guard.release()
         raise
