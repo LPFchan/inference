@@ -92,6 +92,8 @@ from grimoire.routes.settings import router as settings_router
 from grimoire.routes.presets import router as presets_router
 from grimoire.routes.downloads import router as downloads_router
 from grimoire.routes.web_fetch import router as web_fetch_router
+from grimoire.routes.chat_runs import router as chat_runs_router
+from grimoire.chat_runs import chat_run_manager
 from grimoire.proxy.sse import (
     _extract_assistant_text,
     _usage_from_object,
@@ -211,6 +213,7 @@ async def lifespan(_app):
                 await bg_task
             except (asyncio.CancelledError, Exception):
                 pass
+        await chat_run_manager.shutdown()
         await manager.shutdown(keep_remote=getattr(_app.state, "restarting", False))
         await close_proxy_client()
 
@@ -225,6 +228,7 @@ app.include_router(settings_router)
 app.include_router(presets_router)
 app.include_router(downloads_router)
 app.include_router(web_fetch_router)
+app.include_router(chat_runs_router)
 
 
 @app.get("/health")
@@ -340,7 +344,7 @@ FALLBACK_HOLD_SECONDS = 60
 _fallback_until: dict[str, float] = {}
 
 
-async def _with_fallback(model_name, request, attempt, replica=None):
+async def _with_fallback(model_name, request, attempt, replica=None, *, evict=None):
     """Run ``attempt(active)`` on the model, or on its ``fallback`` backend when it cannot be reached.
 
     ``replica`` names the mirrored copy chosen to serve the request (see
@@ -348,9 +352,10 @@ async def _with_fallback(model_name, request, attempt, replica=None):
     """
     cfg = registry.get(model_name) or {}
     fallback = cfg.get("fallback")
+    should_evict = is_admin(request) if evict is None else bool(evict)
     if not fallback or time.monotonic() >= _fallback_until.get(model_name, 0):
         try:
-            return await attempt(await manager.start_replica(model_name, replica, evict=is_admin(request)))
+            return await attempt(await manager.start_replica(model_name, replica, evict=should_evict))
         except _UNREACHABLE as e:
             if not fallback:
                 raise

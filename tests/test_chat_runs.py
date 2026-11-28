@@ -1,0 +1,508 @@
+"""Tests for durable server-side web/PWA chat runs (/history/{id}/runs*)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from fastapi.responses import StreamingResponse
+from fastapi.testclient import TestClient
+
+from grimoire import config, entrypoint, proxy_app
+from grimoire.auth import AuthIdentity, account_hash
+from grimoire.chat_mcp import McpServerConfig, is_blocked_mcp_target
+from grimoire.chat_runs import ChatRunManager
+from grimoire.history import HistoryStore
+
+
+AUTH_USER = {
+    config.INTERNAL_AUTH_SUB_HEADER: "test-user",
+    config.INTERNAL_AUTH_ROLE_HEADER: "user",
+}
+
+
+def _sse_chunk(
+    delta: dict,
+    *,
+    finish_reason: str | None = None,
+    usage: dict | None = None,
+    prompt_progress: dict | None = None,
+) -> bytes:
+    payload: dict = {
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    if prompt_progress is not None:
+        payload["prompt_progress"] = prompt_progress
+    return f"data: {json.dumps(payload)}\n\n".encode("utf-8")
+
+
+def _parse_sse_events(raw_text: str) -> list[tuple[int, str, dict]]:
+    events: list[tuple[int, str, dict]] = []
+    cur_id = 0
+    cur_event = ""
+    cur_data: list[str] = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            if cur_data:
+                events.append((cur_id, cur_event, json.loads("\n".join(cur_data))))
+                cur_id = 0
+                cur_event = ""
+                cur_data = []
+            continue
+        if line.startswith("id:"):
+            cur_id = int(line[3:].strip())
+        elif line.startswith("event:"):
+            cur_event = line[6:].strip()
+        elif line.startswith("data:"):
+            cur_data.append(line[5:].strip())
+    if cur_data:
+        events.append((cur_id, cur_event, json.loads("\n".join(cur_data))))
+    return events
+
+
+@pytest.fixture()
+def isolated_env(tmp_path, monkeypatch):
+    store = HistoryStore(path=str(tmp_path / "history.sqlite3"))
+    mgr = ChatRunManager()
+    monkeypatch.setattr(entrypoint, "history_store", store)
+    monkeypatch.setattr("grimoire.chat_runs.chat_run_manager", mgr)
+    monkeypatch.setattr("grimoire.routes.chat_runs.chat_run_manager", mgr)
+    monkeypatch.setattr(entrypoint, "chat_run_manager", mgr)
+    monkeypatch.setattr(entrypoint.registry, "resolve", lambda name: name)
+    monkeypatch.setattr(
+        entrypoint.registry,
+        "get",
+        lambda name: {"capabilities": ["completion", "vision"], "ctx-size": 8192},
+    )
+    monkeypatch.setattr(entrypoint.manager, "pick_replica", lambda *_a, **_kw: None)
+    return store, mgr
+
+
+def _patch_model_streams(monkeypatch, stream_factory):
+    calls: list[dict] = []
+
+    async def fake_with_fallback(model_name, _req, attempt, replica=None, *, evict=None):
+        return await attempt(object())
+
+    async def fake_proxy_chat(requested_model, payload, _active, **kwargs):
+        idx = len(calls)
+        calls.append({"model": requested_model, "payload": payload, "kwargs": kwargs})
+        status_code, body_iter = stream_factory(idx, payload, kwargs)
+        return StreamingResponse(body_iter, status_code=status_code, media_type="text/event-stream")
+
+    monkeypatch.setattr(entrypoint, "_with_fallback", fake_with_fallback)
+    monkeypatch.setattr("grimoire.proxy.llama._proxy_chat", fake_proxy_chat)
+    return calls
+
+
+def test_run_survives_subscriber_disconnect_and_replays_after_cursor(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-bg", "name": "New chat"})
+
+        release_second_half = asyncio.Event()
+
+        def make_stream(_idx, _payload, _kwargs):
+            async def gen():
+                yield _sse_chunk({"reasoning_content": "Thinking step 1."})
+                yield _sse_chunk({"content": "Hello "})
+                await release_second_half.wait()
+                yield _sse_chunk({"content": "world!"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        async def fake_title(*_a, **_kw):
+            return "Greeting Chat"
+
+        monkeypatch.setattr("grimoire.routes.history._call_title_completion", fake_title)
+        monkeypatch.setattr(
+            "grimoire.routes.history._resolve_title_model", lambda *_a, **_kw: "test-model"
+        )
+
+        run, user_msg, assistant_msg = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="hi there",
+            model="test-model",
+            mcp_session="secret-cookie",
+        )
+
+        for _ in range(50):
+            if len(run.events) >= 2:
+                break
+            await asyncio.sleep(0.01)
+
+        first_cursor = run.events[-1][0]
+        assert run.status == "running"
+        snapshot = run.to_status_dict()
+        assert snapshot["node"]["content"] == "Hello "
+        assert snapshot["node"]["reasoningContent"] == "Thinking step 1."
+        assert snapshot["lastSeq"] == first_cursor
+
+        # Phone is asleep (zero subscribers); release remaining tokens.
+        release_second_half.set()
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        assert run.stream_closed is True
+        assert run.mcp_session == ""
+
+        replayed = [ev for ev in run.events if ev[0] > first_cursor]
+        names = [ev[1] for ev in replayed]
+        assert "delta" in names
+        assert "done" in names
+        assert "title_updated" in names
+        delta_texts = [
+            json.loads(ev[2]).get("contentDelta", "") for ev in replayed if ev[1] == "delta"
+        ]
+        assert "".join(delta_texts) == "world!"
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        assert saved["name"] == "Greeting Chat"
+        saved_assistant = next(m for m in saved["messages"] if m["id"] == assistant_msg["id"])
+        assert saved_assistant["content"] == "Hello world!"
+        assert saved_assistant["reasoningContent"] == "Thinking step 1."
+        assert user_msg["id"] in {m["id"] for m in saved["messages"]}
+
+    asyncio.run(scenario())
+
+
+def test_multi_round_web_fetch_splits_pre_and_post_tool_thinking_and_persists_chain(
+    isolated_env, monkeypatch
+):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-tools", "name": "Existing"})
+
+        async def fake_fetch_public_url(url: str):
+            return (
+                b"<html><body><p>Middle layers matter most.</p></body></html>",
+                "text/html",
+                url,
+                None,
+                False,
+            )
+
+        monkeypatch.setattr("grimoire.chat_runs._fetch_public_url", fake_fetch_public_url)
+
+        def make_stream(idx, _payload, _kwargs):
+            async def gen():
+                if idx == 0:
+                    yield _sse_chunk({"reasoning_content": "Let me fetch that link."})
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_wf_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "web_fetch",
+                                        "arguments": json.dumps({"url": "https://example.com/post"}),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                else:
+                    yield _sse_chunk({"reasoning_content": "Now I have the page text."})
+                    yield _sse_chunk(
+                        {"content": "Summary: middle layers matter most."},
+                        finish_reason="stop",
+                    )
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Check https://example.com/post",
+            model="test-model",
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        assert len(calls) == 2
+        assert run.final_node is not None
+        segs = run.final_node["segments"]
+        assert len(segs) == 3
+        assert segs[0]["kind"] == "activity"
+        assert segs[0]["reasoning"] == "Let me fetch that link."
+        assert len(segs[0]["toolCalls"]) == 1
+        assert segs[0]["toolCalls"][0]["name"] == "web_fetch"
+        assert segs[1]["kind"] == "activity"
+        assert segs[1]["reasoning"] == "Now I have the page text."
+        assert segs[1]["toolCalls"] == []
+        assert segs[2] == {"kind": "text", "text": "Summary: middle layers matter most."}
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        roles = [m["role"] for m in saved["messages"]]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        assert saved["currNode"] == saved["messages"][-1]["id"]
+        assert "Middle layers matter most." in saved["messages"][2]["content"]
+
+        # Turn 2 using the initial Turn 1 assistant placeholder ID must attach to the
+        # true multi-round tail in SQLite rather than branching off Round 0.
+        run2, u2, _a2 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=_a["id"],
+            content="Follow up on that",
+            model="test-model",
+        )
+        await asyncio.wait_for(run2.task, timeout=3.0)
+        assert run2.status == "completed"
+        saved2 = store.get_conversation_tree(user_hash, conv["id"])
+        saved_u2 = next(m for m in saved2["messages"] if m["id"] == u2["id"])
+        assert saved_u2["parent"] == saved["messages"][-1]["id"]
+
+    asyncio.run(scenario())
+
+
+def test_explicit_stop_cancels_stream_and_preserves_partial_output(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-stop", "name": "Existing"})
+
+        stream_closed = asyncio.Event()
+        started = asyncio.Event()
+
+        def make_stream(_idx, _payload, _kwargs):
+            async def gen():
+                try:
+                    yield _sse_chunk({"content": "Partial answer"})
+                    started.set()
+                    await asyncio.sleep(30)
+                finally:
+                    stream_closed.set()
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, assistant_msg = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Write a long essay",
+            model="test-model",
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        stopped = await mgr.stop_run(run)
+        assert stopped is True
+        await asyncio.wait_for(stream_closed.wait(), timeout=2.0)
+        assert run.status == "stopped"
+        done_ev = next(ev for ev in run.events if ev[1] == "done")
+        done_data = json.loads(done_ev[2])
+        assert done_data["stopped"] is True
+        assert done_data["node"]["content"] == "Partial answer"
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        saved_a = next(m for m in saved["messages"] if m["id"] == assistant_msg["id"])
+        assert saved_a["content"] == "Partial answer"
+
+    asyncio.run(scenario())
+
+
+def test_reactive_overflow_compaction_retries_and_persists_compaction_extra(
+    isolated_env, monkeypatch
+):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-compact", "name": "Long"})
+        m1 = store.create_message_branch(
+            user_hash,
+            conv["id"],
+            {"id": "m1", "role": "user", "content": "Earlier prompt " * 20, "timestamp": 100},
+        )
+        m2 = store.create_message_branch(
+            user_hash,
+            conv["id"],
+            {"id": "m2", "role": "assistant", "content": "Earlier reply " * 20, "parent": m1["id"], "timestamp": 101},
+        )
+
+        def make_stream(idx, _payload, _kwargs):
+            if idx == 0:
+                async def err_gen():
+                    yield b'{"error":{"message":"exceed_context_size: prompt is too long"}}'
+
+                return 400, err_gen()
+            if idx == 1:
+                # Compaction summary call (must omit KV conversation id)
+                async def sum_gen():
+                    yield _sse_chunk({"content": "Compact summary of earlier turns."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+                return 200, sum_gen()
+
+            async def final_gen():
+                yield _sse_chunk({"content": "Recovered after compaction!"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, final_gen()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, assistant_msg = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=m2["id"],
+            content="Follow-up question",
+            model="test-model",
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        assert len(calls) == 3
+        assert calls[1]["kwargs"]["conversation_id"] is None  # summary never evicts KV slot
+        assert run.final_node is not None
+        assert run.final_node["content"] == "Recovered after compaction!"
+        assert run.final_node["compaction"]["summary"] == "Compact summary of earlier turns."
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        saved_a = next(m for m in saved["messages"] if m["id"] == assistant_msg["id"])
+        assert any(item.get("type") == "chat_compaction" for item in (saved_a.get("extra") or []))
+
+    asyncio.run(scenario())
+
+
+def test_http_routes_start_replay_status_and_passage_block(isolated_env, monkeypatch):
+    store, _mgr = isolated_env
+    user_hash = account_hash("test-user")
+    store.upsert_conversation_tree(user_hash, {"id": "conv-http", "name": "Existing"})
+
+    def make_stream(_idx, _payload, _kwargs):
+        async def gen():
+            yield _sse_chunk({"content": "Hi via HTTP"}, finish_reason="stop")
+            yield b"data: [DONE]\n\n"
+
+        return 200, gen()
+
+    _patch_model_streams(monkeypatch, make_stream)
+
+    assert is_blocked_mcp_target(server_id="passage", url="https://example.com/mcp") is True
+    assert is_blocked_mcp_target(server_id="vault", url="https://passage.lost.plus/mcp") is True
+
+    client = TestClient(entrypoint.app)
+    resp = client.post(
+        "/history/conv-http/runs",
+        headers=AUTH_USER,
+        json={
+            "content": "hello",
+            "model": "test-model",
+            "mcpServers": [
+                {"id": "passage", "name": "Passage", "url": "https://passage.lost.plus/mcp"}
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    run_id = body["runId"]
+
+    ev_resp = client.get(
+        f"/history/conv-http/runs/{run_id}/events?after=0",
+        headers=AUTH_USER,
+    )
+    assert ev_resp.status_code == 200
+    parsed = _parse_sse_events(ev_resp.text)
+    assert any(name == "done" and data["node"]["content"] == "Hi via HTTP" for _, name, data in parsed)
+
+    # Status query with ?runId= returns the completed snapshot.
+    status_resp = client.get(f"/history/conv-http/run?runId={run_id}", headers=AUTH_USER)
+    assert status_resp.status_code == 200
+    assert status_resp.json()["run"]["status"] == "completed"
+
+    # Replaying after the last seq yields no duplicate events.
+    last_seq = parsed[-1][0]
+    ev_resp2 = client.get(
+        f"/history/conv-http/runs/{run_id}/events?after={last_seq}",
+        headers=AUTH_USER,
+    )
+    assert ev_resp2.status_code == 200
+    assert _parse_sse_events(ev_resp2.text) == []
+
+    # Different user cannot read this run.
+    other_headers = {
+        config.INTERNAL_AUTH_SUB_HEADER: "other-user",
+        config.INTERNAL_AUTH_ROLE_HEADER: "user",
+    }
+    assert (
+        client.get(f"/history/conv-http/runs/{run_id}/events", headers=other_headers).status_code
+        == 404
+    )
+
+
+def test_proxy_forwards_mcp_session_for_chat_run_start_only_with_cookie(monkeypatch):
+    captured: list[dict] = []
+
+    class FakeUpstream:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        async def aiter_raw(self):
+            yield b'{"ok":true}'
+
+        async def aclose(self):
+            pass
+
+    class FakeClient:
+        def build_request(self, method, url, headers=None, params=None, content=None):
+            captured.append({"method": method, "url": url, "headers": dict(headers or {})})
+            return object()
+
+    async def fake_send(_client, _req, _request):
+        return FakeUpstream()
+
+    async def fake_auth(_request):
+        return AuthIdentity(sub="user-1", role="user", email="", name="", services=())
+
+    monkeypatch.setattr(proxy_app, "authenticate_public", fake_auth)
+    monkeypatch.setattr(proxy_app, "get_proxy_client", lambda: FakeClient())
+    monkeypatch.setattr(proxy_app, "send_while_connected", fake_send)
+
+    client = TestClient(proxy_app.app, cookies={config.AUTH_COOKIE_NAME: "sess-token-123"})
+    r1 = client.post(
+        "/history/conv-1/runs",
+        json={"model": "m", "content": "hi"},
+    )
+    assert r1.status_code == 200
+    assert captured[-1]["headers"].get(config.INTERNAL_MCP_SESSION_HEADER) == "sess-token-123"
+
+    r2 = client.post(
+        "/history/conv-1/runs",
+        headers={"Authorization": "Bearer api-key"},
+        json={"model": "m", "content": "hi"},
+    )
+    assert r2.status_code == 200
+    assert config.INTERNAL_MCP_SESSION_HEADER not in captured[-1]["headers"]

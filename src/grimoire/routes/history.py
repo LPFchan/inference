@@ -141,6 +141,11 @@ async def patch_history(conversation_id: str, request: Request):
 async def delete_history(conversation_id: str, request: Request):
     """Delete one conversation; pass ?with_forks=true to cascade through forks."""
     _, user_hash = require_api(request)
+    from grimoire.chat_runs import chat_run_manager
+
+    active_run = chat_run_manager.get_active_run(user_hash, conversation_id)
+    if active_run is not None:
+        active_run.request_stop()
     with_forks = request.query_params.get("with_forks", "").lower() in {"1", "true", "yes", "on"}
     try:
         _history_store().delete_conversation_with_options(user_hash, conversation_id, delete_with_forks=with_forks)
