@@ -813,3 +813,97 @@ def test_stop_during_llama_header_wait_releases_kv_slot_lock(isolated_env, monke
         assert active.inflight == 0
 
     asyncio.run(scenario())
+
+
+def test_stop_before_stream_drain_starts_releases_kv_slot_lock_and_upstream(
+    isolated_env, monkeypatch
+):
+    from grimoire.proxy import llama as llama_proxy
+
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-handoff", "name": "Existing"})
+
+        class FakeActive:
+            name = "test-model"
+            backend_type = "llama"
+            supports_kv_slots = True
+            port = 19999
+            gpu = 0
+            gpus = [0]
+            cfg = {"ctx-size": 8192}
+            inflight = 0
+
+            async def get_backend_model_id(self):
+                return "test-model"
+
+        class FakeKvStore:
+            async def save_conv(self, *_a, **_kw):
+                pass
+
+            async def restore_conv(self, *_a, **_kw):
+                pass
+
+        class FakeUpstream:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+            closed = False
+
+            async def aiter_raw(self):
+                yield _sse_chunk({"content": "Should not leak"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeHttpClient:
+            def build_request(self, method, url, headers=None, json=None):
+                return {"method": method, "url": url, "headers": headers, "json": json}
+
+        active = FakeActive()
+        upstream = FakeUpstream()
+        run_ref: list = []
+
+        async def fake_with_fallback(_model_name, _req, attempt, replica=None, *, evict=None):
+            resp = await attempt(active)
+            # Mark stop right as response acquisition finishes, before _drain_stream starts.
+            run_ref[0].stop_requested = True
+            return resp
+
+        async def immediate_send(_client, _req, _request):
+            return upstream
+
+        monkeypatch.setattr(entrypoint, "_with_fallback", fake_with_fallback)
+        monkeypatch.setattr(llama_proxy, "_kv_store", lambda _a: FakeKvStore())
+        monkeypatch.setattr(llama_proxy, "get_proxy_client", lambda: FakeHttpClient())
+        monkeypatch.setattr(llama_proxy, "send_while_connected", immediate_send)
+        monkeypatch.setattr(llama_proxy.plugin_manager, "before_request", lambda p, *a: p)
+
+        async def passthrough_before_backend(p, *a):
+            return p
+
+        monkeypatch.setattr(
+            llama_proxy.plugin_manager, "before_backend_request", passthrough_before_backend
+        )
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="stop before drain",
+            model="test-model",
+        )
+        run_ref.append(run)
+        await asyncio.wait_for(run.task, timeout=2.0)
+
+        slot_lock = llama_proxy._slot_lock(active)
+        assert run.status == "stopped"
+        assert run.stream_closed is True
+        assert upstream.closed is True
+        assert slot_lock.locked() is False
+        assert active.inflight == 0
+
+    asyncio.run(scenario())

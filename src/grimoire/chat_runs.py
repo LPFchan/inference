@@ -1574,56 +1574,56 @@ async def _stream_completion_inprocess(
     status_code = getattr(response, "status_code", 200)
 
     async def _drain_stream() -> dict[str, Any]:
-        try:
-            if status_code >= 400:
-                raw_chunks: list[bytes] = []
-                async for chunk in body_iter:
-                    if isinstance(chunk, str):
-                        raw_chunks.append(chunk.encode("utf-8"))
-                    else:
-                        raw_chunks.append(bytes(chunk))
-                err_text = b"".join(raw_chunks).decode("utf-8", errors="replace")
-                raise ChatHttpError(status_code, err_text)
-
-            processor = _ChatSseProcessor()
-            decoder = codecs.getincrementaldecoder("utf-8")("replace")
-            done_seen = False
+        if status_code >= 400:
+            raw_chunks: list[bytes] = []
             async for chunk in body_iter:
-                if run.stop_requested:
-                    raise asyncio.CancelledError()
-                text = chunk if isinstance(chunk, str) else decoder.decode(bytes(chunk), final=False)
-                if text and processor.feed_text(
-                    text,
-                    on_prefill=on_prefill,
-                    on_reasoning=on_reasoning,
-                    on_content=on_content,
-                ):
-                    done_seen = True
-                    break
-            if not done_seen:
-                trailing = decoder.decode(b"", final=True)
-                if trailing:
-                    processor.feed_text(
-                        trailing,
-                        on_prefill=on_prefill,
-                        on_reasoning=on_reasoning,
-                        on_content=on_content,
-                    )
-            processor.finish(
+                if isinstance(chunk, str):
+                    raw_chunks.append(chunk.encode("utf-8"))
+                else:
+                    raw_chunks.append(bytes(chunk))
+            err_text = b"".join(raw_chunks).decode("utf-8", errors="replace")
+            raise ChatHttpError(status_code, err_text)
+
+        processor = _ChatSseProcessor()
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        done_seen = False
+        async for chunk in body_iter:
+            if run.stop_requested:
+                raise asyncio.CancelledError()
+            text = chunk if isinstance(chunk, str) else decoder.decode(bytes(chunk), final=False)
+            if text and processor.feed_text(
+                text,
                 on_prefill=on_prefill,
                 on_reasoning=on_reasoning,
                 on_content=on_content,
-            )
-            return processor.to_summary()
-        finally:
-            aclose = getattr(body_iter, "aclose", None)
-            if callable(aclose):
-                try:
-                    await aclose()
-                except Exception:
-                    pass
+            ):
+                done_seen = True
+                break
+        if not done_seen:
+            trailing = decoder.decode(b"", final=True)
+            if trailing:
+                processor.feed_text(
+                    trailing,
+                    on_prefill=on_prefill,
+                    on_reasoning=on_reasoning,
+                    on_content=on_content,
+                )
+        processor.finish(
+            on_prefill=on_prefill,
+            on_reasoning=on_reasoning,
+            on_content=on_content,
+        )
+        return processor.to_summary()
 
-    return await _run_cancellable(run, _drain_stream())
+    try:
+        return await _run_cancellable(run, _drain_stream())
+    finally:
+        aclose = getattr(body_iter, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+            except Exception:
+                pass
 
 
 async def _run_compaction_summary(
