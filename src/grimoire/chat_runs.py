@@ -1427,6 +1427,105 @@ def _skill_source_params(entry: dict[str, Any]) -> dict[str, str]:
     return {"folder": str(folder)}
 
 
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+async def _fetch_fleet_snapshot_for_run(run: ChatRun) -> dict[str, Any] | None:
+    """Resolve Fleet AGENTS.md + skills on the server when client startup load is still pending."""
+    from grimoire.proxy.client import get_proxy_client
+
+    if not run.mcp_session:
+        return None
+    headers = {"Cookie": f"{config.AUTH_COOKIE_NAME}={run.mcp_session}"}
+    client = get_proxy_client()
+    timeout_s = min(5.0, float(config.AUTH_TIMEOUT_S))
+
+    async def _get_json(url: str) -> dict[str, Any] | None:
+        try:
+            resp = await client.get(url, headers=headers, timeout=timeout_s)
+            if resp.status_code != 200:
+                return None
+            data = resp.json()
+            return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
+    agents_body, skills_body = await asyncio.gather(
+        _get_json(f"{config.AUTH_ORIGIN}/api/fleet/agents-md"),
+        _get_json(f"{config.AUTH_ORIGIN}/api/fleet/skills/mine"),
+    )
+
+    agents_md: str | None = None
+    if (
+        agents_body
+        and agents_body.get("present") is True
+        and isinstance(agents_body.get("content"), str)
+    ):
+        agents_md = _truncate_utf8_bytes(agents_body["content"], 64 * 1024)
+
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _add_entry(entry: dict[str, Any]) -> None:
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            return
+        key = unicodedata.normalize("NFC", name).lower()
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append(entry)
+
+    if skills_body:
+        for raw in skills_body.get("folders") or []:
+            if not isinstance(raw, dict):
+                continue
+            folder = str(raw.get("folder") or "").strip()
+            if folder:
+                _add_entry({
+                    "name": folder,
+                    "description": str(raw.get("description") or "").strip(),
+                    "sourceKind": "folder",
+                    "folder": folder,
+                })
+        for raw in skills_body.get("installs") or []:
+            if not isinstance(raw, dict):
+                continue
+            name = str(raw.get("name") or "").strip()
+            inst_id = str(raw.get("id") or "").strip()
+            if name and inst_id:
+                _add_entry({
+                    "name": name,
+                    "description": str(raw.get("description") or "").strip(),
+                    "sourceKind": "install",
+                    "installId": inst_id,
+                })
+        for raw in skills_body.get("builtins") or []:
+            if not isinstance(raw, dict):
+                continue
+            name = str(raw.get("name") or "").strip()
+            if name:
+                _add_entry({
+                    "name": name,
+                    "description": str(raw.get("description") or "").strip(),
+                    "sourceKind": "folder",
+                    "folder": name,
+                })
+
+    entries.sort(key=lambda e: e["name"])
+    if agents_md is None and not entries:
+        return None
+    return {
+        "enabled": True,
+        "agentsMd": agents_md,
+        "skills": entries,
+    }
+
+
 async def _execute_fleet_read_skill_tool(run: ChatRun, args: dict[str, Any]) -> str:
     from grimoire.proxy.client import get_proxy_client
 
@@ -2037,6 +2136,15 @@ class ChatRunManager:
         path = resolve_path_to_leaf(nodes, run.user_message_id)
         messages, image_registry, active_compaction, active_start_idx = build_completion_context(path)
         persisted_compaction: dict[str, Any] | None = None
+
+        if (
+            not image_gen
+            and isinstance(run.fleet, dict)
+            and run.fleet.get("enabled")
+            and "agentsMd" not in run.fleet
+            and "skills" not in run.fleet
+        ):
+            run.fleet = await _run_cancellable(run, _fetch_fleet_snapshot_for_run(run))
 
         assembled_sys = assemble_system_prompt(
             run.model, run.local_date, run.system_prompt, run.fleet

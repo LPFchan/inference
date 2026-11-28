@@ -907,3 +907,69 @@ def test_stop_before_stream_drain_starts_releases_kv_slot_lock_and_upstream(
         assert active.inflight == 0
 
     asyncio.run(scenario())
+
+
+def test_server_resolves_pending_fleet_snapshot_when_client_sends_enabled_only(
+    isolated_env, monkeypatch
+):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-fleet-lazy", "name": "Existing"})
+
+        class FakeResp:
+            def __init__(self, status_code: int, body: dict):
+                self.status_code = status_code
+                self._body = body
+
+            def json(self):
+                return self._body
+
+        class FakeHttpClient:
+            async def get(self, url, headers=None, params=None, timeout=None):
+                assert headers and "cookie-lazy" in headers.get("Cookie", "")
+                if url.endswith("/api/fleet/agents-md"):
+                    return FakeResp(200, {"present": True, "content": "Prefer short answers.", "size": 21})
+                if url.endswith("/api/fleet/skills/mine"):
+                    return FakeResp(
+                        200,
+                        {
+                            "folders": [{"folder": "bro", "description": "Plain language"}],
+                            "installs": [],
+                            "builtins": [],
+                        },
+                    )
+                return FakeResp(404, {})
+
+        monkeypatch.setattr("grimoire.proxy.client.get_proxy_client", lambda: FakeHttpClient())
+
+        def make_stream(_idx, _payload, _kwargs):
+            async def gen():
+                yield _sse_chunk({"content": "Got it."}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="hi",
+            model="test-model",
+            mcp_session="cookie-lazy",
+            fleet={"enabled": True},
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        sys_msg = calls[0]["payload"]["messages"][0]["content"]
+        assert "Prefer short answers." in sys_msg
+        assert "bro" in sys_msg
+        tool_names = [t["function"]["name"] for t in (calls[0]["payload"].get("tools") or [])]
+        assert "fleet_read_skill" in tool_names
+
+    asyncio.run(scenario())
