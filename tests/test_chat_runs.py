@@ -1,0 +1,1198 @@
+"""Tests for durable server-side web/PWA chat runs (/history/{id}/runs*)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+from fastapi.responses import StreamingResponse
+from fastapi.testclient import TestClient
+
+from grimoire import config, entrypoint, proxy_app
+from grimoire.auth import AuthIdentity, account_hash
+from grimoire.chat_mcp import McpServerConfig, is_blocked_mcp_target
+from grimoire.chat_runs import ChatRunManager
+from grimoire.history import HistoryStore
+
+
+AUTH_USER = {
+    config.INTERNAL_AUTH_SUB_HEADER: "test-user",
+    config.INTERNAL_AUTH_ROLE_HEADER: "user",
+}
+
+
+def _sse_chunk(
+    delta: dict,
+    *,
+    finish_reason: str | None = None,
+    usage: dict | None = None,
+    prompt_progress: dict | None = None,
+) -> bytes:
+    payload: dict = {
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+    }
+    if usage is not None:
+        payload["usage"] = usage
+    if prompt_progress is not None:
+        payload["prompt_progress"] = prompt_progress
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+
+
+def _parse_sse_events(raw_text: str) -> list[tuple[int, str, dict]]:
+    events: list[tuple[int, str, dict]] = []
+    cur_id = 0
+    cur_event = ""
+    cur_data: list[str] = []
+    for raw_line in raw_text.splitlines():
+        line = raw_line.rstrip("\r")
+        if not line:
+            if cur_data:
+                events.append((cur_id, cur_event, json.loads("\n".join(cur_data))))
+                cur_id = 0
+                cur_event = ""
+                cur_data = []
+            continue
+        if line.startswith("id:"):
+            cur_id = int(line[3:].strip())
+        elif line.startswith("event:"):
+            cur_event = line[6:].strip()
+        elif line.startswith("data:"):
+            cur_data.append(line[5:].strip())
+    if cur_data:
+        events.append((cur_id, cur_event, json.loads("\n".join(cur_data))))
+    return events
+
+
+@pytest.fixture()
+def isolated_env(tmp_path, monkeypatch):
+    store = HistoryStore(path=str(tmp_path / "history.sqlite3"))
+    mgr = ChatRunManager()
+    monkeypatch.setattr(entrypoint, "history_store", store)
+    monkeypatch.setattr("grimoire.chat_runs.chat_run_manager", mgr)
+    monkeypatch.setattr("grimoire.routes.chat_runs.chat_run_manager", mgr)
+    monkeypatch.setattr(entrypoint, "chat_run_manager", mgr)
+    monkeypatch.setattr(entrypoint.registry, "resolve", lambda name: name)
+    monkeypatch.setattr(
+        entrypoint.registry,
+        "get",
+        lambda name: {"capabilities": ["completion", "vision"], "ctx-size": 8192},
+    )
+    monkeypatch.setattr(entrypoint.manager, "pick_replica", lambda *_a, **_kw: None)
+    return store, mgr
+
+
+def _patch_model_streams(monkeypatch, stream_factory):
+    calls: list[dict] = []
+
+    async def fake_with_fallback(model_name, _req, attempt, replica=None, *, evict=None):
+        return await attempt(object())
+
+    async def fake_proxy_chat(requested_model, payload, _active, **kwargs):
+        idx = len(calls)
+        calls.append({"model": requested_model, "payload": payload, "kwargs": kwargs})
+        status_code, body_iter = stream_factory(idx, payload, kwargs)
+        return StreamingResponse(body_iter, status_code=status_code, media_type="text/event-stream")
+
+    monkeypatch.setattr(entrypoint, "_with_fallback", fake_with_fallback)
+    monkeypatch.setattr("grimoire.proxy.llama._proxy_chat", fake_proxy_chat)
+    return calls
+
+
+def test_run_survives_subscriber_disconnect_and_replays_after_cursor(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-bg", "name": "New chat"})
+
+        release_second_half = asyncio.Event()
+
+        def make_stream(_idx, _payload, _kwargs):
+            async def gen():
+                yield _sse_chunk({"reasoning_content": "Thinking step 1."})
+                yield _sse_chunk({"content": "Hello "})
+                await release_second_half.wait()
+                yield _sse_chunk({"content": "world!"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        async def fake_title(*_a, **_kw):
+            return "Greeting Chat"
+
+        monkeypatch.setattr("grimoire.routes.history._call_title_completion", fake_title)
+        monkeypatch.setattr(
+            "grimoire.routes.history._resolve_title_model", lambda *_a, **_kw: "test-model"
+        )
+
+        run, user_msg, assistant_msg = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="hi there",
+            model="test-model",
+            mcp_session="secret-cookie",
+        )
+
+        for _ in range(50):
+            if len(run.events) >= 2:
+                break
+            await asyncio.sleep(0.01)
+
+        first_cursor = run.events[-1][0]
+        assert run.status == "running"
+        snapshot = run.to_status_dict()
+        assert snapshot["node"]["content"] == "Hello "
+        assert snapshot["node"]["reasoningContent"] == "Thinking step 1."
+        assert snapshot["lastSeq"] == first_cursor
+
+        # Phone is asleep (zero subscribers); release remaining tokens.
+        release_second_half.set()
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        assert run.stream_closed is True
+        assert run.mcp_session == ""
+
+        replayed = [ev for ev in run.events if ev[0] > first_cursor]
+        names = [ev[1] for ev in replayed]
+        assert "delta" in names
+        assert "done" in names
+        assert "title_updated" in names
+        delta_texts = [
+            json.loads(ev[2]).get("contentDelta", "") for ev in replayed if ev[1] == "delta"
+        ]
+        assert "".join(delta_texts) == "world!"
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        assert saved["name"] == "Greeting Chat"
+        saved_assistant = next(m for m in saved["messages"] if m["id"] == assistant_msg["id"])
+        assert saved_assistant["content"] == "Hello world!"
+        assert saved_assistant["reasoningContent"] == "Thinking step 1."
+        assert user_msg["id"] in {m["id"] for m in saved["messages"]}
+
+    asyncio.run(scenario())
+
+
+def test_multi_round_web_fetch_splits_pre_and_post_tool_thinking_and_persists_chain(
+    isolated_env, monkeypatch
+):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-tools", "name": "Existing"})
+
+        async def fake_fetch_public_url(url: str):
+            return (
+                b"<html><body><p>Middle layers matter most.</p></body></html>",
+                "text/html",
+                url,
+                None,
+                False,
+            )
+
+        monkeypatch.setattr("grimoire.chat_runs._fetch_public_url", fake_fetch_public_url)
+
+        def make_stream(idx, _payload, _kwargs):
+            async def gen():
+                if idx == 0:
+                    yield _sse_chunk({"reasoning_content": "Let me fetch that link."})
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_wf_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "web_fetch",
+                                        "arguments": json.dumps({"url": "https://example.com/post"}),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                else:
+                    yield _sse_chunk({"reasoning_content": "Now I have the page text."})
+                    yield _sse_chunk(
+                        {"content": "Summary: middle layers matter most."},
+                        finish_reason="stop",
+                    )
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Check https://example.com/post",
+            model="test-model",
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        assert len(calls) == 2
+        assert run.final_node is not None
+        segs = run.final_node["segments"]
+        assert len(segs) == 3
+        assert segs[0]["kind"] == "activity"
+        assert segs[0]["reasoning"] == "Let me fetch that link."
+        assert len(segs[0]["toolCalls"]) == 1
+        assert segs[0]["toolCalls"][0]["name"] == "web_fetch"
+        assert segs[1]["kind"] == "activity"
+        assert segs[1]["reasoning"] == "Now I have the page text."
+        assert segs[1]["toolCalls"] == []
+        assert segs[2] == {"kind": "text", "text": "Summary: middle layers matter most."}
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        roles = [m["role"] for m in saved["messages"]]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        assert saved["currNode"] == saved["messages"][-1]["id"]
+        assert "Middle layers matter most." in saved["messages"][2]["content"]
+
+        # Turn 2 using the initial Turn 1 assistant placeholder ID must attach to the
+        # true multi-round tail in SQLite rather than branching off Round 0.
+        run2, u2, _a2 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=_a["id"],
+            content="Follow up on that",
+            model="test-model",
+        )
+        await asyncio.wait_for(run2.task, timeout=3.0)
+        assert run2.status == "completed"
+        saved2 = store.get_conversation_tree(user_hash, conv["id"])
+        saved_u2 = next(m for m in saved2["messages"] if m["id"] == u2["id"])
+        assert saved_u2["parent"] == saved["messages"][-1]["id"]
+
+    asyncio.run(scenario())
+
+
+def test_explicit_stop_cancels_stream_and_preserves_partial_output(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-stop", "name": "Existing"})
+
+        stream_closed = asyncio.Event()
+        started = asyncio.Event()
+
+        def make_stream(_idx, _payload, _kwargs):
+            async def gen():
+                try:
+                    yield _sse_chunk({"content": "Partial answer"})
+                    started.set()
+                    await asyncio.sleep(30)
+                finally:
+                    stream_closed.set()
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, assistant_msg = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Write a long essay",
+            model="test-model",
+        )
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        stopped = await mgr.stop_run(run)
+        assert stopped is True
+        await asyncio.wait_for(stream_closed.wait(), timeout=2.0)
+        assert run.status == "stopped"
+        done_ev = next(ev for ev in run.events if ev[1] == "done")
+        done_data = json.loads(done_ev[2])
+        assert done_data["stopped"] is True
+        assert done_data["node"]["content"] == "Partial answer"
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        saved_a = next(m for m in saved["messages"] if m["id"] == assistant_msg["id"])
+        assert saved_a["content"] == "Partial answer"
+
+    asyncio.run(scenario())
+
+
+def test_reactive_overflow_compaction_retries_and_persists_compaction_extra(
+    isolated_env, monkeypatch
+):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-compact", "name": "Long"})
+        m1 = store.create_message_branch(
+            user_hash,
+            conv["id"],
+            {"id": "m1", "role": "user", "content": "Earlier prompt " * 20, "timestamp": 100},
+        )
+        m2 = store.create_message_branch(
+            user_hash,
+            conv["id"],
+            {"id": "m2", "role": "assistant", "content": "Earlier reply " * 20, "parent": m1["id"], "timestamp": 101},
+        )
+
+        def make_stream(idx, _payload, _kwargs):
+            if idx == 0:
+                async def err_gen():
+                    yield b'{"error":{"message":"exceed_context_size: prompt is too long"}}'
+
+                return 400, err_gen()
+            if idx == 1:
+                # Compaction summary call (must omit KV conversation id)
+                async def sum_gen():
+                    yield _sse_chunk({"content": "Compact summary of earlier turns."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+                return 200, sum_gen()
+
+            async def final_gen():
+                yield _sse_chunk({"content": "Recovered after compaction!"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, final_gen()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, assistant_msg = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=m2["id"],
+            content="Follow-up question",
+            model="test-model",
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        assert len(calls) == 3
+        assert calls[1]["kwargs"]["conversation_id"] is None  # summary never evicts KV slot
+        assert run.final_node is not None
+        assert run.final_node["content"] == "Recovered after compaction!"
+        assert run.final_node["compaction"]["summary"] == "Compact summary of earlier turns."
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        saved_a = next(m for m in saved["messages"] if m["id"] == assistant_msg["id"])
+        assert any(item.get("type") == "chat_compaction" for item in (saved_a.get("extra") or []))
+
+    asyncio.run(scenario())
+
+
+def test_http_routes_start_replay_status_and_passage_block(isolated_env, monkeypatch):
+    store, _mgr = isolated_env
+    user_hash = account_hash("test-user")
+    store.upsert_conversation_tree(user_hash, {"id": "conv-http", "name": "Existing"})
+
+    def make_stream(_idx, _payload, _kwargs):
+        async def gen():
+            yield _sse_chunk({"content": "Hi via HTTP"}, finish_reason="stop")
+            yield b"data: [DONE]\n\n"
+
+        return 200, gen()
+
+    _patch_model_streams(monkeypatch, make_stream)
+
+    assert is_blocked_mcp_target(server_id="passage", url="https://example.com/mcp") is True
+    assert is_blocked_mcp_target(server_id="vault", url="https://passage.lost.plus/mcp") is True
+
+    client = TestClient(entrypoint.app)
+    resp = client.post(
+        "/history/conv-http/runs",
+        headers=AUTH_USER,
+        json={
+            "content": "hello",
+            "model": "test-model",
+            "mcpServers": [
+                {"id": "passage", "name": "Passage", "url": "https://passage.lost.plus/mcp"}
+            ],
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    run_id = body["runId"]
+
+    ev_resp = client.get(
+        f"/history/conv-http/runs/{run_id}/events?after=0",
+        headers=AUTH_USER,
+    )
+    assert ev_resp.status_code == 200
+    parsed = _parse_sse_events(ev_resp.text)
+    assert any(name == "done" and data["node"]["content"] == "Hi via HTTP" for _, name, data in parsed)
+
+    # Status query with ?runId= returns the completed snapshot.
+    status_resp = client.get(f"/history/conv-http/run?runId={run_id}", headers=AUTH_USER)
+    assert status_resp.status_code == 200
+    assert status_resp.json()["run"]["status"] == "completed"
+
+    # Replaying after the last seq yields no duplicate events.
+    last_seq = parsed[-1][0]
+    ev_resp2 = client.get(
+        f"/history/conv-http/runs/{run_id}/events?after={last_seq}",
+        headers=AUTH_USER,
+    )
+    assert ev_resp2.status_code == 200
+    assert _parse_sse_events(ev_resp2.text) == []
+
+    # Different user cannot read this run.
+    other_headers = {
+        config.INTERNAL_AUTH_SUB_HEADER: "other-user",
+        config.INTERNAL_AUTH_ROLE_HEADER: "user",
+    }
+    assert (
+        client.get(f"/history/conv-http/runs/{run_id}/events", headers=other_headers).status_code
+        == 404
+    )
+
+
+def test_proxy_forwards_mcp_session_for_chat_run_start_only_with_cookie(monkeypatch):
+    captured: list[dict] = []
+
+    class FakeUpstream:
+        status_code = 200
+        headers = {"content-type": "application/json"}
+
+        async def aiter_raw(self):
+            yield b'{"ok":true}'
+
+        async def aclose(self):
+            pass
+
+    class FakeClient:
+        def build_request(self, method, url, headers=None, params=None, content=None):
+            captured.append({"method": method, "url": url, "headers": dict(headers or {})})
+            return object()
+
+    async def fake_send(_client, _req, _request):
+        return FakeUpstream()
+
+    async def fake_auth(_request):
+        return AuthIdentity(sub="user-1", role="user", email="", name="", services=())
+
+    monkeypatch.setattr(proxy_app, "authenticate_public", fake_auth)
+    monkeypatch.setattr(proxy_app, "get_proxy_client", lambda: FakeClient())
+    monkeypatch.setattr(proxy_app, "send_while_connected", fake_send)
+
+    client = TestClient(proxy_app.app, cookies={config.AUTH_COOKIE_NAME: "sess-token-123"})
+    r1 = client.post(
+        "/history/conv-1/runs",
+        json={"model": "m", "content": "hi"},
+    )
+    assert r1.status_code == 200
+    assert captured[-1]["headers"].get(config.INTERNAL_MCP_SESSION_HEADER) == "sess-token-123"
+
+    r2 = client.post(
+        "/history/conv-1/runs",
+        headers={"Authorization": "Bearer api-key"},
+        json={"model": "m", "content": "hi"},
+    )
+    assert r2.status_code == 200
+    assert config.INTERNAL_MCP_SESSION_HEADER not in captured[-1]["headers"]
+
+
+def test_mcp_discovery_split_utf8_and_partial_persist_on_round2_error(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-mcp-utf8", "name": "Existing"})
+
+        async def fake_list_tools(self, **_kw):
+            return [
+                {
+                    "name": "search",
+                    "description": "Search docs",
+                    "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+                }
+            ]
+
+        async def fake_call_tool(self, name, args, **_kw):
+            return {"content": [{"type": "text", "text": f"Found {args.get('q')}"}], "isError": False}
+
+        monkeypatch.setattr("grimoire.chat_mcp.ServerMcpClient.list_tools", fake_list_tools)
+        monkeypatch.setattr("grimoire.chat_mcp.ServerMcpClient.call_tool", fake_call_tool)
+
+        korean_sse = _sse_chunk({"content": "안녕하세요"}, finish_reason=None)
+        # Split directly inside the first 3-byte UTF-8 Korean character.
+        split_at = korean_sse.index("안".encode("utf-8")) + 1
+
+        def make_stream(idx, _payload, _kwargs):
+            if idx == 0:
+                async def gen0():
+                    yield korean_sse[:split_at]
+                    yield korean_sse[split_at:]
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_mcp_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "mcp__exa__search",
+                                        "arguments": json.dumps({"q": "layers"}),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+
+                return 200, gen0()
+
+            async def gen1():
+                yield _sse_chunk({"content": "Partial round 2"})
+                raise RuntimeError("Upstream connection reset")
+
+            return 200, gen1()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="search layers",
+            model="test-model",
+            mcp_servers=[McpServerConfig(id="exa", name="Exa", url="https://mcp.exa.ai/mcp")],
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "error"
+        assert "Upstream connection reset" in (run.error or "")
+        assert run.final_node is not None
+        assert "안녕하세요" in run.final_node["content"]
+        assert "\ufffd" not in run.final_node["content"]
+        assert "Partial round 2" in run.final_node["content"]
+
+        # Verify SQLite persisted Round 1 assistant + tool result + Round 2 partial output!
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        roles = [m["role"] for m in saved["messages"]]
+        assert roles == ["user", "assistant", "tool", "assistant"]
+        assert saved["messages"][1]["content"] == "안녕하세요"
+        assert "Found layers" in saved["messages"][2]["content"]
+        assert saved["messages"][3]["content"] == "Partial round 2"
+
+    asyncio.run(scenario())
+
+
+def test_stop_during_mcp_discovery_finalizes_stopped_and_closes_stream(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-mcp-cancel", "name": "Existing"})
+
+        discovery_started = asyncio.Event()
+
+        async def slow_list_tools(self, **_kw):
+            discovery_started.set()
+            await asyncio.sleep(30)
+            return []
+
+        monkeypatch.setattr("grimoire.chat_mcp.ServerMcpClient.list_tools", slow_list_tools)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="search something",
+            model="test-model",
+            mcp_servers=[McpServerConfig(id="exa", name="Exa", url="https://mcp.exa.ai/mcp")],
+            mcp_session="cookie-secret",
+        )
+        await asyncio.wait_for(discovery_started.wait(), timeout=2.0)
+
+        stopped = await mgr.stop_run(run)
+        assert stopped is True
+        await asyncio.wait_for(run.task, timeout=2.0)
+
+        assert run.status == "stopped"
+        assert run.stream_closed is True
+        assert run.finished_at is not None
+        assert run.mcp_session == ""
+        assert mgr.get_active_run(user_hash, conv["id"]) is None
+        done_events = [json.loads(ev[2]) for ev in run.events if ev[1] == "done"]
+        assert len(done_events) == 1
+        assert done_events[0]["stopped"] is True
+
+    asyncio.run(scenario())
+
+
+def test_fleet_agents_md_and_read_skill_tool_execution(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-fleet", "name": "Existing"})
+
+        class FakeResp:
+            def __init__(self, status_code: int, body: dict):
+                self.status_code = status_code
+                self._body = body
+                self.text = json.dumps(body)
+
+            def json(self):
+                return self._body
+
+        class FakeHttpClient:
+            async def get(self, url, headers=None, params=None, timeout=None):
+                assert headers and "cookie-fleet" in headers.get("Cookie", "")
+                if params and params.get("path") == "SKILL.md":
+                    return FakeResp(200, {"text": "# Bro Skill\nExplain plainly."})
+                return FakeResp(200, {"files": [{"path": "SKILL.md"}, {"path": "notes.md"}]})
+
+        monkeypatch.setattr("grimoire.proxy.client.get_proxy_client", lambda: FakeHttpClient())
+
+        def make_stream(idx, payload, _kwargs):
+            if idx == 0:
+                async def gen0():
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_skill_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "fleet_read_skill",
+                                        "arguments": json.dumps({"name": "bro"}),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+
+                return 200, gen0()
+
+            async def gen1():
+                yield _sse_chunk({"content": "Plain answer."}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen1()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="explain this simply",
+            model="test-model",
+            mcp_session="cookie-fleet",
+            fleet={
+                "enabled": True,
+                "agentsMd": "Always keep replies concise.",
+                "skills": [
+                    {
+                        "name": "bro",
+                        "description": "Restate in plain language",
+                        "folder": "bro",
+                        "sourceKind": "folder",
+                    }
+                ],
+            },
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        assert len(calls) == 2
+        sys_msg = calls[0]["payload"]["messages"][0]["content"]
+        assert "Always keep replies concise." in sys_msg
+        assert "fleet_read_skill" in sys_msg
+        tool_names = [t["function"]["name"] for t in (calls[0]["payload"].get("tools") or [])]
+        assert "fleet_read_skill" in tool_names
+        tool_msg = next(m for m in calls[1]["payload"]["messages"] if m["role"] == "tool")
+        assert "Explain plainly." in tool_msg["content"]
+        assert "notes.md" in tool_msg["content"]
+
+    asyncio.run(scenario())
+
+
+def test_stop_during_llama_header_wait_releases_kv_slot_lock(isolated_env, monkeypatch):
+    from grimoire.proxy import llama as llama_proxy
+
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-lock", "name": "Existing"})
+
+        class FakeActive:
+            name = "test-model"
+            backend_type = "llama"
+            supports_kv_slots = True
+            port = 19999
+            gpu = 0
+            gpus = [0]
+            cfg = {"ctx-size": 8192}
+            inflight = 0
+
+            async def get_backend_model_id(self):
+                return "test-model"
+
+        class FakeKvStore:
+            async def save_conv(self, *_a, **_kw):
+                pass
+
+            async def restore_conv(self, *_a, **_kw):
+                pass
+
+        class FakeHttpClient:
+            def build_request(self, method, url, headers=None, json=None):
+                return {"method": method, "url": url, "headers": headers, "json": json}
+
+        active = FakeActive()
+        header_wait_started = asyncio.Event()
+
+        async def fake_with_fallback(_model_name, _req, attempt, replica=None, *, evict=None):
+            return await attempt(active)
+
+        async def blocked_send(_client, _req, _request):
+            header_wait_started.set()
+            await asyncio.sleep(30)
+
+        monkeypatch.setattr(entrypoint, "_with_fallback", fake_with_fallback)
+        monkeypatch.setattr(llama_proxy, "_kv_store", lambda _a: FakeKvStore())
+        monkeypatch.setattr(llama_proxy, "get_proxy_client", lambda: FakeHttpClient())
+        monkeypatch.setattr(llama_proxy, "send_while_connected", blocked_send)
+        monkeypatch.setattr(llama_proxy.plugin_manager, "before_request", lambda p, *a: p)
+
+        async def passthrough_before_backend(p, *a):
+            return p
+
+        monkeypatch.setattr(
+            llama_proxy.plugin_manager, "before_backend_request", passthrough_before_backend
+        )
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="trigger header wait",
+            model="test-model",
+        )
+        await asyncio.wait_for(header_wait_started.wait(), timeout=2.0)
+
+        slot_lock = llama_proxy._slot_lock(active)
+        assert slot_lock.locked() is True
+        assert active.inflight == 1
+
+        stopped = await mgr.stop_run(run)
+        assert stopped is True
+        await asyncio.wait_for(run.task, timeout=2.0)
+
+        assert run.status == "stopped"
+        assert run.stream_closed is True
+        assert slot_lock.locked() is False
+        assert active.inflight == 0
+
+    asyncio.run(scenario())
+
+
+def test_stop_before_stream_drain_starts_releases_kv_slot_lock_and_upstream(
+    isolated_env, monkeypatch
+):
+    from grimoire.proxy import llama as llama_proxy
+
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-handoff", "name": "Existing"})
+
+        class FakeActive:
+            name = "test-model"
+            backend_type = "llama"
+            supports_kv_slots = True
+            port = 19999
+            gpu = 0
+            gpus = [0]
+            cfg = {"ctx-size": 8192}
+            inflight = 0
+
+            async def get_backend_model_id(self):
+                return "test-model"
+
+        class FakeKvStore:
+            async def save_conv(self, *_a, **_kw):
+                pass
+
+            async def restore_conv(self, *_a, **_kw):
+                pass
+
+        class FakeUpstream:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+            closed = False
+
+            async def aiter_raw(self):
+                yield _sse_chunk({"content": "Should not leak"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeHttpClient:
+            def build_request(self, method, url, headers=None, json=None):
+                return {"method": method, "url": url, "headers": headers, "json": json}
+
+        active = FakeActive()
+        upstream = FakeUpstream()
+        run_ref: list = []
+
+        async def fake_with_fallback(_model_name, _req, attempt, replica=None, *, evict=None):
+            resp = await attempt(active)
+            # Mark stop right as response acquisition finishes, before _drain_stream starts.
+            run_ref[0].stop_requested = True
+            return resp
+
+        async def immediate_send(_client, _req, _request):
+            return upstream
+
+        monkeypatch.setattr(entrypoint, "_with_fallback", fake_with_fallback)
+        monkeypatch.setattr(llama_proxy, "_kv_store", lambda _a: FakeKvStore())
+        monkeypatch.setattr(llama_proxy, "get_proxy_client", lambda: FakeHttpClient())
+        monkeypatch.setattr(llama_proxy, "send_while_connected", immediate_send)
+        monkeypatch.setattr(llama_proxy.plugin_manager, "before_request", lambda p, *a: p)
+
+        async def passthrough_before_backend(p, *a):
+            return p
+
+        monkeypatch.setattr(
+            llama_proxy.plugin_manager, "before_backend_request", passthrough_before_backend
+        )
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="stop before drain",
+            model="test-model",
+        )
+        run_ref.append(run)
+        await asyncio.wait_for(run.task, timeout=2.0)
+
+        slot_lock = llama_proxy._slot_lock(active)
+        assert run.status == "stopped"
+        assert run.stream_closed is True
+        assert upstream.closed is True
+        assert slot_lock.locked() is False
+        assert active.inflight == 0
+
+    asyncio.run(scenario())
+
+
+def test_server_resolves_pending_fleet_snapshot_when_client_sends_enabled_only(
+    isolated_env, monkeypatch
+):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-fleet-lazy", "name": "Existing"})
+
+        class FakeResp:
+            def __init__(self, status_code: int, body: dict):
+                self.status_code = status_code
+                self._body = body
+
+            def json(self):
+                return self._body
+
+        class FakeHttpClient:
+            async def get(self, url, headers=None, params=None, timeout=None):
+                assert headers and "cookie-lazy" in headers.get("Cookie", "")
+                if url.endswith("/api/fleet/agents-md"):
+                    return FakeResp(200, {"present": True, "content": "Prefer short answers.", "size": 21})
+                if url.endswith("/api/fleet/skills/mine"):
+                    return FakeResp(
+                        200,
+                        {
+                            "folders": [{"folder": "bro", "description": "Plain language"}],
+                            "installs": [],
+                            "builtins": [],
+                        },
+                    )
+                return FakeResp(404, {})
+
+        monkeypatch.setattr("grimoire.proxy.client.get_proxy_client", lambda: FakeHttpClient())
+
+        def make_stream(_idx, _payload, _kwargs):
+            async def gen():
+                yield _sse_chunk({"content": "Got it."}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="hi",
+            model="test-model",
+            mcp_session="cookie-lazy",
+            fleet={"enabled": True},
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "completed"
+        sys_msg = calls[0]["payload"]["messages"][0]["content"]
+        assert "Prefer short answers." in sys_msg
+        assert "bro" in sys_msg
+        tool_names = [t["function"]["name"] for t in (calls[0]["payload"].get("tools") or [])]
+        assert "fleet_read_skill" in tool_names
+
+    asyncio.run(scenario())
+
+
+def test_sse_error_envelope_marks_run_error_and_persists_partial_text(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-sse-err", "name": "Existing"})
+
+        def make_stream(_idx, _payload, _kwargs):
+            async def gen():
+                yield _sse_chunk({"content": "Partial before crash"})
+                yield b'data: {"error":{"message":"Upstream stream failed"}}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, assistant_msg = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="say hi",
+            model="test-model",
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "error"
+        assert run.error == "Upstream stream failed"
+        assert run.final_node is not None
+        assert run.final_node["content"] == "Partial before crash"
+        assert run.final_node["error"] == "Upstream stream failed"
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        saved_a = next(m for m in saved["messages"] if m["id"] == assistant_msg["id"])
+        assert saved_a["content"] == "Partial before crash"
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_start_run_serializes_replacement_without_orphaning_active_run(
+    isolated_env, monkeypatch
+):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-race", "name": "Existing"})
+
+        run0_started = asyncio.Event()
+        release_winner = asyncio.Event()
+        stream_idx = 0
+
+        def make_stream(_idx, _payload, _kwargs):
+            nonlocal stream_idx
+            my_idx = stream_idx
+            stream_idx += 1
+
+            async def gen():
+                if my_idx == 0:
+                    run0_started.set()
+                    await asyncio.sleep(30)
+                else:
+                    await release_winner.wait()
+                    yield _sse_chunk({"content": f"Winner {my_idx}"}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run0, _u0, _a0 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="initial",
+            model="test-model",
+        )
+        await asyncio.wait_for(run0_started.wait(), timeout=2.0)
+
+        t1 = asyncio.create_task(
+            mgr.start_run(
+                user_hash=user_hash,
+                user_sub="test-user",
+                is_admin_caller=False,
+                conversation_id=conv["id"],
+                parent_id=None,
+                content="replacement 1",
+                model="test-model",
+            )
+        )
+        t2 = asyncio.create_task(
+            mgr.start_run(
+                user_hash=user_hash,
+                user_sub="test-user",
+                is_admin_caller=False,
+                conversation_id=conv["id"],
+                parent_id=None,
+                content="replacement 2",
+                model="test-model",
+            )
+        )
+        (run1, _, _), (run2, _, _) = await asyncio.gather(t1, t2)
+
+        assert run0.status == "stopped"
+        # First replacement must already be stopped before the second takes ownership.
+        assert run1.status == "stopped"
+        assert mgr.get_active_run(user_hash, conv["id"]) is run2
+
+        release_winner.set()
+        await asyncio.wait_for(run2.task, timeout=3.0)
+        assert run2.status == "completed"
+        assert mgr.get_active_run(user_hash, conv["id"]) is None
+
+    asyncio.run(scenario())
+
+
+def test_http_consumer_abandoned_after_first_chunk_releases_kv_lock_on_asyncgen_finalize(
+    isolated_env, monkeypatch
+):
+    import gc
+    from grimoire.proxy import llama as llama_proxy
+
+    async def scenario():
+        class FakeActive:
+            name = "test-model"
+            backend_type = "llama"
+            supports_kv_slots = True
+            port = 19999
+            gpu = 0
+            gpus = [0]
+            cfg = {"ctx-size": 8192}
+            inflight = 0
+
+            async def get_backend_model_id(self):
+                return "test-model"
+
+        class FakeKvStore:
+            async def save_conv(self, *_a, **_kw):
+                pass
+
+            async def restore_conv(self, *_a, **_kw):
+                pass
+
+        class FakeUpstream:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+            closed = False
+
+            async def aiter_raw(self):
+                yield _sse_chunk({"content": "chunk 1"})
+                yield _sse_chunk({"content": "chunk 2"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeHttpClient:
+            def build_request(self, method, url, headers=None, json=None):
+                return {"method": method, "url": url, "headers": headers, "json": json}
+
+        active = FakeActive()
+        upstream = FakeUpstream()
+
+        async def immediate_send(_client, _req, _request):
+            return upstream
+
+        monkeypatch.setattr(llama_proxy, "_kv_store", lambda _a: FakeKvStore())
+        monkeypatch.setattr(llama_proxy, "get_proxy_client", lambda: FakeHttpClient())
+        monkeypatch.setattr(llama_proxy, "send_while_connected", immediate_send)
+        monkeypatch.setattr(llama_proxy.plugin_manager, "before_request", lambda p, *a: p)
+
+        async def passthrough_before_backend(p, *a):
+            return p
+
+        monkeypatch.setattr(
+            llama_proxy.plugin_manager, "before_backend_request", passthrough_before_backend
+        )
+
+        send_blocked = asyncio.Event()
+
+        async def consumer():
+            resp = await llama_proxy._proxy_chat(
+                active.name,
+                {"model": active.name, "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                active,
+                user_hash="u1",
+                conversation_id="conv-send-cancel",
+            )
+            async for _chunk in resp.body_iterator:
+                # Simulate Starlette suspended inside `await send(...)` when client disconnects.
+                send_blocked.set()
+                await asyncio.sleep(30)
+
+        task = asyncio.create_task(consumer())
+        await asyncio.wait_for(send_blocked.wait(), timeout=2.0)
+
+        slot_lock = llama_proxy._slot_lock(active)
+        assert slot_lock.locked() is True
+        assert active.inflight == 1
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        del task
+
+        # Trigger async-generator finalization just like the event loop on abandoned ASGI responses.
+        gc.collect()
+        for _ in range(50):
+            if upstream.closed and not slot_lock.locked() and active.inflight == 0:
+                break
+            await asyncio.sleep(0.01)
+
+        assert upstream.closed is True
+        assert slot_lock.locked() is False
+        assert active.inflight == 0
+
+    asyncio.run(scenario())

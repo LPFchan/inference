@@ -156,6 +156,9 @@ async def _with_sse_keepalive(chunks, ping, interval=SSE_KEEPALIVE_SECONDS):
                     await pending
 
 
+_CHAT_RUN_START_PATH_RE = re.compile(r"^history/[^/]+/runs$")
+
+
 async def _forward_to_manager(
     request: Request, path: str, body: bytes, identity: AuthIdentity
 ) -> StreamingResponse:
@@ -171,6 +174,14 @@ async def _forward_to_manager(
             and "x-api-key" not in request.headers
             and target_url
             and config.is_first_party_mcp_target(urllib.parse.urlparse(target_url))
+        ):
+            headers[config.INTERNAL_MCP_SESSION_HEADER] = session
+    elif request.method == "POST" and _CHAT_RUN_START_PATH_RE.match(path):
+        session = request.cookies.get(config.AUTH_COOKIE_NAME, "")
+        if (
+            session
+            and "authorization" not in request.headers
+            and "x-api-key" not in request.headers
         ):
             headers[config.INTERNAL_MCP_SESSION_HEADER] = session
     req = client.build_request(

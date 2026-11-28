@@ -198,6 +198,36 @@ async def _rewrite_stream_model(stream, model_name):
         yield _rewrite_chunk_model(chunk, model_name)
 
 
+class _ManagedStream:
+    """Idempotent cleanup wrapper paired with a real async generator for ASGI finalization."""
+
+    def __init__(self, gen, on_close):
+        self._gen = gen
+        self._on_close = on_close
+        self._closed = False
+
+    async def aclose(self):
+        if self._closed:
+            return
+        self._closed = True
+        with anyio.CancelScope(shield=True):
+            try:
+                aclose = getattr(self._gen, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+            finally:
+                res = self._on_close()
+                if asyncio.iscoroutine(res):
+                    await res
+
+    async def iterate(self):
+        try:
+            async for chunk in self._gen:
+                yield chunk
+        finally:
+            await self.aclose()
+
+
 async def _proxy_chat(requested_model, payload, active, **kwargs):
     """Forward a chat request, counting it in flight on `active` until its response ends.
 
@@ -212,18 +242,19 @@ async def _proxy_chat(requested_model, payload, active, **kwargs):
     except BaseException:
         active.inflight -= 1
         raise
-    response.body_iterator = _release_when_done(response.body_iterator, active)
+    forward_managed = getattr(response, "_managed_stream", None)
+
+    async def _cleanup_proxy():
+        try:
+            if forward_managed is not None:
+                await forward_managed.aclose()
+        finally:
+            active.inflight -= 1
+
+    managed = _ManagedStream(response.body_iterator, _cleanup_proxy)
+    response.body_iterator = managed.iterate()
+    response._managed_stream = managed
     return response
-
-
-async def _release_when_done(body, active):
-    try:
-        async for chunk in body:
-            yield chunk
-    finally:
-        active.inflight -= 1
-        with anyio.CancelScope(shield=True):
-            await body.aclose()
 
 
 async def _forward_chat(
@@ -312,7 +343,7 @@ async def _forward_chat(
             ),
             request,
         )
-    except Exception:
+    except BaseException:
         if slot_guard is not None:
             slot_guard.release()
         raise
@@ -320,49 +351,55 @@ async def _forward_chat(
     non_streaming = not payload.get("stream", True)
 
     async def body_iter():
-        try:
-            stream = upstream.aiter_raw()
-            stream = plugin_manager.wrap_response_stream(stream, requested_name, model_cfg)
-            stream = _rewrite_stream_model(stream, requested_name)
-            if user_hash:
-                stream = _record_response_stream(
-                    stream,
-                    user_hash,
-                    history_conversation_id,
-                    requested_name,
-                    model_cfg,
-                    payload,
-                    gpu_index=_telemetry_gpu_index(active),
-                    record_history=upstream.status_code < 400,
-                    record_usage=record_usage,
-                )
-            if non_streaming:
-                body_parts = []
-                async for chunk in stream:
-                    body_parts.append(chunk)
-                body = b"".join(body_parts)
-                try:
-                    data = json.loads(body)
-                    if "choices" in data:
-                        data["context_window"] = model_cfg.get("ctx-size", config.DEFAULT_CTX_SIZE)
-                    body = json.dumps(data).encode()
-                except (json.JSONDecodeError, UnicodeDecodeError):
-                    pass
-                yield body
-            else:
-                async for chunk in stream:
-                    yield chunk
-        finally:
+        stream = upstream.aiter_raw()
+        stream = plugin_manager.wrap_response_stream(stream, requested_name, model_cfg)
+        stream = _rewrite_stream_model(stream, requested_name)
+        if user_hash:
+            stream = _record_response_stream(
+                stream,
+                user_hash,
+                history_conversation_id,
+                requested_name,
+                model_cfg,
+                payload,
+                gpu_index=_telemetry_gpu_index(active),
+                record_history=upstream.status_code < 400,
+                record_usage=record_usage,
+            )
+        if non_streaming:
+            body_parts = []
+            async for chunk in stream:
+                body_parts.append(chunk)
+            body = b"".join(body_parts)
             try:
-                with anyio.CancelScope(shield=True):
-                    await upstream.aclose()
-            finally:
-                if slot_guard is not None:
-                    slot_guard.release()
+                data = json.loads(body)
+                if "choices" in data:
+                    data["context_window"] = model_cfg.get("ctx-size", config.DEFAULT_CTX_SIZE)
+                body = json.dumps(data).encode()
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass
+            yield body
+        else:
+            async for chunk in stream:
+                yield chunk
+
+    async def _cleanup_forward():
+        try:
+            await upstream.aclose()
+        finally:
+            if slot_guard is not None:
+                slot_guard.release()
 
     resp_headers = {"x-request-id": requested_model}
     content_type = upstream.headers.get("content-type")
     if content_type:
         resp_headers["content-type"] = content_type
 
-    return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=resp_headers)
+    forward_managed = _ManagedStream(body_iter(), _cleanup_forward)
+    response = StreamingResponse(
+        forward_managed.iterate(),
+        status_code=upstream.status_code,
+        headers=resp_headers,
+    )
+    response._managed_stream = forward_managed
+    return response
