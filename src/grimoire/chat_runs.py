@@ -1060,6 +1060,17 @@ class _ChatSseProcessor:
         if not isinstance(parsed, dict):
             return False
 
+        err_obj = parsed.get("error")
+        if isinstance(err_obj, dict):
+            err_msg = err_obj.get("message")
+            if not isinstance(err_msg, str) or not err_msg.strip():
+                err_msg = json.dumps(err_obj)
+            err_code = err_obj.get("code")
+            status = err_code if isinstance(err_code, int) and 400 <= err_code < 600 else 502
+            raise ChatHttpError(status, err_msg)
+        if isinstance(err_obj, str) and err_obj.strip():
+            raise ChatHttpError(502, err_obj.strip())
+
         if isinstance(parsed.get("prompt_progress"), dict):
             pct = _compute_prefill_percent(parsed["prompt_progress"])
             if pct is not None:
@@ -1867,10 +1878,19 @@ class ChatRunManager:
     def __init__(self) -> None:
         self._runs: dict[str, ChatRun] = {}
         self._active_by_conv: dict[tuple[str, str], str] = {}
+        self._conv_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._mcp_tools_cache: dict[tuple[str, str], tuple[list[dict[str, Any]], float]] = {}
         self._conv_tool_snapshots: dict[
             tuple[str, str], tuple[str, list[dict[str, Any]], dict[str, dict[str, Any]]]
         ] = {}
+
+    def _conv_lock(self, user_hash: str, conv_id: str) -> asyncio.Lock:
+        key = (user_hash, conv_id)
+        lock = self._conv_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._conv_locks[key] = lock
+        return lock
 
     def prune_expired(self) -> None:
         now = time.monotonic()
@@ -1885,6 +1905,9 @@ class ChatRunManager:
             finished.sort()
             for _, old_id in finished[: len(finished) - MAX_RETAINED_FINISHED_RUNS]:
                 self._runs.pop(old_id, None)
+        for key, lock in list(self._conv_locks.items()):
+            if not lock.locked() and key not in self._active_by_conv:
+                self._conv_locks.pop(key, None)
 
     def get_run(self, user_hash: str, conv_id: str, run_id: str) -> ChatRun | None:
         run = self._runs.get(run_id)
@@ -1951,99 +1974,100 @@ class ChatRunManager:
     ) -> tuple[ChatRun, dict[str, Any], dict[str, Any]]:
         from grimoire.entrypoint import history_store
 
-        self.prune_expired()
-        await self.stop_conversation(user_hash, conversation_id)
+        async with self._conv_lock(user_hash, conversation_id):
+            self.prune_expired()
+            await self.stop_conversation(user_hash, conversation_id)
 
-        conv_raw = history_store.get_conversation_tree(user_hash, conversation_id)
-        nodes, server_tail_ids, _, folded_id_map = fold_conversation_tree(conv_raw)
-        was_blank = not any(n.get("role") != "system" for n in nodes.values())
+            conv_raw = history_store.get_conversation_tree(user_hash, conversation_id)
+            nodes, server_tail_ids, _, folded_id_map = fold_conversation_tree(conv_raw)
+            was_blank = not any(n.get("role") != "system" for n in nodes.values())
 
-        now = _now_ms()
-        user_msg_id = f"msg_u_{uuid.uuid4()}"
-        assistant_msg_id = f"msg_a_{uuid.uuid4()}"
+            now = _now_ms()
+            user_msg_id = f"msg_u_{uuid.uuid4()}"
+            assistant_msg_id = f"msg_a_{uuid.uuid4()}"
 
-        logical_parent_id = folded_id_map.get(parent_id, parent_id) if parent_id else None
-        server_parent_id = (
-            server_tail_ids.get(logical_parent_id, logical_parent_id)
-            if logical_parent_id
-            else None
-        )
-        user_extra = encode_extra_from_node(attachments=attachments, citations=citations)
-        user_payload: dict[str, Any] = {
-            "id": user_msg_id,
-            "role": "user",
-            "type": "text",
-            "content": content,
-            "parent": server_parent_id,
-            "timestamp": now,
-        }
-        if user_extra:
-            user_payload["extra"] = user_extra
+            logical_parent_id = folded_id_map.get(parent_id, parent_id) if parent_id else None
+            server_parent_id = (
+                server_tail_ids.get(logical_parent_id, logical_parent_id)
+                if logical_parent_id
+                else None
+            )
+            user_extra = encode_extra_from_node(attachments=attachments, citations=citations)
+            user_payload: dict[str, Any] = {
+                "id": user_msg_id,
+                "role": "user",
+                "type": "text",
+                "content": content,
+                "parent": server_parent_id,
+                "timestamp": now,
+            }
+            if user_extra:
+                user_payload["extra"] = user_extra
 
-        created_user = history_store.create_message_branch(user_hash, conversation_id, user_payload)
+            created_user = history_store.create_message_branch(user_hash, conversation_id, user_payload)
 
-        assistant_payload: dict[str, Any] = {
-            "id": assistant_msg_id,
-            "role": "assistant",
-            "type": "text",
-            "content": "",
-            "parent": user_msg_id,
-            "timestamp": now + 1,
-            "model": model,
-        }
-        created_assistant = history_store.create_message_branch(
-            user_hash, conversation_id, assistant_payload
-        )
+            assistant_payload: dict[str, Any] = {
+                "id": assistant_msg_id,
+                "role": "assistant",
+                "type": "text",
+                "content": "",
+                "parent": user_msg_id,
+                "timestamp": now + 1,
+                "model": model,
+            }
+            created_assistant = history_store.create_message_branch(
+                user_hash, conversation_id, assistant_payload
+            )
 
-        current_name = str(conv_raw.get("name") or "")
-        new_title: str | None = None
-        if was_blank and (not current_name or current_name == "New chat"):
-            trimmed = content.strip()
-            if trimmed:
-                new_title = f"{trimmed[:48]}…" if len(trimmed) > 48 else trimmed
-        expected_title = new_title or current_name
-        patch_body: dict[str, Any] = {"currNode": assistant_msg_id, "lastModified": now + 1}
-        if new_title:
-            patch_body["name"] = new_title
-        history_store.patch_conversation_tree(user_hash, conversation_id, patch_body)
+            current_name = str(conv_raw.get("name") or "")
+            new_title: str | None = None
+            if was_blank and (not current_name or current_name == "New chat"):
+                trimmed = content.strip()
+                if trimmed:
+                    new_title = f"{trimmed[:48]}…" if len(trimmed) > 48 else trimmed
+            expected_title = new_title or current_name
+            patch_body: dict[str, Any] = {"currNode": assistant_msg_id, "lastModified": now + 1}
+            if new_title:
+                patch_body["name"] = new_title
+            history_store.patch_conversation_tree(user_hash, conversation_id, patch_body)
 
-        filtered_servers = [
-            srv
-            for srv in (mcp_servers or [])
-            if not is_blocked_mcp_target(server_id=srv.id, url=srv.url)
-        ]
+            filtered_servers = [
+                srv
+                for srv in (mcp_servers or [])
+                if not is_blocked_mcp_target(server_id=srv.id, url=srv.url)
+            ]
 
-        run = ChatRun(
-            run_id=f"run_{uuid.uuid4()}",
-            conversation_id=conversation_id,
-            user_hash=user_hash,
-            user_sub=user_sub,
-            is_admin_caller=is_admin_caller,
-            user_message_id=user_msg_id,
-            assistant_message_id=assistant_msg_id,
-            model=model,
-            assistant_timestamp=now + 1,
-            expected_title=expected_title,
-            was_blank_conversation=was_blank,
-            system_prompt=system_prompt,
-            local_date=(local_date or datetime.now().strftime("%Y-%m-%d")),
-            aspect_ratio=aspect_ratio,
-            reasoning_effort=reasoning_effort,
-            mcp_servers=filtered_servers,
-            mcp_session=mcp_session,
-            fleet=fleet if isinstance(fleet, dict) else None,
-            title=expected_title,
-        )
-        self._runs[run.run_id] = run
-        self._active_by_conv[(user_hash, conversation_id)] = run.run_id
-        run.task = asyncio.create_task(self._execute_run(run))
+            run = ChatRun(
+                run_id=f"run_{uuid.uuid4()}",
+                conversation_id=conversation_id,
+                user_hash=user_hash,
+                user_sub=user_sub,
+                is_admin_caller=is_admin_caller,
+                user_message_id=user_msg_id,
+                assistant_message_id=assistant_msg_id,
+                model=model,
+                assistant_timestamp=now + 1,
+                expected_title=expected_title,
+                was_blank_conversation=was_blank,
+                system_prompt=system_prompt,
+                local_date=(local_date or datetime.now().strftime("%Y-%m-%d")),
+                aspect_ratio=aspect_ratio,
+                reasoning_effort=reasoning_effort,
+                mcp_servers=filtered_servers,
+                mcp_session=mcp_session,
+                fleet=fleet if isinstance(fleet, dict) else None,
+                title=expected_title,
+            )
+            self._runs[run.run_id] = run
+            self._active_by_conv[(user_hash, conversation_id)] = run.run_id
+            run.task = asyncio.create_task(self._execute_run(run))
 
-        # Return logical parentId on created_user for the client's folded tree.
-        client_user = dict(created_user)
-        client_user["parent"] = parent_id
-        client_assistant = dict(created_assistant)
-        client_assistant["parent"] = user_msg_id
-        return run, client_user, client_assistant
+            # Return logical parentId on created_user for the client's folded tree.
+            client_user = dict(created_user)
+            client_user["parent"] = parent_id
+            client_assistant = dict(created_assistant)
+            client_assistant["parent"] = user_msg_id
+            return run, client_user, client_assistant
 
     async def _gather_mcp_tools(
         self, run: ChatRun

@@ -973,3 +973,121 @@ def test_server_resolves_pending_fleet_snapshot_when_client_sends_enabled_only(
         assert "fleet_read_skill" in tool_names
 
     asyncio.run(scenario())
+
+
+def test_sse_error_envelope_marks_run_error_and_persists_partial_text(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-sse-err", "name": "Existing"})
+
+        def make_stream(_idx, _payload, _kwargs):
+            async def gen():
+                yield _sse_chunk({"content": "Partial before crash"})
+                yield b'data: {"error":{"message":"Upstream stream failed"}}\n\n'
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, assistant_msg = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="say hi",
+            model="test-model",
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+
+        assert run.status == "error"
+        assert run.error == "Upstream stream failed"
+        assert run.final_node is not None
+        assert run.final_node["content"] == "Partial before crash"
+        assert run.final_node["error"] == "Upstream stream failed"
+
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        saved_a = next(m for m in saved["messages"] if m["id"] == assistant_msg["id"])
+        assert saved_a["content"] == "Partial before crash"
+
+    asyncio.run(scenario())
+
+
+def test_concurrent_start_run_serializes_replacement_without_orphaning_active_run(
+    isolated_env, monkeypatch
+):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-race", "name": "Existing"})
+
+        run0_started = asyncio.Event()
+        release_winner = asyncio.Event()
+        stream_idx = 0
+
+        def make_stream(_idx, _payload, _kwargs):
+            nonlocal stream_idx
+            my_idx = stream_idx
+            stream_idx += 1
+
+            async def gen():
+                if my_idx == 0:
+                    run0_started.set()
+                    await asyncio.sleep(30)
+                else:
+                    await release_winner.wait()
+                    yield _sse_chunk({"content": f"Winner {my_idx}"}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run0, _u0, _a0 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="initial",
+            model="test-model",
+        )
+        await asyncio.wait_for(run0_started.wait(), timeout=2.0)
+
+        t1 = asyncio.create_task(
+            mgr.start_run(
+                user_hash=user_hash,
+                user_sub="test-user",
+                is_admin_caller=False,
+                conversation_id=conv["id"],
+                parent_id=None,
+                content="replacement 1",
+                model="test-model",
+            )
+        )
+        t2 = asyncio.create_task(
+            mgr.start_run(
+                user_hash=user_hash,
+                user_sub="test-user",
+                is_admin_caller=False,
+                conversation_id=conv["id"],
+                parent_id=None,
+                content="replacement 2",
+                model="test-model",
+            )
+        )
+        (run1, _, _), (run2, _, _) = await asyncio.gather(t1, t2)
+
+        assert run0.status == "stopped"
+        # First replacement must already be stopped before the second takes ownership.
+        assert run1.status == "stopped"
+        assert mgr.get_active_run(user_hash, conv["id"]) is run2
+
+        release_winner.set()
+        await asyncio.wait_for(run2.task, timeout=3.0)
+        assert run2.status == "completed"
+        assert mgr.get_active_run(user_hash, conv["id"]) is None
+
+    asyncio.run(scenario())
