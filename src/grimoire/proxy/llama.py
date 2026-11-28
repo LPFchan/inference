@@ -199,22 +199,12 @@ async def _rewrite_stream_model(stream, model_name):
 
 
 class _ManagedStream:
-    """Async iterator whose cleanup runs even if aclose() is called before iteration starts."""
+    """Idempotent cleanup wrapper paired with a real async generator for ASGI finalization."""
 
     def __init__(self, gen, on_close):
         self._gen = gen
         self._on_close = on_close
         self._closed = False
-
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        try:
-            return await self._gen.__anext__()
-        except BaseException:
-            await self.aclose()
-            raise
 
     async def aclose(self):
         if self._closed:
@@ -229,6 +219,13 @@ class _ManagedStream:
                 res = self._on_close()
                 if asyncio.iscoroutine(res):
                     await res
+
+    async def iterate(self):
+        try:
+            async for chunk in self._gen:
+                yield chunk
+        finally:
+            await self.aclose()
 
 
 async def _proxy_chat(requested_model, payload, active, **kwargs):
@@ -245,15 +242,19 @@ async def _proxy_chat(requested_model, payload, active, **kwargs):
     except BaseException:
         active.inflight -= 1
         raise
-    response.body_iterator = _release_when_done(response.body_iterator, active)
+    forward_managed = getattr(response, "_managed_stream", None)
+
+    async def _cleanup_proxy():
+        try:
+            if forward_managed is not None:
+                await forward_managed.aclose()
+        finally:
+            active.inflight -= 1
+
+    managed = _ManagedStream(response.body_iterator, _cleanup_proxy)
+    response.body_iterator = managed.iterate()
+    response._managed_stream = managed
     return response
-
-
-def _release_when_done(body, active):
-    def _dec_inflight():
-        active.inflight -= 1
-
-    return _ManagedStream(body, _dec_inflight)
 
 
 async def _forward_chat(
@@ -394,8 +395,11 @@ async def _forward_chat(
     if content_type:
         resp_headers["content-type"] = content_type
 
-    return StreamingResponse(
-        _ManagedStream(body_iter(), _cleanup_forward),
+    forward_managed = _ManagedStream(body_iter(), _cleanup_forward)
+    response = StreamingResponse(
+        forward_managed.iterate(),
         status_code=upstream.status_code,
         headers=resp_headers,
     )
+    response._managed_stream = forward_managed
+    return response

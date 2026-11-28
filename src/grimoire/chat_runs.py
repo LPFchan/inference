@@ -1728,12 +1728,19 @@ async def _stream_completion_inprocess(
     try:
         return await _run_cancellable(run, _drain_stream())
     finally:
-        aclose = getattr(body_iter, "aclose", None)
-        if callable(aclose):
+        managed = getattr(response, "_managed_stream", None)
+        if managed is not None:
             try:
-                await aclose()
+                await managed.aclose()
             except Exception:
                 pass
+        else:
+            aclose = getattr(body_iter, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                except Exception:
+                    pass
 
 
 async def _run_compaction_summary(

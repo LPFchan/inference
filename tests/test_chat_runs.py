@@ -1091,3 +1091,108 @@ def test_concurrent_start_run_serializes_replacement_without_orphaning_active_ru
         assert mgr.get_active_run(user_hash, conv["id"]) is None
 
     asyncio.run(scenario())
+
+
+def test_http_consumer_abandoned_after_first_chunk_releases_kv_lock_on_asyncgen_finalize(
+    isolated_env, monkeypatch
+):
+    import gc
+    from grimoire.proxy import llama as llama_proxy
+
+    async def scenario():
+        class FakeActive:
+            name = "test-model"
+            backend_type = "llama"
+            supports_kv_slots = True
+            port = 19999
+            gpu = 0
+            gpus = [0]
+            cfg = {"ctx-size": 8192}
+            inflight = 0
+
+            async def get_backend_model_id(self):
+                return "test-model"
+
+        class FakeKvStore:
+            async def save_conv(self, *_a, **_kw):
+                pass
+
+            async def restore_conv(self, *_a, **_kw):
+                pass
+
+        class FakeUpstream:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+            closed = False
+
+            async def aiter_raw(self):
+                yield _sse_chunk({"content": "chunk 1"})
+                yield _sse_chunk({"content": "chunk 2"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            async def aclose(self):
+                self.closed = True
+
+        class FakeHttpClient:
+            def build_request(self, method, url, headers=None, json=None):
+                return {"method": method, "url": url, "headers": headers, "json": json}
+
+        active = FakeActive()
+        upstream = FakeUpstream()
+
+        async def immediate_send(_client, _req, _request):
+            return upstream
+
+        monkeypatch.setattr(llama_proxy, "_kv_store", lambda _a: FakeKvStore())
+        monkeypatch.setattr(llama_proxy, "get_proxy_client", lambda: FakeHttpClient())
+        monkeypatch.setattr(llama_proxy, "send_while_connected", immediate_send)
+        monkeypatch.setattr(llama_proxy.plugin_manager, "before_request", lambda p, *a: p)
+
+        async def passthrough_before_backend(p, *a):
+            return p
+
+        monkeypatch.setattr(
+            llama_proxy.plugin_manager, "before_backend_request", passthrough_before_backend
+        )
+
+        send_blocked = asyncio.Event()
+
+        async def consumer():
+            resp = await llama_proxy._proxy_chat(
+                active.name,
+                {"model": active.name, "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                active,
+                user_hash="u1",
+                conversation_id="conv-send-cancel",
+            )
+            async for _chunk in resp.body_iterator:
+                # Simulate Starlette suspended inside `await send(...)` when client disconnects.
+                send_blocked.set()
+                await asyncio.sleep(30)
+
+        task = asyncio.create_task(consumer())
+        await asyncio.wait_for(send_blocked.wait(), timeout=2.0)
+
+        slot_lock = llama_proxy._slot_lock(active)
+        assert slot_lock.locked() is True
+        assert active.inflight == 1
+
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        del task
+
+        # Trigger async-generator finalization just like the event loop on abandoned ASGI responses.
+        gc.collect()
+        for _ in range(50):
+            if upstream.closed and not slot_lock.locked() and active.inflight == 0:
+                break
+            await asyncio.sleep(0.01)
+
+        assert upstream.closed is True
+        assert slot_lock.locked() is False
+        assert active.inflight == 0
+
+    asyncio.run(scenario())
