@@ -1,4 +1,4 @@
-{#- kortexa's Inkling 2 template (thinking switch, effort as a name) without its forced `<|message_model|><|content_text|>` generation prompt: the model writes its own headers, as the released template and SGLang have it, so it can think and call tools. -#}
+{#- kortexa's Inkling 2 template (thinking switch, effort as a name): leaves the generation prompt open when thinking is on or tools are offered so the model writes its own headers, and opens `<|message_model|><|content_text|>` when thinking is off without tools so `reasoning_effort: "none"` / `enable_thinking: false` actually skips thinking. -#}
 {%- if enable_thinking is not defined or not enable_thinking -%}{%- set reasoning_effort = "none" -%}{%- endif -%}{%- set effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7, "high": 0.9, "xhigh": 0.99, "max": 0.99} -%}
 {%- set role_token = {"user": "<|message_user|>", "assistant": "<|message_model|>", "system": "<|message_system|>", "tool": "<|message_tool|>"} -%}
 
@@ -124,4 +124,7 @@
 
 {%- if not state.effort_emitted -%}
     {{- emit_thinking_effort() -}}
+{%- endif -%}
+{%- if add_generation_prompt is defined and add_generation_prompt and not tools and (enable_thinking is not defined or not enable_thinking or (reasoning_effort is defined and reasoning_effort == "none")) -%}
+    {{- "<|message_model|><|content_text|>" -}}
 {%- endif -%}

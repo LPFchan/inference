@@ -7,7 +7,7 @@ through kortexa's TensorFold fork (branch `kortexa-ai/inkling2-draft`, `e2614feb
 | File | What it is |
 | --- | --- |
 | `0001-inkling2-spark.patch` | Our 49 engine commits on `e2614feb` (`git am`): speed (incl. spill-free `tf_ik_mix`, GQA-grouped `tf_ik_draft_attention`, vectorized 1024-thread `tf_ik_top1`, single-download `verify()`, and CUDA graphs for `draft.propose` and multi-stream `verifyBatch`), the refusal edit per request, Inkling's reply messages (thinking, tool calls), NVFP4 KV caches, up to 4 streams at once, unlimited images with per-image token caps and chunked encoding, temperature sampling, exact-length turn reuse (`len - 1`) and in-place idle pool adoption. |
-| `inkling2.jinja` | The chat template `serve-rank.sh` passes: kortexa's, without the forced text opener, so the model writes its own message headers. |
+| `inkling2.jinja` | The chat template `serve-rank.sh` passes: kortexa's, leaving the generation prompt open when thinking is on or tools are offered so the model writes its own headers, and opening `<|message_model|><|content_text|>` when thinking is off without tools. |
 | `serve-rank.sh` | One rank, natively (no Docker). Rank 0 on spark2 serves the API; rank 1 on spark1 reads spark2's models over NFS. |
 | `pair.sh` | Both ranks from spark2: ships the binary to spark1, starts rank 1 there, runs rank 0 in the foreground. |
 | `inkling2-tensorfold.service` | The systemd user unit on spark2 that runs `pair.sh` on port 8889. |

@@ -494,12 +494,12 @@ def _build_title_payload(
         payload = apply_chat_template_kwargs(payload, cfg, family_defaults)
     elif "none" in efforts or family == "inkling":
         payload["reasoning_effort"] = "none"
-        payload["max_tokens"] = 48
+        payload["max_tokens"] = 256
     elif "low" in efforts:
         payload["reasoning_effort"] = "low"
         payload["max_tokens"] = 256
     else:
-        payload["max_tokens"] = 64
+        payload["max_tokens"] = 256
         if not is_hosted:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
             payload = apply_chat_template_kwargs(payload, cfg, family_defaults)
@@ -586,13 +586,25 @@ async def _call_title_completion(model_name: str, prompt_text: str, user_hash: s
     try:
         body = response.json()
         choices = body.get("choices") or []
-        message = choices[0].get("message") if choices and isinstance(choices[0], dict) else None
+        choice = choices[0] if choices and isinstance(choices[0], dict) else None
+        message = choice.get("message") if isinstance(choice, dict) else None
         content = message.get("content") if isinstance(message, dict) else None
     except (ValueError, AttributeError, IndexError, TypeError) as exc:
         logger.warning("Malformed title completion response from '%s': %s", model_name, exc)
         return None
 
-    return content if isinstance(content, str) else None
+    if not isinstance(content, str) or not content.strip():
+        finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+        reasoning = message.get("reasoning_content") if isinstance(message, dict) else None
+        logger.warning(
+            "Title completion for '%s' returned empty content (finish_reason=%s, reasoning_chars=%d)",
+            model_name,
+            finish_reason,
+            len(reasoning) if isinstance(reasoning, str) else 0,
+        )
+        return None
+
+    return content
 
 
 def _should_skip_title(current_name: str, expected_title: str | None, force: bool) -> bool:

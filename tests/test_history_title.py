@@ -228,7 +228,7 @@ def test_title_generation_tree_extracts_clean_text_and_preserves_last_modified(t
     assert "x-grimoire-kv-conversation-id" not in seen["headers"]
     assert seen["json"]["stream"] is False
     assert seen["json"]["reasoning_effort"] == "none"
-    assert seen["json"]["max_tokens"] == 48
+    assert seen["json"]["max_tokens"] == 256
     assert "tools" not in seen["json"]
     prompt = seen["json"]["messages"][0]["content"]
     assert "Why does pytest hang on TestClient?" in prompt
@@ -887,3 +887,85 @@ def test_run_title_backfill_once_continues_past_unavailable_local_conv(title_env
     assert stats["skipped"] == 1
     assert store.get_conversation_tree(user_a, "c-local-unloaded")["name"] == "New chat"
     assert store.get_conversation_tree(user_a, "c-remote")["name"] == "Remote Model Backfill"
+
+
+def test_empty_title_completion_logs_warning_with_finish_reason_and_reasoning_chars(
+    title_env, monkeypatch, caplog
+):
+    store, _, _, client, headers = title_env
+    user_hash = auth.account_hash("user-1")
+
+    conv = store.create_conversation(
+        user_hash,
+        title="New chat",
+        model="Inkling-2-Small",
+        messages=[{"role": "user", "content": "Why did this truncate?"}],
+    )
+
+    async def handler(req: httpx.Request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "",
+                            "reasoning_content": "Thinking about a title...",
+                        },
+                        "finish_reason": "length",
+                    }
+                ]
+            },
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(history_route, "get_proxy_client", lambda: http_client)
+
+    with caplog.at_level("WARNING", logger=history_route.__name__):
+        resp = client.post(f"/history/{conv['id']}/title", headers=headers)
+    asyncio.run(http_client.aclose())
+
+    assert resp.status_code == 200
+    assert resp.json() == {"conversation_id": conv["id"], "title": None}
+    assert any(
+        "returned empty content" in rec.message
+        and "finish_reason=length" in rec.message
+        and "reasoning_chars=25" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_inkling2_jinja_opens_text_header_only_when_thinking_off_without_tools():
+    jinja2 = pytest.importorskip("jinja2")
+    from pathlib import Path
+
+    template_path = Path(__file__).resolve().parents[1] / "etc/spark/inkling2/inkling2.jinja"
+    env = jinja2.Environment()
+    env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False, **kw)
+    tpl = env.from_string(template_path.read_text(encoding="utf-8"))
+    msgs = [{"role": "user", "content": "Hello"}]
+    tools = [{"type": "function", "function": {"name": "ping", "description": "ping", "parameters": {}}}]
+
+    off_no_tools = tpl.render(messages=msgs, enable_thinking=False, add_generation_prompt=True)
+    assert "Thinking effort level: 0" in off_no_tools
+    assert off_no_tools.endswith("<|message_model|><|content_text|>")
+
+    none_effort = tpl.render(
+        messages=msgs, enable_thinking=True, reasoning_effort="none", add_generation_prompt=True
+    )
+    assert none_effort.endswith("<|message_model|><|content_text|>")
+
+    on_high = tpl.render(
+        messages=msgs, enable_thinking=True, reasoning_effort="high", add_generation_prompt=True
+    )
+    assert "Thinking effort level: 0.9" in on_high
+    assert not on_high.endswith("<|message_model|><|content_text|>")
+
+    off_with_tools = tpl.render(
+        messages=msgs, tools=tools, enable_thinking=False, add_generation_prompt=True
+    )
+    assert not off_with_tools.endswith("<|message_model|><|content_text|>")
+
+    no_gen_prompt = tpl.render(messages=msgs, enable_thinking=False, add_generation_prompt=False)
+    assert not no_gen_prompt.endswith("<|message_model|><|content_text|>")
