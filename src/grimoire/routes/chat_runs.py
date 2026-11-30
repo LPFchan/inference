@@ -176,6 +176,40 @@ async def stream_chat_run_events(conversation_id: str, run_id: str, request: Req
     )
 
 
+@router.post("/history/{conversation_id}/runs/{run_id}/question")
+async def answer_chat_run_question(conversation_id: str, run_id: str, request: Request):
+    """Deliver user answers (or dismissal) for a pending `question` tool call."""
+    _, user_hash = require_api(request)
+    run = chat_run_manager.get_run(user_hash, conversation_id, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+    try:
+        data = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
+
+    request_id = data.get("requestId")
+    if not isinstance(request_id, str) or not request_id.strip():
+        raise HTTPException(status_code=400, detail="Missing 'requestId'")
+
+    raw_answers = data.get("answers")
+    answers: list[list[str]] | None
+    if raw_answers is None:
+        answers = None
+    elif isinstance(raw_answers, list):
+        answers = [
+            [str(item) for item in row] if isinstance(row, list) else [str(row)]
+            for row in raw_answers
+        ]
+    else:
+        raise HTTPException(status_code=400, detail="'answers' must be a list of string lists or null")
+
+    answered = run.answer_question(request_id.strip(), answers)
+    return {"answered": answered, "runId": run_id, "requestId": request_id.strip()}
+
+
 @router.post("/history/{conversation_id}/runs/{run_id}/stop")
 async def stop_chat_run(conversation_id: str, run_id: str, request: Request):
     """Explicitly cancel a running server-side chat turn."""

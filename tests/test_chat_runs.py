@@ -1196,3 +1196,365 @@ def test_http_consumer_abandoned_after_first_chunk_releases_kv_lock_on_asyncgen_
         assert active.inflight == 0
 
     asyncio.run(scenario())
+
+
+def test_artifact_create_and_edit_persist_and_rehydrate_across_turns(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-art", "name": "Artifacts"})
+
+        created_artifact_id: list[str] = []
+
+        def make_stream(idx, payload, _kwargs):
+            async def gen():
+                if idx == 0:
+                    tool_names = [t["function"]["name"] for t in (payload.get("tools") or [])]
+                    assert "artifact_create" in tool_names
+                    assert "artifact_edit" in tool_names
+                    assert "question" in tool_names
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_art_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "artifact_create",
+                                        "arguments": json.dumps(
+                                            {
+                                                "name": "guide.md",
+                                                "mime_type": "text/markdown",
+                                                "content": "# Draft v1\nHello",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                elif idx == 1:
+                    tool_msg = next(
+                        m for m in reversed(payload["messages"]) if m.get("role") == "tool"
+                    )
+                    assert "Created artifact " in tool_msg["content"]
+                    art_id = tool_msg["content"].split("Created artifact ", 1)[1].split(":", 1)[0]
+                    created_artifact_id.append(art_id)
+                    yield _sse_chunk({"content": "Created guide.md for you."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+                elif idx == 2:
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_art_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "artifact_edit",
+                                        "arguments": json.dumps(
+                                            {
+                                                "artifact_id": created_artifact_id[0],
+                                                "content": "# Draft v2\nUpdated",
+                                            }
+                                        ),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                else:
+                    yield _sse_chunk({"content": "Updated guide.md."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run1, _u1, a1 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Make a guide",
+            model="test-model",
+        )
+        await asyncio.wait_for(run1.task, timeout=3.0)
+        assert run1.status == "completed"
+        assert run1.final_node is not None
+        assert len(run1.final_node.get("artifacts") or []) == 1
+        art1 = run1.final_node["artifacts"][0]
+        assert art1["artifactId"] == created_artifact_id[0]
+        assert art1["name"] == "guide.md"
+        assert art1["content"] == "# Draft v1\nHello"
+
+        # Delta event carried the artifact for live auto-open
+        delta_events = [json.loads(p) for _, name, p in run1.events if name == "delta"]
+        assert any(
+            isinstance(d.get("artifact"), dict) and d["artifact"]["artifactId"] == created_artifact_id[0]
+            for d in delta_events
+        )
+
+        # Persisted tool message has legacy-compatible artifact extra
+        saved_tree = store.get_conversation_tree(user_hash, conv["id"])
+        tool_msgs = [m for m in saved_tree["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        assert tool_msgs[0]["extra"][0]["presentation"] == "artifact"
+        assert tool_msgs[0]["extra"][0]["artifactId"] == created_artifact_id[0]
+
+        # Turn 2 edits the artifact rehydrated from SQLite history
+        run2, _u2, _a2 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=a1["id"],
+            content="Update it to v2",
+            model="test-model",
+        )
+        await asyncio.wait_for(run2.task, timeout=3.0)
+        assert run2.status == "completed"
+        assert run2.final_node is not None
+        assert run2.final_node["artifacts"][0]["artifactId"] == created_artifact_id[0]
+        assert run2.final_node["artifacts"][0]["content"] == "# Draft v2\nUpdated"
+
+    asyncio.run(scenario())
+
+
+def test_question_tool_pauses_exposes_pending_and_resumes_via_route(isolated_env, monkeypatch):
+    import time as _time
+
+    store, mgr = isolated_env
+    user_hash = account_hash("test-user")
+    conv = store.upsert_conversation_tree(user_hash, {"id": "conv-q-http", "name": "Questions"})
+
+    def make_stream(idx, payload, _kwargs):
+        async def gen():
+            if idx == 0:
+                yield _sse_chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_q_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "question",
+                                    "arguments": json.dumps(
+                                        {
+                                            "questions": [
+                                                {
+                                                    "header": "Format",
+                                                    "question": "Which format should I use?",
+                                                    "type": "single_choice",
+                                                    "options": [
+                                                        {
+                                                            "label": "Markdown",
+                                                            "description": "Plain readable doc",
+                                                        },
+                                                        {
+                                                            "label": "HTML",
+                                                            "description": "Standalone web page",
+                                                        },
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    ),
+                                },
+                            }
+                        ]
+                    },
+                    finish_reason="tool_calls",
+                )
+                yield b"data: [DONE]\n\n"
+            else:
+                tool_msg = next(
+                    m for m in reversed(payload["messages"]) if m.get("role") == "tool"
+                )
+                assert 'User has answered your questions: "Which format should I use?"="Markdown".' in tool_msg["content"]
+                yield _sse_chunk({"content": "Great, using Markdown!"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+        return 200, gen()
+
+    _patch_model_streams(monkeypatch, make_stream)
+
+    with TestClient(entrypoint.app) as client:
+        start_resp = client.post(
+            f"/history/{conv['id']}/runs",
+            headers=AUTH_USER,
+            json={"model": "test-model", "content": "Help me format this"},
+        )
+        assert start_resp.status_code == 200
+        run_id = start_resp.json()["runId"]
+
+        # Poll /run until pendingQuestion appears
+        pending = None
+        for _ in range(50):
+            status_resp = client.get(f"/history/{conv['id']}/run", headers=AUTH_USER)
+            assert status_resp.status_code == 200
+            run_data = status_resp.json()["run"]
+            if run_data and run_data.get("pendingQuestion"):
+                pending = run_data["pendingQuestion"]
+                break
+            _time.sleep(0.02)
+
+        assert pending is not None
+        assert pending["toolCallId"] == "call_q_1"
+        assert pending["questions"][0]["header"] == "Format"
+
+        ans_resp = client.post(
+            f"/history/{conv['id']}/runs/{run_id}/question",
+            headers=AUTH_USER,
+            json={"requestId": pending["requestId"], "answers": [["Markdown"]]},
+        )
+        assert ans_resp.status_code == 200
+        assert ans_resp.json()["answered"] is True
+
+        sse_resp = client.get(
+            f"/history/{conv['id']}/runs/{run_id}/events?after=0",
+            headers=AUTH_USER,
+        )
+        assert sse_resp.status_code == 200
+        events = _parse_sse_events(sse_resp.text)
+        ev_names = [name for _, name, _ in events]
+        assert "question_required" in ev_names
+        assert "done" in ev_names
+        done_payload = next(p for _, name, p in events if name == "done")
+        assert done_payload["node"]["content"] == "Great, using Markdown!"
+        assert done_payload["node"]["toolCalls"][0]["status"] == "completed"
+
+
+def test_question_tool_dismissal_and_stop_cancellation(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-q-dismiss", "name": "Dismiss"})
+
+        def make_stream(idx, payload, _kwargs):
+            async def gen():
+                if idx == 0:
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_q_dismiss",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "question",
+                                        "arguments": json.dumps(
+                                            {
+                                                "questions": [
+                                                    {
+                                                        "header": "Topic",
+                                                        "question": "Pick a topic?",
+                                                        "type": "freeform",
+                                                    }
+                                                ]
+                                            }
+                                        ),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                else:
+                    tool_msg = next(
+                        m for m in reversed(payload["messages"]) if m.get("role") == "tool"
+                    )
+                    assert tool_msg["content"] == "The user dismissed this question."
+                    yield _sse_chunk({"content": "No problem, proceeding."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Ask me something",
+            model="test-model",
+        )
+        for _ in range(50):
+            if run.pending_question is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert run.pending_question is not None
+        req_id = run.pending_question["requestId"]
+        assert run.answer_question(req_id, None) is True
+
+        await asyncio.wait_for(run.task, timeout=3.0)
+        assert run.status == "completed"
+        assert run.final_node is not None
+        assert run.final_node["content"] == "No problem, proceeding."
+        assert run.final_node["toolCalls"][0]["status"] == "error"
+        assert run.final_node["toolCalls"][0]["error"] == "The user dismissed this question."
+
+        # Now verify stop cancels a waiting question cleanly
+        def make_stream_stop(_idx, _payload, _kwargs):
+            async def gen():
+                yield _sse_chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_q_stop",
+                                "type": "function",
+                                "function": {
+                                    "name": "question",
+                                    "arguments": json.dumps(
+                                        {
+                                            "questions": [
+                                                {
+                                                    "header": "Stop",
+                                                    "question": "Will you stop?",
+                                                    "type": "freeform",
+                                                }
+                                            ]
+                                        }
+                                    ),
+                                },
+                            }
+                        ]
+                    },
+                    finish_reason="tool_calls",
+                )
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream_stop)
+        run2, _u2, _a2 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Ask again",
+            model="test-model",
+        )
+        for _ in range(50):
+            if run2.pending_question is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert run2.pending_question is not None
+        assert await mgr.stop_run(run2) is True
+        await asyncio.wait_for(run2.task, timeout=3.0)
+        assert run2.status == "stopped"
+        assert run2.pending_question is None
+
+    asyncio.run(scenario())
