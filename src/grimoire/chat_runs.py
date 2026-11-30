@@ -64,6 +64,21 @@ from grimoire.chat_mcp import (
     search_mcp_tools,
     select_tools_for_turn,
 )
+from grimoire.chat_tools_builtin import (
+    ARTIFACT_CREATE_TOOL_NAME,
+    ARTIFACT_EDIT_TOOL_NAME,
+    ARTIFACT_TOOL_DEFINITIONS,
+    ConversationArtifactStore,
+    QUESTION_TOOL_DEFINITION,
+    QUESTION_TOOL_NAME,
+    encode_artifact_extra,
+    format_question_tool_result,
+    is_artifact_tool,
+    is_question_tool,
+    parse_artifact_extra,
+    parse_question_tool_arguments,
+    upsert_artifact,
+)
 from grimoire.registry import registry
 from grimoire.routes.web_fetch import (
     DEFAULT_FETCH_MAX_CHARS,
@@ -285,7 +300,15 @@ def _infer_tool_source(name: str) -> str:
     if (
         name.startswith("local_")
         or name.startswith("browser_")
-        or name in ("fleet_read_skill", TOOL_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME)
+        or name
+        in (
+            "fleet_read_skill",
+            TOOL_SEARCH_TOOL_NAME,
+            WEB_FETCH_TOOL_NAME,
+            ARTIFACT_CREATE_TOOL_NAME,
+            ARTIFACT_EDIT_TOOL_NAME,
+            QUESTION_TOOL_NAME,
+        )
     ):
         return "local"
     return "mcp"
@@ -355,15 +378,20 @@ def encode_extra_from_node(
     return items or None
 
 
-def _parse_extra(extra: Any) -> tuple[list[dict], list[dict], list[str], dict | None]:
+def _parse_extra(extra: Any) -> tuple[list[dict], list[dict], list[str], list[dict], dict | None]:
     attachments: list[dict] = []
     citations: list[dict] = []
     images: list[str] = []
+    artifacts: list[dict] = []
     compaction: dict | None = None
     if not isinstance(extra, list):
-        return attachments, citations, images, compaction
+        return attachments, citations, images, artifacts, compaction
     for item in extra:
         if not isinstance(item, dict):
+            continue
+        parsed_art = parse_artifact_extra(item)
+        if parsed_art is not None:
+            upsert_artifact(artifacts, parsed_art)
             continue
         kind = item.get("type")
         if kind == "chat_attachment" and isinstance(item.get("attachment"), dict):
@@ -394,7 +422,7 @@ def _parse_extra(extra: Any) -> tuple[list[dict], list[dict], list[str], dict | 
             url = item.get("base64Url") or item.get("url")
             if isinstance(url, str) and url:
                 images.append(url)
-    return attachments, citations, images, compaction
+    return attachments, citations, images, artifacts, compaction
 
 
 def _parse_stored_tool_calls(
@@ -451,7 +479,10 @@ def _parse_stored_tool_calls(
             else:
                 status = "completed"
                 output = content
-        hydrated_imgs = _parse_extra(res_msg.get("extra"))[2] if res_msg else []
+        if res_msg:
+            _, _, hydrated_imgs, hydrated_arts, _ = _parse_extra(res_msg.get("extra"))
+        else:
+            hydrated_imgs, hydrated_arts = [], []
         rec: dict[str, Any] = {
             "id": call_id,
             "name": fn_name,
@@ -467,6 +498,8 @@ def _parse_stored_tool_calls(
             rec["screenshotDataUrl"] = hydrated_imgs[0]
             if len(hydrated_imgs) > 1:
                 rec["screenshotDataUrls"] = hydrated_imgs
+        if hydrated_arts:
+            rec["artifact"] = hydrated_arts[-1]
         if res_msg and res_msg.get("timestamp") is not None:
             rec["finishedAt"] = res_msg["timestamp"]
         records.append(rec)
@@ -564,7 +597,12 @@ def fold_conversation_tree(
             if isinstance(raw_tc, str) and raw_tc
             else None
         )
-        attachments, citations, images, compaction = _parse_extra(msg.get("extra"))
+        attachments, citations, images, artifacts, compaction = _parse_extra(msg.get("extra"))
+        if tool_calls:
+            for tc in tool_calls:
+                art = tc.get("artifact") if isinstance(tc, dict) else None
+                if isinstance(art, dict):
+                    upsert_artifact(artifacts, art)
         content = str(msg.get("content") or "")
         for img in extract_data_image_urls(content):
             if img not in images:
@@ -590,6 +628,8 @@ def fold_conversation_tree(
             node["citations"] = citations
         if images:
             node["images"] = images
+        if artifacts:
+            node["artifacts"] = artifacts
         if tool_calls:
             node["toolCalls"] = tool_calls
         if compaction:
@@ -658,6 +698,7 @@ def fold_conversation_tree(
             merged_segments: list[dict[str, Any]] = []
             merged_attachments: list[dict[str, Any]] = []
             merged_images: list[str] = []
+            merged_artifacts: list[dict[str, Any]] = []
             merged_model: str | None = None
             merged_compaction: dict[str, Any] | None = None
 
@@ -691,6 +732,8 @@ def fold_conversation_tree(
                 for img in member.get("images") or []:
                     if img not in merged_images:
                         merged_images.append(img)
+                for art in member.get("artifacts") or []:
+                    upsert_artifact(merged_artifacts, art)
                 if member.get("model"):
                     merged_model = member["model"]
                 if member.get("compaction"):
@@ -715,6 +758,8 @@ def fold_conversation_tree(
                 folded["attachments"] = merged_attachments
             if merged_images:
                 folded["images"] = merged_images
+            if merged_artifacts:
+                folded["artifacts"] = merged_artifacts
             if merged_tools:
                 folded["toolCalls"] = merged_tools
             if merged_segments:
@@ -1172,6 +1217,9 @@ class ChatRun:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     segments: list[dict[str, Any]] = field(default_factory=list)
     images: list[str] = field(default_factory=list)
+    artifacts: list[dict[str, Any]] = field(default_factory=list)
+    pending_question: dict[str, Any] | None = None
+    _pending_question_futures: dict[str, asyncio.Future] = field(default_factory=dict)
     compaction: dict[str, Any] | None = None
     compacting: bool = False
     error: str | None = None
@@ -1202,9 +1250,12 @@ class ChatRun:
         img = delta.get("imageDataUrl")
         if isinstance(img, str) and img and img not in self.images:
             self.images.append(img)
+        art = delta.get("artifact")
+        if isinstance(art, dict) and isinstance(art.get("artifactId"), str):
+            upsert_artifact(self.artifacts, art)
         if "compacting" in delta:
             self.compacting = bool(delta["compacting"])
-        elif rc or ct or img:
+        elif rc or ct or img or art:
             self.compacting = False
         if isinstance(delta.get("compaction"), dict):
             self.compaction = copy.deepcopy(delta["compaction"])
@@ -1317,6 +1368,8 @@ class ChatRun:
             node["segments"] = copy.deepcopy(self.segments)
         if self.images:
             node["images"] = list(self.images)
+        if self.artifacts:
+            node["artifacts"] = copy.deepcopy(self.artifacts)
         if self.compaction:
             node["compaction"] = copy.deepcopy(self.compaction)
         if self.compacting:
@@ -1326,7 +1379,7 @@ class ChatRun:
         return node
 
     def to_status_dict(self) -> dict[str, Any]:
-        return {
+        status: dict[str, Any] = {
             "runId": self.run_id,
             "conversationId": self.conversation_id,
             "messageId": self.assistant_message_id,
@@ -1337,10 +1390,27 @@ class ChatRun:
             "node": self.snapshot_node(),
             "title": self.title or self.expected_title,
         }
+        if self.pending_question is not None:
+            status["pendingQuestion"] = copy.deepcopy(self.pending_question)
+        return status
+
+    def answer_question(self, request_id: str, answers: list[list[str]] | None) -> bool:
+        fut = self._pending_question_futures.pop(request_id, None)
+        if self.pending_question and self.pending_question.get("requestId") == request_id:
+            self.pending_question = None
+        if fut is None or fut.done():
+            return False
+        fut.set_result(answers)
+        return True
 
     def request_stop(self) -> None:
         self.stop_requested = True
         self.stop_event.set()
+        self.pending_question = None
+        for fut in list(self._pending_question_futures.values()):
+            if not fut.done():
+                fut.cancel()
+        self._pending_question_futures.clear()
         step = self._active_step_task
         if step is not None and not step.done():
             step.cancel()
@@ -2118,7 +2188,14 @@ class ChatRunManager:
 
         results = await _run_cancellable(run, _discover_all())
 
-        used_names = {TOOL_SEARCH_TOOL_NAME, WEB_FETCH_TOOL_NAME, FLEET_READ_SKILL_TOOL_NAME}
+        used_names = {
+            TOOL_SEARCH_TOOL_NAME,
+            WEB_FETCH_TOOL_NAME,
+            FLEET_READ_SKILL_TOOL_NAME,
+            ARTIFACT_CREATE_TOOL_NAME,
+            ARTIFACT_EDIT_TOOL_NAME,
+            QUESTION_TOOL_NAME,
+        }
         mcp_tools: list[dict[str, Any]] = []
         routes: dict[str, dict[str, Any]] = {}
         all_ok = True
@@ -2195,6 +2272,8 @@ class ChatRunManager:
         direct_tools: list[dict[str, Any]] = []
         if not image_gen:
             direct_tools.append(WEB_FETCH_TOOL_DEFINITION)
+            direct_tools.extend(ARTIFACT_TOOL_DEFINITIONS)
+            direct_tools.append(QUESTION_TOOL_DEFINITION)
             if (
                 isinstance(run.fleet, dict)
                 and run.fleet.get("enabled")
@@ -2202,6 +2281,7 @@ class ChatRunManager:
                 and len(run.fleet["skills"]) > 0
             ):
                 direct_tools.append(FLEET_READ_SKILL_TOOL_DEFINITION)
+        artifact_store = ConversationArtifactStore.from_path(path)
 
         active_node_tokens = [
             estimate_messages_tokens(build_completion_messages_from_index([node], 0)[0])
@@ -2257,6 +2337,7 @@ class ChatRunManager:
                         "segments": [],
                         "rounds": [],
                         "images": [],
+                        "artifacts": [],
                         "compaction": None,
                         "timings": None,
                         "stopped": True,
@@ -2273,6 +2354,7 @@ class ChatRunManager:
         segments: list[dict[str, Any]] = []
         rounds: list[dict[str, Any]] = []
         emitted_images: list[str] = []
+        emitted_artifacts: list[dict[str, Any]] = []
         explicit_image_after_last_mcp = False
         last_timings: Any = None
         last_observed_tokens: int | None = None
@@ -2552,7 +2634,7 @@ class ChatRunManager:
                 if summary.get("finish_reason") == "length":
                     finish_error = (
                         "Response cut off: reached the model's max token limit before producing a reply."
-                        if not round_content.strip() and not emitted_images
+                        if not round_content.strip() and not emitted_images and not emitted_artifacts
                         else "Response truncated: reached the model's max token limit."
                     )
                 rounds.append({
@@ -2590,22 +2672,23 @@ class ChatRunManager:
                 is_tool_search = fn_name == TOOL_SEARCH_TOOL_NAME
                 is_web_fetch = fn_name == WEB_FETCH_TOOL_NAME
                 is_fleet_read_skill = fn_name == FLEET_READ_SKILL_TOOL_NAME
-                route = (
-                    None
-                    if (is_tool_search or is_web_fetch or is_fleet_read_skill)
-                    else routes.get(fn_name)
+                is_artifact = is_artifact_tool(fn_name)
+                is_question = is_question_tool(fn_name)
+                is_builtin = (
+                    is_tool_search
+                    or is_web_fetch
+                    or is_fleet_read_skill
+                    or is_artifact
+                    or is_question
                 )
+                route = None if is_builtin else routes.get(fn_name)
                 if route is not None:
                     loaded_mcp_tools.add(fn_name)
 
                 record: dict[str, Any] = {
                     "id": call_id,
                     "name": fn_name,
-                    "source": (
-                        "local"
-                        if (is_tool_search or is_web_fetch or is_fleet_read_skill)
-                        else "mcp"
-                    ),
+                    "source": "local" if is_builtin else "mcp",
                     "status": "pending",
                     "args": parsed_args,
                     "startedAt": _now_ms(),
@@ -2628,6 +2711,88 @@ class ChatRunManager:
                     record["output"] = model_output
                     record["finishedAt"] = _now_ms()
                     run.apply_tool_call(record)
+                elif is_artifact:
+                    try:
+                        artifact = (
+                            artifact_store.create(parsed_args)
+                            if fn_name == ARTIFACT_CREATE_TOOL_NAME
+                            else artifact_store.edit(parsed_args)
+                        )
+                        model_output = (
+                            f"Created artifact {artifact['artifactId']}: {artifact['name']}"
+                            if fn_name == ARTIFACT_CREATE_TOOL_NAME
+                            else f"Edited artifact {artifact['artifactId']}: {artifact['name']}"
+                        )
+                        record["status"] = "completed"
+                        record["output"] = model_output
+                        record["artifact"] = copy.deepcopy(artifact)
+                        record["finishedAt"] = _now_ms()
+                        upsert_artifact(emitted_artifacts, artifact)
+                        run.apply_tool_call(record)
+                        run.apply_delta({"artifact": copy.deepcopy(artifact)})
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        record["status"] = "error"
+                        record["error"] = err_msg
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"Error: {err_msg}"
+                elif is_question:
+                    try:
+                        questions = parse_question_tool_arguments(parsed_args)
+                        record["status"] = "awaiting_input"
+                        run.apply_tool_call(record)
+                        request_id = f"qst_{uuid.uuid4()}"
+                        q_payload = {
+                            "requestId": request_id,
+                            "conversationId": run.conversation_id,
+                            "messageId": run.assistant_message_id,
+                            "toolCallId": call_id,
+                            "questions": questions,
+                        }
+                        loop = asyncio.get_running_loop()
+                        fut: asyncio.Future = loop.create_future()
+                        run._pending_question_futures[request_id] = fut
+                        run.pending_question = q_payload
+                        run.push_event("question_required", q_payload)
+                        try:
+                            answers = await _run_cancellable(run, fut)
+                        finally:
+                            run._pending_question_futures.pop(request_id, None)
+                            if (
+                                run.pending_question
+                                and run.pending_question.get("requestId") == request_id
+                            ):
+                                run.pending_question = None
+
+                        if answers is not None:
+                            model_output = format_question_tool_result(questions, answers)
+                            record["status"] = "completed"
+                            record["output"] = model_output
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                        else:
+                            model_output = "The user dismissed this question."
+                            record["status"] = "error"
+                            record["error"] = model_output
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                    except asyncio.CancelledError:
+                        record["status"] = "error"
+                        record["error"] = "Cancelled"
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        round_tool_records.append(copy.deepcopy(record))
+                        all_tool_records.append(copy.deepcopy(record))
+                        stopped = True
+                        break
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        record["status"] = "error"
+                        record["error"] = err_msg
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"Error: {err_msg}"
                 elif is_web_fetch:
                     try:
                         output_text, img_url = await _run_cancellable(
@@ -2842,6 +3007,7 @@ class ChatRunManager:
             "segments": segments,
             "rounds": rounds,
             "images": emitted_images,
+            "artifacts": emitted_artifacts,
             "compaction": persisted_compaction,
             "timings": last_timings,
             "stopped": stopped,
@@ -2930,11 +3096,17 @@ class ChatRunManager:
                         "timestamp": ts,
                         "toolCallId": rec["id"],
                     }
+                    tool_extra: list[dict[str, Any]] = []
                     rec_imgs = _tool_record_image_urls(rec)
                     if rec_imgs:
-                        tool_body["extra"] = [
+                        tool_extra.extend(
                             {"type": "image_data_url", "url": u} for u in rec_imgs
-                        ]
+                        )
+                    rec_art = rec.get("artifact")
+                    if isinstance(rec_art, dict):
+                        tool_extra.append(encode_artifact_extra(rec_art))
+                    if tool_extra:
+                        tool_body["extra"] = tool_extra
                     history_store.create_message_branch(
                         run.user_hash, run.conversation_id, tool_body
                     )
@@ -2964,6 +3136,7 @@ class ChatRunManager:
                     and not outcome["reasoning"]
                     and not outcome["toolCalls"]
                     and not outcome["images"]
+                    and not outcome.get("artifacts")
                 ):
                     error = "The model returned an empty response."
 
@@ -2986,6 +3159,8 @@ class ChatRunManager:
                     final_node["segments"] = outcome["segments"]
                 if outcome["images"]:
                     final_node["images"] = outcome["images"]
+                if outcome.get("artifacts"):
+                    final_node["artifacts"] = outcome["artifacts"]
                 if outcome["compaction"]:
                     final_node["compaction"] = outcome["compaction"]
                 if error:
@@ -3025,6 +3200,7 @@ class ChatRunManager:
                     or final_node.get("reasoningContent")
                     or final_node.get("toolCalls")
                     or final_node.get("images")
+                    or final_node.get("artifacts")
                     or final_node.get("compaction")
                 ):
                     self._persist_rounds(run, {"rounds": [], "timings": None}, final_node)
@@ -3054,6 +3230,7 @@ class ChatRunManager:
                     or final_node.get("reasoningContent")
                     or final_node.get("toolCalls")
                     or final_node.get("images")
+                    or final_node.get("artifacts")
                     or final_node.get("compaction")
                 ):
                     self._persist_rounds(run, {"rounds": [], "timings": None}, final_node)
