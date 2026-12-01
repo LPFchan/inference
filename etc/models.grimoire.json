@@ -960,6 +960,17 @@
       "ctx-size": 196608,
       "added": "2026-11-22T04:18:06.697061+00:00",
       "family": "inkling"
+    },
+    "Step-5-Preview": {
+      "backend": "vllm-remote",
+      "remote-url": "http://spark2.tail.lost.plus:8890",
+      "backend-model-id": "Step-5-Preview",
+      "capabilities": [
+        "completion"
+      ],
+      "ctx-size": 131072,
+      "family": "step",
+      "added": "2026-12-01T09:12:33.597334+00:00"
     }
   },
   "fixed": {

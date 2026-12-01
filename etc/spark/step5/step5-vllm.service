@@ -1,0 +1,15 @@
+# systemd user unit on spark2: ~/.config/systemd/user/step5-vllm.service (see README.md)
+[Unit]
+Description=Step-5-Preview on two Sparks (vLLM TP 2, EXL3 + TensorFold experts kernel)
+Conflicts=dsv41-tensorfold.service inkling2-tensorfold.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/bash %h/step5/serve/serve.sh start
+ExecStop=/usr/bin/bash %h/step5/serve/serve.sh stop
+TimeoutStartSec=50min
+TimeoutStopSec=3min
+
+[Install]
+WantedBy=default.target

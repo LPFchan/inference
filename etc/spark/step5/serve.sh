@@ -1,0 +1,26 @@
+#!/bin/bash
+# Step-5-Preview on spark2 (head, rank 0, API) + spark1 (worker, rank 1), vLLM TP 2 with the decode patches
+# (TensorFold grouped EXL3 experts, int8 draft heads, fused routing prep, dual-HCA NCCL). Run on spark2.
+#   serve.sh [start|stop|status|logs [r0|r1]]
+# Needs on both Sparks: ~/step5 (the patch repo, tf_exl3 built) and the serving image. spark1 reads the weights
+# from spark2 over NFS (/mnt/spark2-models).
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+P=$HOME/step5/serve/patch/step5_spark
+D=/usr/local/lib/python3.12/dist-packages/step5_spark
+M=Step-5-Preview-EXL3-2.4bpw-2xSpark
+
+mounts=""
+for f in skinny.py step5.py step5_mtp.py exl3_quant.py moe_prep.py tf_exl3; do mounts+="-v $P/$f:$D/$f:ro "; done
+
+# ghcr.io/0xsero/step-5-preview-spark@sha256:4e28f849…, tagged locally on both Sparks: spark1 got it by docker save/load,
+# which drops the registry digest, so the digest reference resolves on spark2 only.
+export IMG=step5-spark:4e28f849
+export FABRIC_ENV=$HERE/fabric.env
+export WORKERS=spark1
+export MODEL_DIR=$HOME/models/$M
+export WORKER_MODEL_DIR=/mnt/spark2-models/$M
+export HOST=${HOST:-0.0.0.0} PORT=${PORT:-8890} SERVED=${SERVED:-Step-5-Preview}
+export DOCK_EXTRA=$mounts
+export ENV_EXTRA="ST_EXL3_ST_CHUNK_TOKENS=4096 STEP5_SKINNY=router,gproj,draft8,mtp8 ST_EXL3_PREP=1 ST_EXL3_TF=1"
+exec bash "$HERE/launch2.sh" "$@"
