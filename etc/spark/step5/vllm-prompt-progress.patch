@@ -260,10 +260,10 @@ index ee50afb..e02f357 100644
  
      def __post_init__(self) -> None:
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index e1fa0de..bfa8a32 100644
+index e1fa0de..d54e7ce 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -2920,7 +2920,17 @@ class Scheduler(SchedulerInterface):
+@@ -2920,7 +2920,26 @@ class Scheduler(SchedulerInterface):
  
              # Get prompt logprobs for this request.
              prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
@@ -272,23 +272,30 @@ index e1fa0de..bfa8a32 100644
 +            # output on every partial prefill chunk. Those outputs carry only
 +            # the progress counters: prefill_stats are still taken once, when
 +            # the prefill completes, so finalize() sees the final cache state.
-+            report_progress = (
++            # With async scheduling, request.num_computed_tokens already counts
++            # the next step's chunk, so count this step's tokens from its own
++            # scheduler output instead.
++            prefilled = None
++            if (
 +                not should_emit_output
-+                and request.is_prefill_chunk
 +                and request.sampling_params is not None
 +                and request.sampling_params.return_progress
++            ):
++                prefilled = _prefilled_after_step(
++                    scheduler_output, req_id, num_scheduled_tokens.get(req_id, 0)
++                )
++            report_progress = (
++                prefilled is not None and prefilled < request.num_prompt_tokens
 +            )
 +            if should_emit_output or report_progress:
                  # Add EngineCoreOutput for this Request.
                  outputs[request.client_index].append(
                      EngineCoreOutput(
-@@ -2944,10 +2954,20 @@ class Scheduler(SchedulerInterface):
+@@ -2944,10 +2963,18 @@ class Scheduler(SchedulerInterface):
                          trace_headers=request.trace_headers,
                          routed_experts=routed_experts,
                          num_nans_in_logits=request.num_nans_in_logits,
-+                        num_computed_tokens=(
-+                            request.num_computed_tokens if report_progress else None
-+                        ),
++                        num_computed_tokens=(prefilled if report_progress else None),
 +                        num_cached_tokens=(
 +                            request.prefill_stats.num_cached_tokens
 +                            if report_progress and request.prefill_stats is not None
@@ -304,6 +311,23 @@ index e1fa0de..bfa8a32 100644
                  assert not prompt_logprobs_tensors
  
          batch_size = len(num_scheduled_tokens)
+@@ -4001,3 +4028,16 @@ class Scheduler(SchedulerInterface):
+         self.failed_recving_kv_req_ids |= async_failed_req_ids
+         # Return sync affected IDs to skip in update_from_output
+         return sync_failed_req_ids
++
++
++def _prefilled_after_step(
++    scheduler_output: "SchedulerOutput", req_id: str, num_scheduled: int
++) -> int | None:
++    """Prompt tokens computed once this step's chunk is done."""
++    for new_req in scheduler_output.scheduled_new_reqs:
++        if new_req.req_id == req_id:
++            return new_req.num_computed_tokens + num_scheduled
++    cached = scheduler_output.scheduled_cached_reqs
++    if req_id in cached.req_ids:
++        return cached.num_computed_tokens[cached.req_ids.index(req_id)] + num_scheduled
++    return None
 diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
 index 46517d8..b12efe8 100644
 --- a/vllm/v1/engine/__init__.py
