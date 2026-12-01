@@ -1009,6 +1009,14 @@
         "max"
       ],
       "vllm-default-effort": "high"
+    },
+    "step": {
+      "vllm-reasoning-efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "vllm-default-effort": "medium"
     }
   }
 }
