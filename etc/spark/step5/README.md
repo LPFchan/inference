@@ -11,10 +11,11 @@ MTP k=2.
 
 | File | What it is |
 | --- | --- |
-| `launch2.sh` | The checkpoint's `serve/launch2.sh` with two hooks: `HOST` (bind address) and `DOCK_EXTRA` (extra `docker run` args on both ranks). |
-| `serve.sh` | Sets the paths, the patch mounts and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
+| `launch2.sh` | The checkpoint's `serve/launch2.sh` with two hooks: `HOST` (bind address) and `DOCK_EXTRA` (extra `docker run` args on both ranks), plus `OMP_NUM_THREADS` defaulting to 2. |
+| `serve.sh` | Sets the paths, the patch mounts, `--kv-cache-dtype nvfp4`, and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
 | `fabric.env` | Both Sparks' fabric address, interface and both RoCE HCAs. |
 | `vllm-prompt-progress.patch` | [vLLM PR #40371](https://github.com/vllm-project/vllm/pull/40371) backported to the image's vLLM: a streamed request with `return_progress: true` gets `prompt_progress` chunks, one per 4,096-token prefill chunk. `serve.sh` bind-mounts the patched files from `~/step5/vllm-progress`. |
+| `vllm-nvfp4-kv.patch` | Adds `--kv-cache-dtype nvfp4` (FP4 E2M1 + block-16 FP8 E4M3 scales) to vLLM's `TRITON_ATTN` backend for `head_dim=192` on SM121: 3D split-KV Triton decode using hardware `cvt.rn.f16x2.e2m1x2` unpack, plus hybrid FlashAttention v2 prefill (zero-copy FP16 on fresh chunks, prefix-dequant + FA2 on later chunks). Applied into `~/step5/vllm-progress` on both Sparks. |
 | `step5-vllm.service` | The systemd user unit on spark2; API on port 8890, served name `Step-5-Preview`. |
 
 ## Layout on the Sparks
@@ -33,18 +34,19 @@ MTP k=2.
    (`serve.sh` runs that tag: a loaded image loses its registry digest, so the digest reference works on spark2 only).
 3. spark2: `bash ~/step5/serve/patch/step5_spark/tf_exl3/build.sh` (about 4 minutes, no GPU), then copy `tf_exl3` to
    spark1's `~/step5/serve/patch/step5_spark/`.
-4. Both: copy the image's `vllm` package files the patch touches to `~/step5/vllm-progress/vllm/...` (same relative
-   paths) and `patch -p1` them there with `vllm-prompt-progress.patch`.
+4. Both: copy the image's `vllm` package files the patches touch to `~/step5/vllm-progress/vllm/...` (same relative
+   paths) and `patch -p1` them there with `vllm-prompt-progress.patch` and `vllm-nvfp4-kv.patch`.
 5. spark2: copy `launch2.sh`, `serve.sh`, `fabric.env` to `~/step5/serve/` and the unit to `~/.config/systemd/user/`.
    It conflicts with `dsv41-tensorfold.service` and `inkling2-tensorfold.service` (each pair needs nearly all of both
    Sparks' memory): `systemctl --user enable --now step5-vllm`. The first boot takes 10-13 minutes.
 6. `bash ~/step5/serve/serve.sh status` / `logs r0` / `logs r1`.
 
-## Measured here (2026-12-01)
+## Measured here (2026-12-02, NVFP4 KV + hybrid FA2 prefill)
 
-- Boot: 15.5 minutes (weights 11.4 minutes, 92.2 GiB a Spark; spark1 reads them over NFS). About 5-6 GiB stays free
-  on each Spark.
-- Decode, greedy, 384 tokens: one stream 30-42 tok/s (code 42, prose 30-38), 0.19 s to the first token; 2 streams
-  42 tok/s total, 4 streams 64.
-- Prompt: 25.5k tokens in 27 s (about 950 tok/s).
-- `smoke.py`: chat, tool call, reasoning and a 20k-token prompt pass.
+- Boot: 11-12 minutes with compile cache warm (15.5 minutes cold). About 7.5-7.9 GiB stays free on each Spark.
+- KV cache: 635,924 tokens in 8 GB/rank (up from 178,852 at FP16; 3.56x capacity, 4.85x concurrency at 128k).
+- Decode, greedy, single stream: short context 34-42 tok/s (63.3-63.6 ms/step); 35k context 32.4-36.6 tok/s
+  (71.4-75.6 ms/step, down from 101.3 ms/step / 25.5 tok/s at FP16).
+- Prompt: 25,526 tokens in 26.6 s (`smoke.py --long 20000`, vs 27 s at FP16); 35k multi-turn prefix-cached follow-up
+  (34,544/34,843 hit) in 1.21 s TTFT.
+- `smoke.py`: chat, tool call, reasoning, 25.5k prompt, and 35k buried-needle recall pass.

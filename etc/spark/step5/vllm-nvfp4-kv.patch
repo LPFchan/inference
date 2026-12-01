@@ -1,0 +1,896 @@
+diff --git a/vllm/v1/attention/backends/triton_attn.py b/vllm/v1/attention/backends/triton_attn.py
+--- a/vllm/v1/attention/backends/triton_attn.py
++++ b/vllm/v1/attention/backends/triton_attn.py
+@@ -39,6 +39,10 @@
+     triton_reshape_and_cache_flash,
+     triton_reshape_and_cache_flash_per_token_head_quant,
+ )
++from vllm.v1.attention.ops.nvfp4_kv import (
++    reshape_and_cache_nvfp4,
++    unified_attention_nvfp4,
++)
+ from vllm.v1.attention.ops.triton_unified_attention import unified_attention
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+@@ -277,7 +281,13 @@
+         """Per-token-head modes pack inline fp32 scales after each head's
+         data, so the content is (data + one scale) per K/V side."""
+         mode = spec.kv_quant_mode
+-        if spec.state_content_bytes is not None or not mode.is_per_token_head:
++        if spec.state_content_bytes is not None:
++            return spec
++        if mode == KVQuantMode.NVFP4:
++            hs_k = spec.head_size // 2 + spec.head_size // 16
++            hs_v = spec.head_size_v // 2 + spec.head_size_v // 16
++            return replace(spec, state_content_bytes=hs_k + hs_v)
++        if not mode.is_per_token_head:
+             return spec
+         hs_k, hs_v = spec.head_size, spec.head_size_v
+         if mode == KVQuantMode.INT4_PER_TOKEN_HEAD:
+@@ -301,6 +311,7 @@
+         "int4_per_token_head",
+         "int8_per_token_head",
+         "fp8_per_token_head",
++        "nvfp4",
+     ]
+ 
+     @staticmethod
+@@ -518,10 +529,12 @@
+             )
+         self.use_alibi_sqrt = use_alibi_sqrt
+         self.chunk_lookback = chunk_lookback
+-        self.supports_quant_query_input = current_platform.is_cuda()
+-
+         self._kv_quant_mode = get_kv_quant_mode(kv_cache_dtype)
+         self._is_per_token_head_quant = self._kv_quant_mode.is_per_token_head
++        self._is_nvfp4 = self._kv_quant_mode == KVQuantMode.NVFP4
++        self.supports_quant_query_input = (
++            current_platform.is_cuda() and not self._is_nvfp4
++        )
+ 
+         # Enable tensor descriptors for Q/K/V load/store on platforms that
+         # benefit from HW 2D block reads (Intel XPU).  The dead branch
+@@ -599,6 +612,33 @@
+             )
+ 
+         # KV cache arrives in logical (B, H, N, 2*hs) order.
++        if self._is_nvfp4:
++            key_cache, value_cache = kv_cache.transpose(1, 2).split(
++                kv_cache.shape[-1] // 2, dim=-1
++            )
++            unified_attention_nvfp4(
++                q=query[:num_actual_tokens],
++                k_cache=key_cache,
++                v_cache=value_cache,
++                out=output[:num_actual_tokens],
++                key=(key[:num_actual_tokens] if key is not None else None),
++                value=(value[:num_actual_tokens] if value is not None else None),
++                cu_seqlens_q=attn_metadata.query_start_loc,
++                max_seqlen_q=attn_metadata.max_query_len,
++                seqused_k=attn_metadata.seq_lens,
++                max_seqlen_k=attn_metadata.max_seq_len,
++                softmax_scale=self.scale,
++                causal=attn_metadata.causal,
++                window_size=self.sliding_window,
++                block_table=attn_metadata.block_table,
++                sinks=self.sinks,
++                seq_threshold_3D=attn_metadata.seq_threshold_3D,
++                num_par_softmax_segments=attn_metadata.num_par_softmax_segments,
++                softmax_segm_output=attn_metadata.softmax_segm_output,
++                softmax_segm_max=attn_metadata.softmax_segm_max,
++                softmax_segm_expsum=attn_metadata.softmax_segm_expsum,
++            )
++            return output
+         # Per-token-head quantized KV cache: handled by the core unified
+         # kernel, which dequantizes per-(token, head) inline via constexpr
+         # branches (INT8 / FP8) and dispatches to the packed INT4 kernel.
+@@ -762,6 +802,12 @@
+             # we use direct Q, K, V tensors without caching
+             return
+         # Reshape the input keys and values and store them in the cache.
++        if self._is_nvfp4:
++            key_cache, value_cache = kv_cache.transpose(1, 2).split(
++                kv_cache.shape[-1] // 2, dim=-1
++            )
++            reshape_and_cache_nvfp4(key, value, key_cache, value_cache, slot_mapping)
++            return
+         if self._is_per_token_head_quant:
+             key_cache, value_cache = self._pth_key_value_caches(kv_cache)
+             k_scale_cache = self._k_scale_cache
+@@ -795,7 +841,7 @@
+         )
+ 
+     def fused_rope_kvcache_supported(self):
+-        if self._is_per_token_head_quant:
++        if self._is_per_token_head_quant or self._is_nvfp4:
+             return False
+         return rocm_aiter_ops.is_enabled()
+ 
+diff --git a/vllm/v1/attention/ops/nvfp4_kv.py b/vllm/v1/attention/ops/nvfp4_kv.py
+new file mode 100644
+--- /dev/null
++++ b/vllm/v1/attention/ops/nvfp4_kv.py
+@@ -0,0 +1,783 @@
++# SPDX-License-Identifier: Apache-2.0
++"""NVFP4 (FP4 E2M1 + block-16 FP8 E4M3 scales) Triton paged KV cache + attention.
++
++Layout per K or V side: uint8 tensor of shape (num_blocks, block_size, num_kv_heads, full_dim)
++where full_dim = head_size // 2 + head_size // 16:
++  - [0 : head_size // 2]: packed E2M1 nibbles, byte j holds (elem 2*j in low nibble, elem 2*j+1 in high nibble)
++  - [head_size // 2 : full_dim]: FP8 E4M3 block-16 scales (scale b covers elements 16*b .. 16*b+15, i.e. bytes 8*b .. 8*b+7)
++"""
++
++from __future__ import annotations
++
++import torch
++import triton
++import triton.language as tl
++
++try:
++    from vllm.vllm_flash_attn import flash_attn_varlen_func as _fa2_varlen_func
++except Exception:
++    _fa2_varlen_func = None
++
++from vllm.v1.attention.ops.triton_unified_attention import (
++    cdiv_fn,
++    compute_tile_loop_bounds,
++    init_softmax_M,
++    reduce_segments,
++    resolve_seq_and_query_len,
++    store_segm_reduce_scalars,
++)
++
++# Minimum positive FP8 E4M3 subnormal (2^-9) so quantized scales are never 0.
++_FP8_E4M3_MIN_POS = tl.constexpr(0.001953125)
++_FP8_E4M3_MAX = tl.constexpr(448.0)
++
++
++@triton.jit
++def _quantize_e2m1_pair(even_f32, odd_f32, inv_scale):
++    ve = even_f32 * inv_scale
++    vo = odd_f32 * inv_scale
++
++    se = (ve < 0.0).to(tl.uint8) << 3
++    ae = tl.abs(ve)
++    me = (
++        (ae >= 0.25).to(tl.uint8)
++        + (ae >= 0.75).to(tl.uint8)
++        + (ae >= 1.25).to(tl.uint8)
++        + (ae >= 1.75).to(tl.uint8)
++        + (ae >= 2.50).to(tl.uint8)
++        + (ae >= 3.50).to(tl.uint8)
++        + (ae >= 5.00).to(tl.uint8)
++    )
++    ce = se | me
++
++    so = (vo < 0.0).to(tl.uint8) << 3
++    ao = tl.abs(vo)
++    mo = (
++        (ao >= 0.25).to(tl.uint8)
++        + (ao >= 0.75).to(tl.uint8)
++        + (ao >= 1.25).to(tl.uint8)
++        + (ao >= 1.75).to(tl.uint8)
++        + (ao >= 2.50).to(tl.uint8)
++        + (ao >= 3.50).to(tl.uint8)
++        + (ao >= 5.00).to(tl.uint8)
++    )
++    co = so | mo
++    return ce | (co << 4)
++
++
++@triton.jit
++def _unpack_e2m1x2_f16(packed_u8):
++    """Hardware SM120/SM121 cvt.rn.f16x2.e2m1x2: unpacks 1 uint8 -> (even_f16, odd_f16) in 1 instruction."""
++    even_f16, odd_f16 = tl.inline_asm_elementwise(
++        asm="""
++        {
++            .reg .b8 %b0, %b1;
++            .reg .b32 %dst32;
++            mov.b16 {%b0, %b1}, $2;
++            cvt.rn.f16x2.e2m1x2 %dst32, %b0;
++            mov.b32 {$0, $1}, %dst32;
++        }
++        """,
++        constraints="=h,=h,h",
++        args=[packed_u8.to(tl.uint16)],
++        dtype=(tl.float16, tl.float16),
++        is_pure=True,
++        pack=1,
++    )
++    return even_f16, odd_f16
++
++
++@triton.jit
++def _reshape_and_cache_nvfp4_kernel(
++    key_ptr,
++    value_ptr,
++    key_cache_ptr,
++    value_cache_ptr,
++    slot_mapping_ptr,
++    k_stride_0: tl.int64,
++    k_stride_1: tl.int64,
++    v_stride_0: tl.int64,
++    v_stride_1: tl.int64,
++    kc_stride_0: tl.int64,
++    kc_stride_1: tl.int64,
++    kc_stride_2: tl.int64,
++    vc_stride_0: tl.int64,
++    vc_stride_1: tl.int64,
++    vc_stride_2: tl.int64,
++    num_kv_heads: tl.constexpr,
++    block_size: tl.constexpr,
++    HEAD_SIZE: tl.constexpr,
++    NUM_GROUPS: tl.constexpr,
++    NUM_GROUPS_PADDED: tl.constexpr,
++):
++    tok_idx = tl.program_id(0)
++    head_idx = tl.program_id(1)
++
++    slot_idx = tl.load(slot_mapping_ptr + tok_idx).to(tl.int64)
++    if slot_idx < 0:
++        return
++
++    block_idx = slot_idx // block_size
++    block_off = slot_idx % block_size
++
++    g_offs = tl.arange(0, NUM_GROUPS_PADDED)
++    g_mask = g_offs < NUM_GROUPS
++    p_offs = tl.arange(0, 8)
++
++    even_idx = g_offs[:, None] * 16 + p_offs[None, :] * 2
++    odd_idx = even_idx + 1
++    pair_mask = g_mask[:, None]
++
++    # --- Key ---
++    k_base = tok_idx.to(tl.int64) * k_stride_0 + head_idx * k_stride_1
++    ke = tl.load(key_ptr + k_base + even_idx, mask=pair_mask, other=0.0).to(tl.float32)
++    ko = tl.load(key_ptr + k_base + odd_idx, mask=pair_mask, other=0.0).to(tl.float32)
++    k_amax = tl.max(tl.maximum(tl.abs(ke), tl.abs(ko)), axis=1)
++    k_s_raw = tl.minimum(tl.maximum(k_amax / 6.0, _FP8_E4M3_MIN_POS), _FP8_E4M3_MAX)
++    k_s_fp8 = k_s_raw.to(tl.float8e4nv)
++    k_inv = 1.0 / k_s_fp8.to(tl.float32)
++    k_packed = _quantize_e2m1_pair(ke, ko, k_inv[:, None])
++
++    kc_base = block_idx * kc_stride_0 + block_off * kc_stride_1 + head_idx * kc_stride_2
++    byte_idx = g_offs[:, None] * 8 + p_offs[None, :]
++    tl.store(key_cache_ptr + kc_base + byte_idx, k_packed, mask=pair_mask)
++    tl.store(
++        key_cache_ptr + kc_base + (HEAD_SIZE // 2) + g_offs,
++        k_s_fp8.to(tl.uint8, bitcast=True),
++        mask=g_mask,
++    )
++
++    # --- Value ---
++    v_base = tok_idx.to(tl.int64) * v_stride_0 + head_idx * v_stride_1
++    ve = tl.load(value_ptr + v_base + even_idx, mask=pair_mask, other=0.0).to(tl.float32)
++    vo = tl.load(value_ptr + v_base + odd_idx, mask=pair_mask, other=0.0).to(tl.float32)
++    v_amax = tl.max(tl.maximum(tl.abs(ve), tl.abs(vo)), axis=1)
++    v_s_raw = tl.minimum(tl.maximum(v_amax / 6.0, _FP8_E4M3_MIN_POS), _FP8_E4M3_MAX)
++    v_s_fp8 = v_s_raw.to(tl.float8e4nv)
++    v_inv = 1.0 / v_s_fp8.to(tl.float32)
++    v_packed = _quantize_e2m1_pair(ve, vo, v_inv[:, None])
++
++    vc_base = block_idx * vc_stride_0 + block_off * vc_stride_1 + head_idx * vc_stride_2
++    tl.store(value_cache_ptr + vc_base + byte_idx, v_packed, mask=pair_mask)
++    tl.store(
++        value_cache_ptr + vc_base + (HEAD_SIZE // 2) + g_offs,
++        v_s_fp8.to(tl.uint8, bitcast=True),
++        mask=g_mask,
++    )
++
++
++def reshape_and_cache_nvfp4(
++    key: torch.Tensor,
++    value: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    slot_mapping: torch.Tensor,
++) -> None:
++    num_tokens, num_kv_heads, head_size = key.shape
++    if num_tokens == 0:
++        return
++    assert head_size % 16 == 0, f"NVFP4 KV requires head_size % 16 == 0, got {head_size}"
++    block_size = key_cache.shape[1]
++    num_groups = head_size // 16
++    num_groups_padded = triton.next_power_of_2(num_groups)
++    grid = (num_tokens, num_kv_heads)
++    _reshape_and_cache_nvfp4_kernel[grid](
++        key_ptr=key,
++        value_ptr=value,
++        key_cache_ptr=key_cache,
++        value_cache_ptr=value_cache,
++        slot_mapping_ptr=slot_mapping,
++        k_stride_0=key.stride(0),
++        k_stride_1=key.stride(1),
++        v_stride_0=value.stride(0),
++        v_stride_1=value.stride(1),
++        kc_stride_0=key_cache.stride(0),
++        kc_stride_1=key_cache.stride(1),
++        kc_stride_2=key_cache.stride(2),
++        vc_stride_0=value_cache.stride(0),
++        vc_stride_1=value_cache.stride(1),
++        vc_stride_2=value_cache.stride(2),
++        num_kv_heads=num_kv_heads,
++        block_size=block_size,
++        HEAD_SIZE=head_size,
++        NUM_GROUPS=num_groups,
++        NUM_GROUPS_PADDED=num_groups_padded,
++    )
++
++
++@triton.jit
++def _kernel_nvfp4_attention(
++    output_ptr,
++    segm_output_ptr,
++    segm_max_ptr,
++    segm_expsum_ptr,
++    query_ptr,
++    key_cache_ptr,
++    value_cache_ptr,
++    sink_ptr,
++    block_tables_ptr,
++    seq_lens_ptr,
++    query_start_len_ptr,
++    scale,
++    num_query_heads: tl.constexpr,
++    num_queries_per_kv: tl.constexpr,
++    block_table_stride: tl.int64,
++    query_stride_0: tl.int64,
++    query_stride_1: tl.int64,
++    output_stride_0: tl.int64,
++    output_stride_1: tl.int64,
++    stride_k_0: tl.int64,
++    stride_k_1: tl.int64,
++    stride_k_2: tl.int64,
++    stride_v_0: tl.int64,
++    stride_v_1: tl.int64,
++    stride_v_2: tl.int64,
++    BLOCK_SIZE: tl.constexpr,
++    TILE_SIZE: tl.constexpr,
++    HEAD_SIZE: tl.constexpr,
++    HEAD_SIZE_PADDED: tl.constexpr,
++    PACKED_SIZE: tl.constexpr,        # HEAD_SIZE // 2
++    PACKED_SIZE_PADDED: tl.constexpr, # next_pow2(PACKED_SIZE)
++    NUM_GROUPS: tl.constexpr,         # HEAD_SIZE // 16
++    NUM_GROUPS_PADDED: tl.constexpr,  # PACKED_SIZE_PADDED // 8
++    SLIDING_WINDOW: tl.constexpr,
++    USE_CAUSAL: tl.constexpr,
++    USE_SINKS: tl.constexpr,
++    BLOCK_Q: tl.constexpr,
++    num_seqs,
++    BLOCK_M: tl.constexpr,
++    NUM_SEGMENTS_PER_SEQ: tl.constexpr,
++    IS_3D: tl.constexpr,
++):
++    q_block_global_idx = tl.program_id(0)
++    kv_head_idx = tl.program_id(1)
++    segm_idx = tl.program_id(2) if IS_3D else 0
++
++    (
++        seq_idx,
++        q_block_local_idx,
++        cur_batch_in_all_start_index,
++        cur_batch_query_len,
++        seq_len,
++    ) = resolve_seq_and_query_len(
++        query_start_len_ptr, seq_lens_ptr, q_block_global_idx, num_seqs, BLOCK_Q
++    )
++    if q_block_local_idx * BLOCK_Q >= cur_batch_query_len:
++        return
++
++    if IS_3D:
++        tiles_per_segment = cdiv_fn(seq_len, NUM_SEGMENTS_PER_SEQ * TILE_SIZE)
++        if segm_idx * tiles_per_segment * TILE_SIZE >= seq_len:
++            return
++    else:
++        tiles_per_segment = 0
++
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_p = tl.arange(0, PACKED_SIZE_PADDED)
++    offs_g = tl.arange(0, NUM_GROUPS_PADDED)
++    offs_t = tl.arange(0, TILE_SIZE)
++    p_mask = offs_p < PACKED_SIZE
++    g_mask = offs_g < NUM_GROUPS
++
++    query_pos = q_block_local_idx * BLOCK_Q + offs_m // num_queries_per_kv
++    query_offset_0 = cur_batch_in_all_start_index + query_pos
++    query_offset_1 = kv_head_idx * num_queries_per_kv + offs_m % num_queries_per_kv
++    query_mask_0 = query_pos < cur_batch_query_len
++    query_mask_1 = query_offset_1 < num_query_heads
++    q_row_mask = query_mask_0 & query_mask_1
++
++    q_base = query_offset_0[:, None].to(tl.int64) * query_stride_0 + query_offset_1[:, None] * query_stride_1
++    Q_even = tl.load(query_ptr + q_base + (offs_p[None, :] * 2), mask=q_row_mask[:, None] & p_mask[None, :], other=0.0)
++    Q_odd = tl.load(query_ptr + q_base + (offs_p[None, :] * 2 + 1), mask=q_row_mask[:, None] & p_mask[None, :], other=0.0)
++
++    M = init_softmax_M(sink_ptr, query_offset_1, query_mask_1, segm_idx, BLOCK_M, USE_SINKS, IS_3D)
++    L = tl.full([BLOCK_M], 1.0, dtype=tl.float32)
++    acc_even = tl.zeros([BLOCK_M, PACKED_SIZE_PADDED], dtype=tl.float32)
++    acc_odd = tl.zeros([BLOCK_M, PACKED_SIZE_PADDED], dtype=tl.float32)
++
++    context_len = seq_len - cur_batch_query_len
++    block_table_offset = seq_idx * block_table_stride
++
++    loop_lo, loop_hi, max_seq_prefix_len = compute_tile_loop_bounds(
++        context_len,
++        seq_len,
++        cur_batch_query_len,
++        q_block_local_idx,
++        segm_idx,
++        tiles_per_segment,
++        TILE_SIZE,
++        BLOCK_M,
++        BLOCK_Q,
++        num_queries_per_kv,
++        SLIDING_WINDOW,
++        False,
++        IS_3D,
++        USE_CAUSAL,
++        False,
++        -1,
++        -1,
++    )
++
++    for j in range(loop_lo, loop_hi):
++        seq_offset = j * TILE_SIZE + offs_t
++        tile_mask = seq_offset < max_seq_prefix_len
++
++        phys_blk = tl.load(block_tables_ptr + block_table_offset + seq_offset // BLOCK_SIZE).to(tl.int64)
++        blk_off = seq_offset % BLOCK_SIZE
++
++        # Coalesced row load of K [TILE_SIZE, PACKED_SIZE_PADDED] and scales [TILE_SIZE, NUM_GROUPS_PADDED]
++        k_base = phys_blk[:, None] * stride_k_0 + blk_off[:, None] * stride_k_1 + kv_head_idx * stride_k_2
++        k_packed = tl.load(key_cache_ptr + k_base + offs_p[None, :], mask=tile_mask[:, None] & p_mask[None, :], other=0)
++        k_sc_u8 = tl.load(key_cache_ptr + k_base + PACKED_SIZE + offs_g[None, :], mask=tile_mask[:, None] & g_mask[None, :], other=0)
++        k_sc_g = k_sc_u8.to(tl.float8e4nv, bitcast=True).to(Q_even.dtype)
++        # Broadcast [TILE_SIZE, NUM_GROUPS_PADDED] -> [TILE_SIZE, PACKED_SIZE_PADDED] in registers
++        k_sc = tl.reshape(tl.broadcast_to(k_sc_g[:, :, None], (TILE_SIZE, NUM_GROUPS_PADDED, 8)), (TILE_SIZE, PACKED_SIZE_PADDED))
++        ke_raw, ko_raw = _unpack_e2m1x2_f16(k_packed)
++        K_even = ke_raw.to(Q_even.dtype) * k_sc
++        K_odd = ko_raw.to(Q_even.dtype) * k_sc
++
++        S = tl.zeros(shape=(BLOCK_M, TILE_SIZE), dtype=tl.float32)
++        S += scale * tl.dot(Q_even, tl.trans(K_even))
++        S += scale * tl.dot(Q_odd, tl.trans(K_odd))
++
++        q_abs = context_len + query_pos[:, None]
++        if USE_CAUSAL:
++            seq_mask = tile_mask[None, :] & (seq_offset[None, :] <= q_abs)
++        else:
++            seq_mask = tile_mask[None, :]
++        if SLIDING_WINDOW > 0:
++            seq_mask = seq_mask & (seq_offset[None, :] >= q_abs - SLIDING_WINDOW + 1)
++        S = tl.where(query_mask_1[:, None] & query_mask_0[:, None] & seq_mask, S, float("-inf"))
++
++        m_j = tl.maximum(M, tl.max(S, axis=1))
++        m_j_safe = tl.where(m_j > float("-inf"), m_j, 0.0)
++        P = tl.exp(S - m_j_safe[:, None])
++        l_j = tl.sum(P, axis=1)
++        alpha = tl.exp(M - m_j_safe)
++        acc_even = acc_even * alpha[:, None]
++        acc_odd = acc_odd * alpha[:, None]
++        L = L * alpha + l_j
++        M = m_j
++
++        # Coalesced row load of V [TILE_SIZE, PACKED_SIZE_PADDED] and scales [TILE_SIZE, NUM_GROUPS_PADDED]
++        v_base = phys_blk[:, None] * stride_v_0 + blk_off[:, None] * stride_v_1 + kv_head_idx * stride_v_2
++        v_packed = tl.load(value_cache_ptr + v_base + offs_p[None, :], mask=tile_mask[:, None] & p_mask[None, :], other=0)
++        v_sc_u8 = tl.load(value_cache_ptr + v_base + PACKED_SIZE + offs_g[None, :], mask=tile_mask[:, None] & g_mask[None, :], other=0)
++        v_sc_g = v_sc_u8.to(tl.float8e4nv, bitcast=True).to(Q_even.dtype)
++        v_sc = tl.reshape(tl.broadcast_to(v_sc_g[:, :, None], (TILE_SIZE, NUM_GROUPS_PADDED, 8)), (TILE_SIZE, PACKED_SIZE_PADDED))
++        ve_raw, vo_raw = _unpack_e2m1x2_f16(v_packed)
++        V_even = ve_raw.to(Q_even.dtype) * v_sc
++        V_odd = vo_raw.to(Q_even.dtype) * v_sc
++
++        P_cast = P.to(Q_even.dtype)
++        acc_even += tl.dot(P_cast, V_even)
++        acc_odd += tl.dot(P_cast, V_odd)
++
++    if IS_3D:
++        segm_base = (
++            query_offset_0[:, None].to(tl.int64) * (num_query_heads * NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
++            + query_offset_1[:, None] * (NUM_SEGMENTS_PER_SEQ * HEAD_SIZE_PADDED)
++            + segm_idx * HEAD_SIZE_PADDED
++        )
++        tl.store(segm_output_ptr + segm_base + (offs_p[None, :] * 2), acc_even, mask=q_row_mask[:, None] & p_mask[None, :])
++        tl.store(segm_output_ptr + segm_base + (offs_p[None, :] * 2 + 1), acc_odd, mask=q_row_mask[:, None] & p_mask[None, :])
++        store_segm_reduce_scalars(
++            segm_max_ptr,
++            segm_expsum_ptr,
++            query_offset_0,
++            query_offset_1,
++            segm_idx,
++            M,
++            L,
++            query_mask_0,
++            query_mask_1,
++            num_query_heads,
++            NUM_SEGMENTS_PER_SEQ,
++        )
++    else:
++        L_safe = tl.where(L > 0.0, L, 1.0)
++        acc_even = acc_even / L_safe[:, None]
++        acc_odd = acc_odd / L_safe[:, None]
++        out_base = query_offset_0[:, None].to(tl.int64) * output_stride_0 + query_offset_1[:, None] * output_stride_1
++        tl.store(output_ptr + out_base + (offs_p[None, :] * 2), acc_even, mask=q_row_mask[:, None] & p_mask[None, :])
++        tl.store(output_ptr + out_base + (offs_p[None, :] * 2 + 1), acc_odd, mask=q_row_mask[:, None] & p_mask[None, :])
++
++
++
++
++@triton.jit
++def _dequant_nvfp4_prefill_kernel(
++    key_cache_ptr,
++    value_cache_ptr,
++    block_table_ptr,
++    meta_ptr,  # [num_seqs, 3] int32: (k_start, pref_len, dst_start)
++    out_k_ptr,
++    out_v_ptr,
++    block_table_stride: tl.int64,
++    stride_k_0: tl.int64,
++    stride_k_1: tl.int64,
++    stride_k_2: tl.int64,
++    stride_v_0: tl.int64,
++    stride_v_1: tl.int64,
++    stride_v_2: tl.int64,
++    out_k_stride_0: tl.int64,
++    out_k_stride_1: tl.int64,
++    out_v_stride_0: tl.int64,
++    out_v_stride_1: tl.int64,
++    BLOCK_SIZE: tl.constexpr,
++    BLOCK_T: tl.constexpr,
++    PACKED_SIZE: tl.constexpr,
++    PACKED_SIZE_PADDED: tl.constexpr,
++    NUM_GROUPS: tl.constexpr,
++    NUM_GROUPS_PADDED: tl.constexpr,
++):
++    t_blk = tl.program_id(0)
++    head_idx = tl.program_id(1)
++    seq_idx = tl.program_id(2)
++
++    k_start = tl.load(meta_ptr + seq_idx * 3 + 0)
++    pref_len = tl.load(meta_ptr + seq_idx * 3 + 1)
++    dst_start = tl.load(meta_ptr + seq_idx * 3 + 2)
++
++    if t_blk * BLOCK_T >= pref_len:
++        return
++
++    offs_t = t_blk * BLOCK_T + tl.arange(0, BLOCK_T)
++    t_mask = offs_t < pref_len
++    abs_pos = k_start + offs_t
++    bt_idx = seq_idx.to(tl.int64) * block_table_stride + (abs_pos // BLOCK_SIZE)
++    phys_blk = tl.load(block_table_ptr + bt_idx, mask=t_mask, other=0).to(tl.int64)
++    blk_off = abs_pos % BLOCK_SIZE
++
++    offs_p = tl.arange(0, PACKED_SIZE_PADDED)
++    offs_g = tl.arange(0, NUM_GROUPS_PADDED)
++    p_mask = offs_p < PACKED_SIZE
++    g_mask = offs_g < NUM_GROUPS
++    out_dtype = out_k_ptr.dtype.element_ty
++
++    # Key
++    k_base = phys_blk[:, None] * stride_k_0 + blk_off[:, None] * stride_k_1 + head_idx * stride_k_2
++    kp = tl.load(key_cache_ptr + k_base + offs_p[None, :], mask=t_mask[:, None] & p_mask[None, :], other=0)
++    ks_u8 = tl.load(key_cache_ptr + k_base + PACKED_SIZE + offs_g[None, :], mask=t_mask[:, None] & g_mask[None, :], other=0)
++    ks_g = ks_u8.to(tl.float8e4nv, bitcast=True).to(out_dtype)
++    ks = tl.reshape(tl.broadcast_to(ks_g[:, :, None], (BLOCK_T, NUM_GROUPS_PADDED, 8)), (BLOCK_T, PACKED_SIZE_PADDED))
++    ke, ko = _unpack_e2m1x2_f16(kp)
++    ke = ke.to(out_dtype) * ks
++    ko = ko.to(out_dtype) * ks
++
++    dst_tok = (dst_start + offs_t).to(tl.int64)
++    ok_base = dst_tok[:, None] * out_k_stride_0 + head_idx * out_k_stride_1
++    tl.store(out_k_ptr + ok_base + (offs_p[None, :] * 2), ke, mask=t_mask[:, None] & p_mask[None, :])
++    tl.store(out_k_ptr + ok_base + (offs_p[None, :] * 2 + 1), ko, mask=t_mask[:, None] & p_mask[None, :])
++
++    # Value
++    v_base = phys_blk[:, None] * stride_v_0 + blk_off[:, None] * stride_v_1 + head_idx * stride_v_2
++    vp = tl.load(value_cache_ptr + v_base + offs_p[None, :], mask=t_mask[:, None] & p_mask[None, :], other=0)
++    vs_u8 = tl.load(value_cache_ptr + v_base + PACKED_SIZE + offs_g[None, :], mask=t_mask[:, None] & g_mask[None, :], other=0)
++    vs_g = vs_u8.to(tl.float8e4nv, bitcast=True).to(out_dtype)
++    vs = tl.reshape(tl.broadcast_to(vs_g[:, :, None], (BLOCK_T, NUM_GROUPS_PADDED, 8)), (BLOCK_T, PACKED_SIZE_PADDED))
++    ve, vo = _unpack_e2m1x2_f16(vp)
++    ve = ve.to(out_dtype) * vs
++    vo = vo.to(out_dtype) * vs
++
++    ov_base = dst_tok[:, None] * out_v_stride_0 + head_idx * out_v_stride_1
++    tl.store(out_v_ptr + ov_base + (offs_p[None, :] * 2), ve, mask=t_mask[:, None] & p_mask[None, :])
++    tl.store(out_v_ptr + ov_base + (offs_p[None, :] * 2 + 1), vo, mask=t_mask[:, None] & p_mask[None, :])
++
++
++# Cap temporary FP16 dequant scratch at ~250 MB for Hkv=2, D=192 (163,840 tokens).
++_MAX_FA2_PREFILL_KV_TOKENS = 163840
++
++
++def _try_fa2_prefill_nvfp4(
++    q: torch.Tensor,
++    key: torch.Tensor,
++    value: torch.Tensor,
++    k_cache: torch.Tensor,
++    v_cache: torch.Tensor,
++    out: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    max_seqlen_q: int,
++    seqused_k: torch.Tensor,
++    softmax_scale: float,
++    window_size: tuple[int, int],
++    block_table: torch.Tensor,
++) -> bool:
++    if _fa2_varlen_func is None or key.shape[0] != q.shape[0] or key.dtype != q.dtype:
++        return False
++
++    num_seqs = len(seqused_k)
++    if num_seqs <= 0:
++        return False
++
++    cu_q_list = cu_seqlens_q[: num_seqs + 1].tolist()
++    seq_k_list = seqused_k.tolist()
++    win_left = window_size[0]
++
++    k_starts: list[int] = []
++    pref_lens: list[int] = []
++    cu_k_list: list[int] = [0]
++    all_fresh = True
++    max_k = 0
++    max_pref = 0
++
++    for b in range(num_seqs):
++        q_len = cu_q_list[b + 1] - cu_q_list[b]
++        s_len = seq_k_list[b]
++        if q_len <= 0 or s_len < q_len:
++            return False
++        ctx = s_len - q_len
++        if ctx > 0:
++            all_fresh = False
++        ks = max(0, ctx - win_left) if win_left >= 0 else 0
++        plen = ctx - ks
++        klen = s_len - ks
++        k_starts.append(ks)
++        pref_lens.append(plen)
++        cu_k_list.append(cu_k_list[-1] + klen)
++        if klen > max_k:
++            max_k = klen
++        if plen > max_pref:
++            max_pref = plen
++
++    if all_fresh:
++        _fa2_varlen_func(
++            q=q,
++            k=key,
++            v=value,
++            out=out,
++            cu_seqlens_q=cu_seqlens_q[: num_seqs + 1],
++            max_seqlen_q=max_seqlen_q,
++            cu_seqlens_k=cu_seqlens_q[: num_seqs + 1],
++            max_seqlen_k=max_seqlen_q,
++            softmax_scale=softmax_scale,
++            causal=True,
++            window_size=list(window_size),
++            fa_version=2,
++        )
++        return True
++
++    total_k = cu_k_list[-1]
++    if total_k > _MAX_FA2_PREFILL_KV_TOKENS:
++        return False
++
++    block_size = v_cache.shape[1]
++    num_kv_heads = k_cache.shape[2]
++    head_size = q.shape[2]
++    packed_size = head_size // 2
++    num_groups = head_size // 16
++    packed_size_padded = triton.next_power_of_2(packed_size)
++    num_groups_padded = packed_size_padded // 8
++
++    k_buf = torch.empty((total_k, num_kv_heads, head_size), dtype=q.dtype, device=q.device)
++    v_buf = torch.empty((total_k, num_kv_heads, head_size), dtype=q.dtype, device=q.device)
++
++    if max_pref > 0:
++        meta_cpu = []
++        for b in range(num_seqs):
++            meta_cpu.extend((k_starts[b], pref_lens[b], cu_k_list[b]))
++        meta_t = torch.tensor(meta_cpu, dtype=torch.int32, device=q.device)
++        block_t = 4
++        grid = (triton.cdiv(max_pref, block_t), num_kv_heads, num_seqs)
++        _dequant_nvfp4_prefill_kernel[grid](
++            key_cache_ptr=k_cache,
++            value_cache_ptr=v_cache,
++            block_table_ptr=block_table,
++            meta_ptr=meta_t,
++            out_k_ptr=k_buf,
++            out_v_ptr=v_buf,
++            block_table_stride=block_table.stride(0),
++            stride_k_0=k_cache.stride(0),
++            stride_k_1=k_cache.stride(1),
++            stride_k_2=k_cache.stride(2),
++            stride_v_0=v_cache.stride(0),
++            stride_v_1=v_cache.stride(1),
++            stride_v_2=v_cache.stride(2),
++            out_k_stride_0=k_buf.stride(0),
++            out_k_stride_1=k_buf.stride(1),
++            out_v_stride_0=v_buf.stride(0),
++            out_v_stride_1=v_buf.stride(1),
++            BLOCK_SIZE=block_size,
++            BLOCK_T=block_t,
++            PACKED_SIZE=packed_size,
++            PACKED_SIZE_PADDED=packed_size_padded,
++            NUM_GROUPS=num_groups,
++            NUM_GROUPS_PADDED=num_groups_padded,
++            num_warps=4,
++        )
++
++    for b in range(num_seqs):
++        q_s, q_e = cu_q_list[b], cu_q_list[b + 1]
++        dst_s = cu_k_list[b] + pref_lens[b]
++        k_buf[dst_s : dst_s + (q_e - q_s)].copy_(key[q_s:q_e])
++        v_buf[dst_s : dst_s + (q_e - q_s)].copy_(value[q_s:q_e])
++
++    cu_k_t = torch.tensor(cu_k_list, dtype=torch.int32, device=q.device)
++    _fa2_varlen_func(
++        q=q,
++        k=k_buf,
++        v=v_buf,
++        out=out,
++        cu_seqlens_q=cu_seqlens_q[: num_seqs + 1],
++        max_seqlen_q=max_seqlen_q,
++        cu_seqlens_k=cu_k_t,
++        max_seqlen_k=max_k,
++        softmax_scale=softmax_scale,
++        causal=True,
++        window_size=list(window_size),
++        fa_version=2,
++    )
++    return True
++
++
++def unified_attention_nvfp4(
++    q: torch.Tensor,
++    k_cache: torch.Tensor,
++    v_cache: torch.Tensor,
++    out: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    max_seqlen_q: int,
++    seqused_k: torch.Tensor,
++    max_seqlen_k: int,
++    softmax_scale: float,
++    causal: bool,
++    window_size: tuple[int, int],
++    block_table: torch.Tensor,
++    sinks: torch.Tensor | None = None,
++    seq_threshold_3D: int | None = None,
++    num_par_softmax_segments: int | None = None,
++    softmax_segm_output: torch.Tensor | None = None,
++    softmax_segm_max: torch.Tensor | None = None,
++    softmax_segm_expsum: torch.Tensor | None = None,
++    key: torch.Tensor | None = None,
++    value: torch.Tensor | None = None,
++) -> None:
++    if (
++        max_seqlen_q > 16
++        and sinks is None
++        and key is not None
++        and value is not None
++        and causal
++    ):
++        if _try_fa2_prefill_nvfp4(
++            q=q,
++            key=key,
++            value=value,
++            k_cache=k_cache,
++            v_cache=v_cache,
++            out=out,
++            cu_seqlens_q=cu_seqlens_q,
++            max_seqlen_q=max_seqlen_q,
++            seqused_k=seqused_k,
++            softmax_scale=softmax_scale,
++            window_size=window_size,
++            block_table=block_table,
++        ):
++            return
++
++    block_size = v_cache.shape[1]
++    num_seqs = len(seqused_k)
++    num_query_heads = q.shape[1]
++    num_kv_heads = k_cache.shape[2]
++    num_queries_per_kv = num_query_heads // num_kv_heads
++    head_size = q.shape[2]
++    packed_size = head_size // 2
++    num_groups = head_size // 16
++    head_size_padded = triton.next_power_of_2(head_size)
++    packed_size_padded = triton.next_power_of_2(packed_size)
++    num_groups_padded = packed_size_padded // 8
++
++    sliding_window_val = 1 + window_size[0] if window_size[0] >= 0 else 0
++
++    use_3d = not (
++        seq_threshold_3D is None
++        or num_par_softmax_segments is None
++        or softmax_segm_output is None
++        or softmax_segm_max is None
++        or softmax_segm_expsum is None
++        or max_seqlen_q > 16
++        or q.shape[0] > softmax_segm_output.shape[0]
++        or sliding_window_val > 0
++    )
++
++    BLOCK_M = 16 if num_queries_per_kv <= 16 else triton.next_power_of_2(num_queries_per_kv)
++    BLOCK_Q = BLOCK_M // num_queries_per_kv
++    tile_size = 64 if use_3d else 32
++    launch_kwargs: dict[str, int] = {}
++
++    if not use_3d and max_seqlen_q > 16 and sliding_window_val == 0 and head_size == 192 and num_queries_per_kv == 16:
++        BLOCK_M = 64
++        BLOCK_Q = BLOCK_M // num_queries_per_kv
++        tile_size = 64
++        launch_kwargs = {"num_warps": 8, "num_stages": 2}
++
++    total_num_q_blocks = q.shape[0] // BLOCK_Q + num_seqs
++    num_segments = num_par_softmax_segments if use_3d else 1
++    grid = (total_num_q_blocks, num_kv_heads, num_segments) if use_3d else (total_num_q_blocks, num_kv_heads)
++
++    _kernel_nvfp4_attention[grid](
++        output_ptr=out,
++        segm_output_ptr=(softmax_segm_output if use_3d else None),
++        segm_max_ptr=(softmax_segm_max if use_3d else None),
++        segm_expsum_ptr=(softmax_segm_expsum if use_3d else None),
++        query_ptr=q,
++        key_cache_ptr=k_cache,
++        value_cache_ptr=v_cache,
++        sink_ptr=sinks,
++        block_tables_ptr=block_table,
++        seq_lens_ptr=seqused_k,
++        query_start_len_ptr=cu_seqlens_q,
++        scale=softmax_scale,
++        num_query_heads=num_query_heads,
++        num_queries_per_kv=num_queries_per_kv,
++        block_table_stride=block_table.stride(0),
++        query_stride_0=q.stride(0),
++        query_stride_1=q.stride(1),
++        output_stride_0=out.stride(0),
++        output_stride_1=out.stride(1),
++        stride_k_0=k_cache.stride(0),
++        stride_k_1=k_cache.stride(1),
++        stride_k_2=k_cache.stride(2),
++        stride_v_0=v_cache.stride(0),
++        stride_v_1=v_cache.stride(1),
++        stride_v_2=v_cache.stride(2),
++        BLOCK_SIZE=block_size,
++        TILE_SIZE=tile_size,
++        HEAD_SIZE=head_size,
++        HEAD_SIZE_PADDED=head_size_padded,
++        PACKED_SIZE=packed_size,
++        PACKED_SIZE_PADDED=packed_size_padded,
++        NUM_GROUPS=num_groups,
++        NUM_GROUPS_PADDED=num_groups_padded,
++        SLIDING_WINDOW=sliding_window_val,
++        USE_CAUSAL=causal,
++        USE_SINKS=(sinks is not None),
++        BLOCK_Q=BLOCK_Q,
++        num_seqs=num_seqs,
++        BLOCK_M=BLOCK_M,
++        NUM_SEGMENTS_PER_SEQ=num_segments,
++        IS_3D=use_3d,
++        **launch_kwargs,
++    )
++
++    if use_3d:
++        reduce_segments[(q.shape[0], num_query_heads)](
++            output_ptr=out,
++            segm_output_ptr=softmax_segm_output,
++            segm_max_ptr=softmax_segm_max,
++            segm_expsum_ptr=softmax_segm_expsum,
++            seq_lens_ptr=seqused_k,
++            num_seqs=num_seqs,
++            num_query_heads=num_query_heads,
++            out_scale_inv=1.0,
++            output_stride_0=out.stride(0),
++            output_stride_1=out.stride(1),
++            block_table_stride=block_table.stride(0),
++            TILE_SIZE=tile_size,
++            HEAD_SIZE=head_size,
++            HEAD_SIZE_PADDED=head_size_padded,
++            query_start_len_ptr=cu_seqlens_q,
++            BLOCK_Q=BLOCK_Q,
++            NUM_SEGMENTS_PER_SEQ=num_par_softmax_segments,
++            USE_FP8=False,
++        )
