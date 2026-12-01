@@ -12,6 +12,9 @@ M=Step-5-Preview-EXL3-2.4bpw-2xSpark
 
 mounts=""
 for f in skinny.py step5.py step5_mtp.py exl3_quant.py moe_prep.py tf_exl3; do mounts+="-v $P/$f:$D/$f:ro "; done
+# vllm-prompt-progress.patch (vLLM PR #40371): streamed requests with return_progress get prompt_progress chunks.
+V=$HOME/step5/vllm-progress
+for f in $(cd "$V" && find vllm -name '*.py'); do mounts+="-v $V/$f:/usr/local/lib/python3.12/dist-packages/$f:ro "; done
 
 # ghcr.io/0xsero/step-5-preview-spark@sha256:4e28f849…, tagged locally on both Sparks: spark1 got it by docker save/load,
 # which drops the registry digest, so the digest reference resolves on spark2 only.

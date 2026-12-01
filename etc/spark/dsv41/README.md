@@ -6,13 +6,14 @@ is a checkout on spark2, not vendored here. This folder holds what we add to it.
 | File | What it is |
 | --- | --- |
 | `0090-keys-switch.patch` | Engine patch: stock and abliterated from one set of weights, picked per request ([RSH-20261113-001](../../../records/research/RSH-20261113-001-dsv41-keys-overlay-rank1.md)). Made against recipe `c7f2b85` (engine `fbbc971` plus its 54 patches). |
+| `0091-prompt-progress.patch` | Engine patch: a streamed request with `return_progress: true` gets llama.cpp-style `prompt_progress` chunks (`total`, `cache`, `processed`) while the prompt is read, one per prefill chunk. Applies after `0090`. |
 | `keys_dir_1017.safetensors` | The Keys overlay's direction (fp32 5120, unit). `scripts/spark/dsv41_keys_direction.py` recomputes it. |
 
 ## Install
 
 On spark2, in the recipe checkout:
 
-1. Copy `0090-keys-switch.patch` into `zig/patches/`. The recipe's image hash covers that folder, so `prepare.sh`
+1. Copy `0090-keys-switch.patch` and `0091-prompt-progress.patch` into `zig/patches/`. The recipe's image hash covers that folder, so `prepare.sh`
    builds (or finds) the image with it.
 2. Put `keys_dir_1017.safetensors` under the HF cache at `tensorfold-dsv41/keys/`. Both ranks see it as
    `/hf/tensorfold-dsv41/keys/keys_dir_1017.safetensors`; rank 1 reads it over NFS.

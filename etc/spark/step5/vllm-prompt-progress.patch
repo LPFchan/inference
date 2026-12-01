@@ -1,0 +1,396 @@
+diff --git a/vllm/entrypoints/openai/chat_completion/protocol.py b/vllm/entrypoints/openai/chat_completion/protocol.py
+index f3a3b39..1e2859d 100644
+--- a/vllm/entrypoints/openai/chat_completion/protocol.py
++++ b/vllm/entrypoints/openai/chat_completion/protocol.py
+@@ -30,6 +30,7 @@ from vllm.entrypoints.openai.engine.protocol import (
+     FunctionDefinition,
+     OpenAIBaseModel,
+     PerRequestMetrics,
++    PromptProgress,
+     StopParam,
+     StreamOptions,
+     ToolCall,
+@@ -175,6 +176,7 @@ class ChatCompletionStreamResponse(OpenAIBaseModel):
+     system_fingerprint: str | None = None
+     # not part of the OpenAI spec but for tracing the tokens
+     prompt_token_ids: list[int] | None = None
++    prompt_progress: PromptProgress | None = None
+     # Rendered prompt text from chat templating (only set when
+     # ``return_prompt_text=True`` on the request); only sent on the first chunk.
+     prompt_text: str | None = None
+@@ -232,6 +234,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
+     stop: StopParam = []
+     stream: bool | None = False
+     stream_options: StreamOptions | None = None
++    return_progress: bool | None = False
+     temperature: float | None = None
+     top_p: float | None = None
+     tools: list[ChatCompletionToolsParam] | None = None
+@@ -747,6 +750,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
+             skip_clone=True,  # Created fresh per request, safe to skip clone
+             repetition_detection=self.repetition_detection,
+             routed_experts_prompt_start=self.routed_experts_prompt_start,
++            return_progress=self.return_progress or False,
+         )
+ 
+     @model_validator(mode="before")
+diff --git a/vllm/entrypoints/openai/chat_completion/serving.py b/vllm/entrypoints/openai/chat_completion/serving.py
+index 8259ef6..bebc0a8 100644
+--- a/vllm/entrypoints/openai/chat_completion/serving.py
++++ b/vllm/entrypoints/openai/chat_completion/serving.py
+@@ -42,6 +42,7 @@ from vllm.entrypoints.openai.engine.protocol import (
+     ErrorResponse,
+     FunctionCall,
+     PerRequestMetrics,
++    PromptProgress,
+     PromptTokenUsageInfo,
+     RequestResponseMetadata,
+     ToolCall,
+@@ -522,6 +523,40 @@ class OpenAIServingChat(GenerateBaseServing):
+                     if res.encoder_prompt_token_ids is not None:
+                         num_prompt_tokens += len(res.encoder_prompt_token_ids)
+ 
++                report_progress = (
++                    request.return_progress
++                    and res.num_computed_tokens is not None
++                    and not res.outputs[0].token_ids
++                )
++                if report_progress:
++                    start_time = (
++                        res.metrics.arrival_time
++                        if res.metrics is not None
++                        else created_time
++                    )
++                    time_ms = int((time.time() - start_time) * 1000)
++                    cached_tokens = res.num_cached_tokens or 0
++                    progress_chunk = ChatCompletionStreamResponse(
++                        id=request_id,
++                        object=chunk_object_type,
++                        created=created_time,
++                        choices=[],
++                        model=model_name,
++                        prompt_progress=PromptProgress(
++                            total=num_prompt_tokens,
++                            cache=cached_tokens
++                            if self.enable_prompt_tokens_details
++                            else 0,
++                            processed=res.num_computed_tokens,
++                            time_ms=time_ms,
++                        ),
++                    )
++                    data = progress_chunk.model_dump_json(exclude_unset=True)
++                    yield f"data: {data}\n\n"
++                    # Progress outputs carry no tokens and precede the final
++                    # prefill stats, so they must not count as the first output.
++                    continue
++
+                 # We need to do it here, because if there are exceptions in
+                 # the result_generator, it needs to be sent as the FIRST
+                 # response (by the try...catch).
+diff --git a/vllm/entrypoints/openai/completion/protocol.py b/vllm/entrypoints/openai/completion/protocol.py
+index 4b9ec18..b2c17e3 100644
+--- a/vllm/entrypoints/openai/completion/protocol.py
++++ b/vllm/entrypoints/openai/completion/protocol.py
+@@ -14,6 +14,7 @@ from vllm.entrypoints.openai.engine.protocol import (
+     AnyResponseFormat,
+     OpenAIBaseModel,
+     PerRequestMetrics,
++    PromptProgress,
+     StopParam,
+     StreamOptions,
+     UsageInfo,
+@@ -65,6 +66,7 @@ class CompletionRequest(OpenAIBaseModel):
+     stop: StopParam = []
+     stream: bool | None = False
+     stream_options: StreamOptions | None = None
++    return_progress: bool | None = False
+     suffix: str | None = None
+     temperature: float | None = None
+     top_p: float | None = None
+@@ -400,6 +402,7 @@ class CompletionRequest(OpenAIBaseModel):
+             repetition_detection=self.repetition_detection,
+             thinking_token_budget=self.thinking_token_budget,
+             routed_experts_prompt_start=self.routed_experts_prompt_start,
++            return_progress=self.return_progress or False,
+         )
+ 
+     @model_validator(mode="before")
+@@ -689,6 +692,7 @@ class CompletionStreamResponse(OpenAIBaseModel):
+     model: str
+     choices: list[CompletionResponseStreamChoice]
+     usage: UsageInfo | None = Field(default=None)
++    prompt_progress: PromptProgress | None = None
+     # Set only on the final chunk of a stream to mirror non-streaming responses
+     # without the per-chunk serialization overhead.
+     system_fingerprint: str | None = None
+diff --git a/vllm/entrypoints/openai/completion/serving.py b/vllm/entrypoints/openai/completion/serving.py
+index 93a2b7d..6c0a23a 100644
+--- a/vllm/entrypoints/openai/completion/serving.py
++++ b/vllm/entrypoints/openai/completion/serving.py
+@@ -29,6 +29,7 @@ from vllm.entrypoints.openai.completion.protocol import (
+ from vllm.entrypoints.openai.engine.protocol import (
+     ErrorResponse,
+     PerRequestMetrics,
++    PromptProgress,
+     PromptTokenUsageInfo,
+     RequestResponseMetadata,
+     UsageInfo,
+@@ -313,6 +314,44 @@ class OpenAIServingCompletion(GenerateBaseServing):
+                 prompt_token_ids = res.prompt_token_ids
+                 prompt_logprobs = res.prompt_logprobs
+ 
++                report_progress = (
++                    request.return_progress
++                    and res.num_computed_tokens is not None
++                    and not res.outputs[0].token_ids
++                )
++                if report_progress:
++                    total_prompt_tokens = (
++                        len(prompt_token_ids) if prompt_token_ids else 0
++                    )
++                    if res.encoder_prompt_token_ids is not None:
++                        total_prompt_tokens += len(res.encoder_prompt_token_ids)
++                    start_time = (
++                        res.metrics.arrival_time
++                        if res.metrics is not None
++                        else created_time
++                    )
++                    time_ms = int((time.time() - start_time) * 1000)
++                    cached_tokens = res.num_cached_tokens or 0
++                    progress_chunk = CompletionStreamResponse(
++                        id=request_id,
++                        created=created_time,
++                        model=model_name,
++                        choices=[],
++                        prompt_progress=PromptProgress(
++                            total=total_prompt_tokens,
++                            cache=cached_tokens
++                            if self.enable_prompt_tokens_details
++                            else 0,
++                            processed=res.num_computed_tokens,
++                            time_ms=time_ms,
++                        ),
++                    )
++                    data = progress_chunk.model_dump_json(exclude_unset=True)
++                    yield f"data: {data}\n\n"
++                    # Progress outputs carry no tokens and precede the final
++                    # prefill stats, so they must not count as the first output.
++                    continue
++
+                 if first_iteration:
+                     num_cached_tokens = res.num_cached_tokens
+                     first_iteration = False
+diff --git a/vllm/entrypoints/openai/engine/protocol.py b/vllm/entrypoints/openai/engine/protocol.py
+index 9635ece..e9976f6 100644
+--- a/vllm/entrypoints/openai/engine/protocol.py
++++ b/vllm/entrypoints/openai/engine/protocol.py
+@@ -129,6 +129,24 @@ class UsageInfo(OpenAIBaseModel):
+     completion_tokens_details: CompletionTokenUsageInfo | None = None
+ 
+ 
++class PromptProgress(OpenAIBaseModel):
++    """Prefill progress reported on a streaming response.
++
++    Only emitted while a request is still prefilling and only when the request
++    set ``return_progress=True``.
++    """
++
++    total: int
++    """Total number of prompt tokens to prefill."""
++    cache: int
++    """Prompt tokens served from the prefix cache. Always ``0`` unless the
++    server was started with ``--enable-prompt-tokens-details``."""
++    processed: int
++    """Prompt tokens prefilled so far."""
++    time_ms: int
++    """Milliseconds elapsed since the request arrived in the engine."""
++
++
+ class SpeculativeDecodingMetrics(OpenAIBaseModel):
+     """Per-request speculative-decoding acceptance metrics.
+ 
+diff --git a/vllm/outputs.py b/vllm/outputs.py
+index 84b9fcc..d7deb85 100644
+--- a/vllm/outputs.py
++++ b/vllm/outputs.py
+@@ -144,6 +144,7 @@ class RequestOutput:
+         encoder_prompt_token_ids: list[int] | None = None,
+         num_cached_tokens: int | None = None,
+         num_cache_creation_tokens: int | None = None,
++        num_computed_tokens: int | None = None,
+         *,
+         kv_transfer_params: dict[str, Any] | None = None,
+         ec_transfer_params: dict[str, Any] | None = None,
+@@ -167,6 +168,7 @@ class RequestOutput:
+         self.encoder_prompt_token_ids = encoder_prompt_token_ids
+         self.num_cached_tokens = num_cached_tokens
+         self.num_cache_creation_tokens = num_cache_creation_tokens
++        self.num_computed_tokens = num_computed_tokens
+         self.kv_transfer_params = kv_transfer_params
+         self.ec_transfer_params = ec_transfer_params
+ 
+diff --git a/vllm/sampling_params.py b/vllm/sampling_params.py
+index ee50afb..e02f357 100644
+--- a/vllm/sampling_params.py
++++ b/vllm/sampling_params.py
+@@ -320,6 +320,9 @@ class SamplingParams(
+     `RequestOutput`. Raises the interval above the engine-level
+     `--stream-interval`. Values below engine setting are clamped up to it.
+     The first and final outputs are always emitted immediately."""
++    return_progress: bool = False
++    """Whether to emit prefill-progress outputs while the request is still
++    prefilling. Only consumed by the OpenAI-compatible streaming endpoints."""
+     skip_clone: bool = False
+     """Internal flag indicating that this SamplingParams instance is safe to
+     reuse without cloning. When True, clone() will return self without
+@@ -414,6 +417,7 @@ class SamplingParams(
+         routed_experts_prompt_start: int = 0,
+         # Debugging / RL-specific parameters.
+         trace_decode_token_ids: list[int] | None = None,
++        return_progress: bool = False,
+     ) -> "SamplingParams":
+         if logit_bias is not None:
+             # Fast path uses a dict comprehension; on failure we iterate once
+@@ -478,6 +482,7 @@ class SamplingParams(
+             repetition_detection=repetition_detection,
+             routed_experts_prompt_start=routed_experts_prompt_start,
+             trace_decode_token_ids=trace_decode_token_ids,
++            return_progress=return_progress,
+         )
+ 
+     def __post_init__(self) -> None:
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index e1fa0de..bfa8a32 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -2920,7 +2920,17 @@ class Scheduler(SchedulerInterface):
+ 
+             # Get prompt logprobs for this request.
+             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
+-            if should_emit_output:
++            # Requests that opted into prefill-progress reporting also get an
++            # output on every partial prefill chunk. Those outputs carry only
++            # the progress counters: prefill_stats are still taken once, when
++            # the prefill completes, so finalize() sees the final cache state.
++            report_progress = (
++                not should_emit_output
++                and request.is_prefill_chunk
++                and request.sampling_params is not None
++                and request.sampling_params.return_progress
++            )
++            if should_emit_output or report_progress:
+                 # Add EngineCoreOutput for this Request.
+                 outputs[request.client_index].append(
+                     EngineCoreOutput(
+@@ -2944,10 +2954,20 @@ class Scheduler(SchedulerInterface):
+                         trace_headers=request.trace_headers,
+                         routed_experts=routed_experts,
+                         num_nans_in_logits=request.num_nans_in_logits,
++                        num_computed_tokens=(
++                            request.num_computed_tokens if report_progress else None
++                        ),
++                        num_cached_tokens=(
++                            request.prefill_stats.num_cached_tokens
++                            if report_progress and request.prefill_stats is not None
++                            else None
++                        ),
+                     )
+                 )
+             else:
+-                # Invariant: EngineCore returns no partial prefill outputs.
++                # Invariant: EngineCore returns no partial prefill outputs,
++                # except for requests that opted into progress reporting
++                # (handled by the report_progress branch above).
+                 assert not prompt_logprobs_tensors
+ 
+         batch_size = len(num_scheduled_tokens)
+diff --git a/vllm/v1/engine/__init__.py b/vllm/v1/engine/__init__.py
+index 46517d8..b12efe8 100644
+--- a/vllm/v1/engine/__init__.py
++++ b/vllm/v1/engine/__init__.py
+@@ -222,6 +222,9 @@ class EngineCoreOutput(
+     trace_headers: Mapping[str, str] | None = None
+ 
+     prefill_stats: PrefillStats | None = None
++    # Only set on partial-prefill outputs of requests with return_progress.
++    num_computed_tokens: int | None = None
++    num_cached_tokens: int | None = None
+ 
+     routed_experts: np.ndarray | None = None
+     # The number of NaNs in logits.
+diff --git a/vllm/v1/engine/output_processor.py b/vllm/v1/engine/output_processor.py
+index 055e3af..b7830f6 100644
+--- a/vllm/v1/engine/output_processor.py
++++ b/vllm/v1/engine/output_processor.py
+@@ -288,6 +288,7 @@ class RequestState:
+         stop_reason: int | str | None,
+         kv_transfer_params: dict[str, Any] | None = None,
+         ec_transfer_params: dict[str, Any] | None = None,
++        num_computed_tokens: int | None = None,
+     ) -> RequestOutput | PoolingRequestOutput | None:
+         finished = finish_reason is not None
+         final_only = self.output_kind == RequestOutputKind.FINAL_ONLY
+@@ -344,6 +345,7 @@ class RequestState:
+             finished,
+             kv_transfer_params,
+             ec_transfer_params,
++            num_computed_tokens=num_computed_tokens,
+         )
+ 
+     def _new_request_output(
+@@ -353,6 +355,7 @@ class RequestState:
+         finished: bool,
+         kv_transfer_params: dict[str, Any] | None = None,
+         ec_transfer_params: dict[str, Any] | None = None,
++        num_computed_tokens: int | None = None,
+     ) -> RequestOutput | PoolingRequestOutput:
+         # If prompt embeds were used, put placeholder prompt token ids
+         prompt_token_ids = self.prompt_token_ids
+@@ -389,6 +392,7 @@ class RequestState:
+             ec_transfer_params=ec_transfer_params,
+             num_cached_tokens=self.num_cached_tokens,
+             num_cache_creation_tokens=self.num_cache_creation_tokens,
++            num_computed_tokens=num_computed_tokens,
+             metrics=self.stats,
+         )
+ 
+@@ -661,7 +665,12 @@ class OutputProcessor:
+                     req_state.num_cache_creation_tokens = (
+                         engine_core_output.prefill_stats.num_cache_creation_tokens
+                     )
+-                req_state.is_prefilling = False
++                elif engine_core_output.num_cached_tokens is not None:
++                    req_state.num_cached_tokens = engine_core_output.num_cached_tokens
++                # Partial-prefill outputs (emitted only for requests that set
++                # return_progress) carry no tokens and do not end the prefill.
++                if len(new_token_ids) > 0 or finish_reason is not None:
++                    req_state.is_prefilling = False
+ 
+             if engine_core_output.spec_decode_metrics is not None:
+                 req_state.spec_decode_metrics = engine_core_output.spec_decode_metrics
+@@ -693,6 +702,7 @@ class OutputProcessor:
+                 stop_reason,
+                 kv_transfer_params,
+                 ec_transfer_params,
++                num_computed_tokens=engine_core_output.num_computed_tokens,
+             ):
+                 if req_state.streaming_input:
+                     request_output.finished = False
+diff --git a/vllm/v1/metrics/stats.py b/vllm/v1/metrics/stats.py
+index dae43fa..9acab48 100644
+--- a/vllm/v1/metrics/stats.py
++++ b/vllm/v1/metrics/stats.py
+@@ -474,9 +474,10 @@ class IterationStats:
+             if output.prefill_stats is not None:
+                 self.prompt_token_stats.update_from_output(output.prefill_stats)
+ 
+-            first_token_latency = self._time_since(req_stats.arrival_time)
+-            self.time_to_first_tokens_iter.append(first_token_latency)
+-            req_stats.first_token_latency = first_token_latency
++            if len(output.new_token_ids) > 0 or output.finish_reason is not None:
++                first_token_latency = self._time_since(req_stats.arrival_time)
++                self.time_to_first_tokens_iter.append(first_token_latency)
++                req_stats.first_token_latency = first_token_latency
+ 
+         req_stats.num_generation_tokens += num_new_generation_tokens
+ 

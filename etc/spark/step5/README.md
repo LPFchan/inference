@@ -14,6 +14,7 @@ MTP k=2.
 | `launch2.sh` | The checkpoint's `serve/launch2.sh` with two hooks: `HOST` (bind address) and `DOCK_EXTRA` (extra `docker run` args on both ranks). |
 | `serve.sh` | Sets the paths, the patch mounts and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
 | `fabric.env` | Both Sparks' fabric address, interface and both RoCE HCAs. |
+| `vllm-prompt-progress.patch` | [vLLM PR #40371](https://github.com/vllm-project/vllm/pull/40371) backported to the image's vLLM: a streamed request with `return_progress: true` gets `prompt_progress` chunks, one per 4,096-token prefill chunk. `serve.sh` bind-mounts the patched files from `~/step5/vllm-progress`. |
 | `step5-vllm.service` | The systemd user unit on spark2; API on port 8890, served name `Step-5-Preview`. |
 
 ## Layout on the Sparks
@@ -32,10 +33,12 @@ MTP k=2.
    (`serve.sh` runs that tag: a loaded image loses its registry digest, so the digest reference works on spark2 only).
 3. spark2: `bash ~/step5/serve/patch/step5_spark/tf_exl3/build.sh` (about 4 minutes, no GPU), then copy `tf_exl3` to
    spark1's `~/step5/serve/patch/step5_spark/`.
-4. spark2: copy `launch2.sh`, `serve.sh`, `fabric.env` to `~/step5/serve/` and the unit to `~/.config/systemd/user/`.
+4. Both: copy the image's `vllm` package files the patch touches to `~/step5/vllm-progress/vllm/...` (same relative
+   paths) and `patch -p1` them there with `vllm-prompt-progress.patch`.
+5. spark2: copy `launch2.sh`, `serve.sh`, `fabric.env` to `~/step5/serve/` and the unit to `~/.config/systemd/user/`.
    It conflicts with `dsv41-tensorfold.service` and `inkling2-tensorfold.service` (each pair needs nearly all of both
    Sparks' memory): `systemctl --user enable --now step5-vllm`. The first boot takes 10-13 minutes.
-5. `bash ~/step5/serve/serve.sh status` / `logs r0` / `logs r1`.
+6. `bash ~/step5/serve/serve.sh status` / `logs r0` / `logs r1`.
 
 ## Measured here (2026-12-01)
 

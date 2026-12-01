@@ -1,0 +1,294 @@
+diff --git a/zig/src/core/engine_api.zig b/zig/src/core/engine_api.zig
+index 6e53e03..3596a7b 100644
+--- a/zig/src/core/engine_api.zig
++++ b/zig/src/core/engine_api.zig
+@@ -75,6 +75,8 @@ pub const Request = struct {
+     drafts: bool = true,
+     /// Background work yields to foreground arrivals.
+     background: bool = false,
++    /// A streamed prompt can report progress before its first token.
++    return_progress: bool = false,
+     /// Prompt prefix lengths worth keeping for a later turn: the rendered history, then shared system blocks.
+     history_len: u32 = 0,
+     shared_prefixes: []const u32 = &.{},
+@@ -119,9 +121,14 @@ pub const Stats = struct {
+     telemetry_json: []const u8 = "",
+ };
+ 
++/// ``done`` of a prompt's ``total`` rows are in the cache, ``cached`` of them restored from a kept prefix.
++pub const Progress = struct { done: u32, total: u32, cached: u32 };
++
+ pub const Event = union(enum) {
+     /// The prompt is in the cache: ``cached`` of its tokens came from a kept prefix.
+     prefilled: u32,
++    /// A ``return_progress`` prompt's rows so far, each higher; the last, ``done == total``, precedes ``prefilled``.
++    progress: Progress,
+     /// Tokens committed for this request, in order; valid only during the call.
+     tokens: []const u32,
+     /// The reply ended; nothing follows. ``message`` says why a failed reply failed.
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 4adb65f..5f5b773 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -221,6 +221,7 @@ pub const LaneHost = struct {
+         delivered: usize = 0,
+         started: bool = false,
+         prefill_sent: bool = false, // a lone driver's prefilled event went out
++        progress_rows: u32 = 0, // the most prompt rows a progress event has shown (return_progress requests)
+         began: i96 = 0,
+         prefilled: ?i96 = null,
+         entry: ?*pc.Entry = null, // the kept state the backend restores, until its prompt pass reports
+@@ -445,6 +446,16 @@ pub const LaneHost = struct {
+         job.sink.event(job.sink.ctx, job.id, &event);
+     }
+ 
++    /// A ``return_progress`` job's prompt rows after a chunk that left its pass open, sent when they pass the last count.
++    fn fillProgress(ctx: *anyopaque, rows: usize) void {
++        const job: *Job = @ptrCast(@alignCast(ctx));
++        const total: u32 = @intCast(job.request.prompt.len);
++        const done: u32 = @intCast(@min(@max(rows, job.stream.cached), total));
++        if (done <= job.progress_rows) return; // a chunk that moved nothing, or a requeued pass: never a count back
++        job.progress_rows = done;
++        emit(job, .{ .progress = .{ .done = done, .total = total, .cached = job.stream.cached } });
++    }
++
+     /// A job's cancel hook for its prompt pass: its id is in `cancels`, or the host is closing (read under the lock).
+     fn cancelled(ctx: *anyopaque) bool {
+         const job: *Job = @ptrCast(@alignCast(ctx));
+@@ -653,6 +664,7 @@ pub const LaneHost = struct {
+             .proposer = job.proposer.proposer(),
+             .stop_check = if (r.stop) |s| .{ .ptr = s.ctx, .check = s.check } else null,
+             .cancel_check = .{ .ptr = job, .check = cancelled },
++            .fill_progress = if (r.return_progress) .{ .ptr = job, .report = fillProgress } else null,
+             .think_budget = r.think_budget,
+             .think_close = r.think_close,
+             .think_end = if (r.think_end) |t| t else -1,
+@@ -791,6 +803,11 @@ pub const LaneHost = struct {
+             store.continued(job.join, job.stream.cached, job.request.prompt.len);
+             store.report(job.request.prompt.len, job.stream.cached, store.counts.kept - job.kept0);
+         }
++        const total: u32 = @intCast(job.request.prompt.len);
++        if (job.progress_rows > 0 and job.progress_rows < total) { // a pass that sent progress ends at its whole prompt
++            job.progress_rows = total;
++            emit(job, .{ .progress = .{ .done = total, .total = total, .cached = job.stream.cached } });
++        }
+         emit(job, .{ .prefilled = job.stream.cached });
+     }
+ 
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 962d12b..a7dd0bd 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -132,6 +132,8 @@ pub const Spec = struct {
+     proposer: ?Proposer = null,
+     stop_check: ?StopCheck = null,
+     cancel_check: ?CancelCheck = null,
++    /// Prompt progress for ``return_progress`` requests (null: none reported).
++    fill_progress: ?FillProgress = null,
+     think_budget: u32 = 0,
+     think_close: []const u32 = &.{},
+     think_end: i64 = -1,
+@@ -161,6 +163,12 @@ pub const Between = struct {
+     run: *const fn (ptr: *anyopaque) anyerror!void,
+ };
+ 
++/// A ``return_progress`` request's prompt rows: the backend calls it after each chunk that leaves its pass open.
++pub const FillProgress = struct {
++    ptr: *anyopaque,
++    report: *const fn (ptr: *anyopaque, done: usize) void,
++};
++
+ pub const Stream = struct {
+     id: []const u8,
+     prompt_len: usize,
+@@ -184,6 +192,8 @@ pub const Stream = struct {
+     /// Prefill interleave (TF_PREFILL_INTERLEAVE_MS): the host's decode rounds for the OTHER live streams, which a
+     /// backend may call between two of this stream's prompt chunks; null: the pass runs whole, as before.
+     between: ?Between = null,
++    /// Prompt progress for ``return_progress`` requests (null: none reported).
++    fill_progress: ?FillProgress = null,
+     /// A cut-in's bound (Engine.cut_in; 0: none): its pass, which runs whole between another's pieces, computes at
+     /// most this many tokens past the state it resumes; a backend that finds the state gone as the pass opens refuses
+     /// it (error.FillBusy) before it runs, and it waits for that pass as a long prompt does.
+@@ -241,6 +251,7 @@ pub const Stream = struct {
+             .proposer = if (spec.drafts) spec.proposer else null,
+             .stop_check = spec.stop_check,
+             .cancel_check = spec.cancel_check,
++            .fill_progress = spec.fill_progress,
+             .think_budget = spec.think_budget,
+             .think_close = spec.think_close,
+             .think_end = spec.think_end,
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 7351adb..6756cdb 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -833,6 +833,7 @@ pub const Lanes = struct {
+                 break :blk try m.fillChunk(seq[0 .. start + n], start, n, f.replay);
+             };
+             f.start += n;
++            if (f.start < len) if (s.fill_progress) |p| p.report(p.ptr, f.start);
+             if (s.reuse.hook) |k| if (f.start < len and f.start <= f.replay and (f.start == f.last_end or markEnds(s.reuse.marks, f.start))) k.at(k.ptr, s, @intCast(f.start));
+             // the host's work between this pass's chunks (Stream.between: the prefill interleave's rounds, parked work's
+             // service): the read-ahead joined and the prompt's ids gone first, as at a piece's end and on rank 1, which
+diff --git a/zig/src/server/chat.zig b/zig/src/server/chat.zig
+index 850039b..5630ed6 100644
+--- a/zig/src/server/chat.zig
++++ b/zig/src/server/chat.zig
+@@ -45,6 +45,8 @@ pub const Sink = struct {
+     ctx: *anyopaque,
+     call: *const fn (ctx: *anyopaque, delta: Value) error{Closed}!bool,
+     ping: ?*const fn (ctx: *anyopaque) error{Closed}!void = null,
++    /// A prompt's progress, for ``return_progress`` requests; null: the stream shows none, and the engine sends none.
++    progress: ?*const fn (ctx: *anyopaque, p: api.Progress) error{Closed}!void = null,
+     calls_live: bool = true, // the route sends DSML call deltas as they come (the one-call policy drops them)
+ };
+ 
+@@ -87,6 +89,7 @@ const Mailbox = struct {
+     tokens: std.ArrayList(u32) = .empty,
+     chunks: std.ArrayList(usize) = .empty, // where each round's tokens end
+     cached: ?u32 = null,
++    progress: ?api.Progress = null, // the newest prompt progress (return_progress requests): a slow reader sends the last
+     prefilled_ns: ?i96 = null,
+     finished: bool = false,
+     reason: api.Reason = .stop,
+@@ -105,6 +108,7 @@ const Mailbox = struct {
+                 m.cached = cached;
+                 m.prefilled_ns = std.Io.Clock.awake.now(m.io).toNanoseconds();
+             },
++            .progress => |p| m.progress = p,
+             .tokens => |t| {
+                 m.tokens.appendSlice(m.gpa, t) catch {};
+                 m.chunks.append(m.gpa, m.tokens.items.len) catch {};
+@@ -217,6 +221,7 @@ pub fn prepare(srv: *Server, cx: *Cx, input: Input, gone: anytype) Failure!Prepa
+         .tools_json = if (input.tools.len > 0) try json.stringify(a, .{ .array = @constCast(input.tools) }, .{ .ascii = false }) else "",
+     };
+     try srv.checkFeatures(cx, f, input.tools.len > 0, thinking, rendered.ids, input.tools, &request);
++    request.return_progress = flag(f, "return_progress") orelse false;
+     if (flag(f, "tf_keys") orelse false) {
+         // the keys model's states are its own: its cache key's first token is tagged (bit 31: no token id has it), so
+         // the prompt cache and its joins never resume one variant's state for the other. A picture prompt with no key
+@@ -248,6 +253,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     var request = prepared.request;
+     const input = prepared.input;
+     const received = prepared.received;
++    request.return_progress = request.return_progress and sink != null and sink.?.progress != null; // a stream that shows it
+     const thinking = prepared.thinking;
+     const effort = prepared.effort;
+     const stops_opt = prepared.stops;
+@@ -277,7 +283,7 @@ pub fn generate(srv: *Server, cx: *Cx, prepared: Prepared, sink: ?Sink, gone: an
+     };
+     release(srv, preparing); // a background request waits only while a foreground one prepares
+     preparing = false;
+-    var gen: Generation = .{ .last_out_ns = submitted, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids };
++    var gen: Generation = .{ .last_out_ns = submitted, .srv = srv, .a = a, .box = &box, .id = id, .reply_id = input.id, .sink = sink, .thinking = thinking or reply_text.isChannel(srv.markers), .stops = .{ .strings = stops_opt.strings }, .ignore_eos = stops_opt.ignore_eos, .max_tokens = request.max_tokens, .tools = input.tools, .token_ids = input.token_ids, .return_progress = request.return_progress };
+     defer srv.noteRequest(prepared.prompt_len, box.cached orelse 0, gen.collected.items.len, box.stats.drafted, box.stats.accepted, box.stats.rounds, received, gen.first_ns, gen.last_ns, box.stats.prefill_seconds);
+     errdefer if (!gen.engine_done) gen.cancel(); // the engine writes to the mailbox until it says finished
+     const result: Failure!Reply = blk: {
+@@ -368,6 +374,8 @@ const Generation = struct {
+     calls: ?tool_stream.Streamer = null,
+     collected: std.ArrayList(u32) = .empty,
+     token_ids: bool = false, // the request asked for its ids back (Input.token_ids)
++    return_progress: bool = false, // the engine sends prompt progress and the sink shows it
++    progress_done: u32 = 0, // the rows of the last progress shown
+     visible: reply_text.Incremental = .{},
+     hidden: std.ArrayList(u8) = .empty, // reused for the answer without its call blocks
+     hide: reply_text.Hide = .{}, // what the stream filter read of the answer in the rounds before
+@@ -539,6 +547,18 @@ const Generation = struct {
+         g.last_out_ns = now;
+     }
+ 
++    /// A new prompt progress count to the sink; a client that leaves cancels the reply.
++    fn showProgress(g: *Generation, p: api.Progress) Failure!void {
++        g.progress_done = p.done;
++        const sink = g.sink orelse return;
++        const write = sink.progress orelse return;
++        write(sink.ctx, p) catch {
++            g.cancel();
++            return error.Cancelled;
++        };
++        g.last_out_ns = nowNs(g.srv.io);
++    }
++
+     /// Ends the request and waits for the engine; one it ended unfinished counts as a disconnect, as the Mac scheduler counts it.
+     fn cancel(g: *Generation) void {
+         if (!g.engine_done) g.srv.engine.cancel(g.id);
+@@ -572,7 +592,9 @@ const Generation = struct {
+             } else {
+                 m.cond.waitTimeout(m.io, &m.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+             }
++            const progress = if (g.return_progress) m.progress else null; // read with the chunk: it precedes its tokens
+             m.mutex.unlock(m.io);
++            if (progress) |p| if (p.done > g.progress_done) try g.showProgress(p);
+             if (ended) {
+                 g.engine_done = true;
+                 return;
+diff --git a/zig/src/server/openai.zig b/zig/src/server/openai.zig
+index 237665b..57601cb 100644
+--- a/zig/src/server/openai.zig
++++ b/zig/src/server/openai.zig
+@@ -161,7 +161,7 @@ fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value) errors.Refused!Plan {
+         input.temperature = if (t == .float) t.float else std.fmt.parseFloat(f64, t.int) catch 0;
+     };
+     const sampling = try json.newObject(cx.a);
+-    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "seed", "priority", "draft", "thinking_budget", "ignore_eos", "stop" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
++    for ([_][]const u8{ "temperature", "top_p", "top_k", "min_p", "seed", "priority", "draft", "thinking_budget", "ignore_eos", "return_progress", "stop" } ++ grammar.fields) |k| if (body.get(k)) |v| try sampling.put(cx.a, k, v);
+     try grammar.refusal(cx, body);
+     if (input.tools.len > 0 and try tool_specs.choiceRequiresCall(cx.a, body.get("tool_choice"))) try sampling.put(cx.a, "tool_call_required", .{ .bool = true });
+     const thinking = try fields.thinkingFields(cx, body, srv.effort_levels);
+@@ -409,6 +409,14 @@ const Run = struct {
+             if (s.run.out.vt.ping) |p| return p(s.run.out.ctx);
+         }
+ 
++        /// A prompt's progress (``return_progress``) as a chunk with no choices, which a client reading choices skips.
++        fn progress(ctx: *anyopaque, p: @import("engine_api").Progress) error{Closed}!void {
++            const s: *StreamSink = @ptrCast(@alignCast(ctx));
++            const c = s.run.chunk(null, null) catch return error.Closed;
++            @import("prompt_progress.zig").put(s.run.a, c.object, p) catch return error.Closed;
++            return s.run.emit(c);
++        }
++
+         fn call(ctx: *anyopaque, delta: Value) error{Closed}!bool {
+             const s: *StreamSink = @ptrCast(@alignCast(ctx));
+             const r = s.run;
+@@ -529,7 +537,7 @@ const Run = struct {
+         if (!tools and r.is_chat) r.emit(r.chunk(roleDelta(a) catch return, null) catch return) catch return;
+         var sink_state: StreamSink = .{ .run = r, .tools = tools };
+         handed = true;
+-        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .ping = StreamSink.ping, .calls_live = !r.plan.policy.single }, gone) catch |e| {
++        var reply = chat.generate(r.srv, &cx, prepared, .{ .ctx = &sink_state, .call = StreamSink.call, .ping = StreamSink.ping, .progress = StreamSink.progress, .calls_live = !r.plan.policy.single }, gone) catch |e| {
+             switch (e) {
+                 error.Cancelled => return,
+                 error.Refused => if (cx.kind != .other and cx.kind != .server) {
+diff --git a/zig/src/server/prompt_progress.zig b/zig/src/server/prompt_progress.zig
+new file mode 100644
+index 0000000..5baa9fa
+--- /dev/null
++++ b/zig/src/server/prompt_progress.zig
+@@ -0,0 +1,27 @@
++//! A prompt's progress on a chat or completions stream (``return_progress``): a chunk with no choices.
++//! lost.plus: the counts go out as llama.cpp's ``prompt_progress`` (total, cache, processed, time_ms), the shape
++//! chat.lost.plus and Chat.app read, instead of upstream's ``tensorfold.progress``.
++const std = @import("std");
++const json = @import("json.zig");
++const api = @import("engine_api");
++const Allocator = std.mem.Allocator;
++
++/// `chunk` with an empty ``choices`` and ``prompt_progress``, as the usage chunk has its ``usage``.
++pub fn put(a: Allocator, chunk: *json.Object, p: api.Progress) Allocator.Error!void {
++    const counts = try json.newObject(a);
++    try counts.put(a, "total", try json.intValue(a, p.total));
++    try counts.put(a, "cache", try json.intValue(a, p.cached));
++    try counts.put(a, "processed", try json.intValue(a, p.done));
++    try chunk.put(a, "choices", .{ .array = &.{} });
++    try chunk.put(a, "prompt_progress", .{ .object = counts });
++}
++
++test "prompt progress: a chunk's choices give way to an empty list and its counts go under prompt_progress" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const chunk = (try json.parse(a, "{\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0}]}")).ok;
++    try put(a, chunk.object, .{ .done = 512, .total = 2048, .cached = 256 });
++    const want = "{\"id\": \"c\", \"object\": \"chat.completion.chunk\", \"choices\": [], \"prompt_progress\": {\"total\": 2048, \"cache\": 256, \"processed\": 512}}";
++    try std.testing.expectEqualStrings(want, try json.stringify(a, chunk, .{}));
++}
