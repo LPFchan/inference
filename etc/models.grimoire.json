@@ -970,28 +970,6 @@
       "ctx-size": 131072,
       "family": "step",
       "added": "2026-12-01T09:12:33.597334+00:00"
-    },
-    "dolus-v3-ep1-instruct": {
-      "file": "gguf/dolus-v3-ep1-instruct-Q8_0.gguf",
-      "capabilities": [
-        "completion"
-      ],
-      "cost": {
-        "input": 0.0,
-        "output": 0.0,
-        "cache_read": 0.0
-      },
-      "ctx-size": 32768,
-      "predict": 8192,
-      "parallel": 4,
-      "n-gpu-layers": 999,
-      "cache-type-k": "q8_0",
-      "cache-type-v": "q8_0",
-      "vram-budget-mib": 8500,
-      "extra-args": [
-        "--kv-unified"
-      ],
-      "added": "2026-12-01T19:19:26.106904+00:00"
     }
   },
   "fixed": {
