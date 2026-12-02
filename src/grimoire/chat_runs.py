@@ -1937,6 +1937,16 @@ async def _run_compaction_summary(
         older_messages=older_messages,
         context_length=context_length,
     )
+    resolved = registry.resolve(run.model) or run.model
+    cfg = registry.get(resolved) or {}
+    if cfg.get("family") == "step" and not cfg.get("remote-api-key-env"):
+        # Step's chat template unconditionally opens <think>; prefilling a
+        # closed assistant turn with a trailing newline advances vLLM's
+        # step3p5 parser past </think> so the summary streams directly into
+        # content instead of burning max_tokens on thinking.
+        body["messages"].append({"role": "assistant", "content": "\n"})
+        body["add_generation_prompt"] = False
+        body["continue_final_message"] = True
     # Omit kv_conv_id so summarization never evicts the conversation's KV slot.
     summary = await _stream_completion_inprocess(
         run,
