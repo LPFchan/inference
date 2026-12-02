@@ -3149,6 +3149,15 @@ class ChatRunManager:
 
             pending_steers = run.drain_pending_steers(close_if_empty=False)
             if pending_steers:
+                if not stopped and not explicit_image_after_last_mcp:
+                    for rec in reversed(all_tool_records):
+                        if rec.get("source") != "mcp" or rec.get("status") != "completed":
+                            continue
+                        urls = _tool_record_image_urls(rec)
+                        if urls:
+                            for u in urls:
+                                emit_resolved_image(u)
+                            break
                 _transition_with_steers(pending_steers)
                 continue
 
