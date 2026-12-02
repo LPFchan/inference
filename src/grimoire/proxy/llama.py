@@ -150,13 +150,16 @@ def _telemetry_gpu_index(active):
     return active.gpu if len(gpus) == 1 else None
 
 
-def _normalize_response_payload(data, model_name):
-    """Rewrite echoed backend model ids and normalize vLLM reasoning fields in place.
+def _normalize_response_payload(data, model_name, seen_tool_call_ids=None):
+    """Rewrite echoed backend model ids and normalize vLLM response fields in place.
 
     Returns True when `data` was modified.
     - Echoed `model` is rewritten to the public gateway alias.
     - vLLM 0.26+ emits reasoning in `reasoning` instead of `reasoning_content`;
       populate `reasoning_content` when absent so clients expecting either field work.
+    - Some vLLM streaming tool parsers (e.g. step3p5) repeat the full `tool_calls[].id`
+      on every delta chunk; strip duplicate ids after the first chunk per tool call
+      so clients that concatenate delta ids do not corrupt them.
     """
     changed = False
     if "model" in data and data["model"] != model_name:
@@ -164,9 +167,10 @@ def _normalize_response_payload(data, model_name):
         changed = True
     choices = data.get("choices")
     if isinstance(choices, list):
-        for choice in choices:
+        for c_idx, choice in enumerate(choices):
             if not isinstance(choice, dict):
                 continue
+            choice_idx = choice.get("index", c_idx)
             for field in ("delta", "message"):
                 obj = choice.get(field)
                 if not isinstance(obj, dict):
@@ -175,10 +179,24 @@ def _normalize_response_payload(data, model_name):
                 if isinstance(reasoning, str) and reasoning and not obj.get("reasoning_content"):
                     obj["reasoning_content"] = reasoning
                     changed = True
+                if field == "delta" and seen_tool_call_ids is not None:
+                    tool_calls = obj.get("tool_calls")
+                    if isinstance(tool_calls, list):
+                        for t_idx, tc in enumerate(tool_calls):
+                            if not isinstance(tc, dict):
+                                continue
+                            tc_id = tc.get("id")
+                            if isinstance(tc_id, str) and tc_id:
+                                key = (choice_idx, tc.get("index", t_idx))
+                                if seen_tool_call_ids.get(key) == tc_id:
+                                    del tc["id"]
+                                    changed = True
+                                else:
+                                    seen_tool_call_ids[key] = tc_id
     return changed
 
 
-def _rewrite_sse_line(line, model_name):
+def _rewrite_sse_line(line, model_name, seen_tool_call_ids=None):
     stripped = line.lstrip()
     if not stripped.startswith(b"data:"):
         return line
@@ -196,7 +214,7 @@ def _rewrite_sse_line(line, model_name):
         data = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return line
-    if isinstance(data, dict) and _normalize_response_payload(data, model_name):
+    if isinstance(data, dict) and _normalize_response_payload(data, model_name, seen_tool_call_ids):
         return b"data: " + json.dumps(data).encode() + eol
     return line
 
@@ -204,16 +222,17 @@ def _rewrite_sse_line(line, model_name):
 def _rewrite_chunk_model(chunk, model_name):
     """Normalize one response chunk (SSE event(s) or whole JSON body).
 
-    Rewrites echoed backend model ids back to the public alias and aliases
-    `reasoning` to `reasoning_content` when missing. Unparseable payloads pass
-    through unchanged.
+    Rewrites echoed backend model ids back to the public alias, aliases
+    `reasoning` to `reasoning_content` when missing, and strips repeated
+    streaming tool_call ids. Unparseable payloads pass through unchanged.
     """
     if not chunk:
         return chunk
     stripped = chunk.lstrip()
     if stripped.startswith(b"data:"):
+        seen_tool_call_ids = {}
         parts = [
-            _rewrite_sse_line(line, model_name)
+            _rewrite_sse_line(line, model_name, seen_tool_call_ids)
             for line in chunk.splitlines(keepends=True)
         ]
         return b"".join(parts)
@@ -230,9 +249,10 @@ _SSE_LINE_PREFIXES = (b"data:", b":", b"event:", b"id:", b"retry:")
 
 
 async def _rewrite_stream_model(stream, model_name):
-    """Yield response chunks with model ids and vLLM reasoning fields normalized."""
+    """Yield response chunks with model ids and vLLM response fields normalized."""
     buf = bytearray()
     is_sse = None
+    seen_tool_call_ids = {}
 
     async for chunk in stream:
         if not chunk:
@@ -256,13 +276,13 @@ async def _rewrite_stream_model(stream, model_name):
                     break
                 line = bytes(buf[:nl + 1])
                 del buf[:nl + 1]
-                out_parts.append(_rewrite_sse_line(line, model_name))
+                out_parts.append(_rewrite_sse_line(line, model_name, seen_tool_call_ids))
             if out_parts:
                 yield b"".join(out_parts)
 
     if buf:
         if is_sse:
-            yield _rewrite_sse_line(bytes(buf), model_name)
+            yield _rewrite_sse_line(bytes(buf), model_name, seen_tool_call_ids)
         else:
             yield _rewrite_chunk_model(bytes(buf), model_name)
 

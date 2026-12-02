@@ -1778,3 +1778,45 @@ def test_step_compaction_prefills_assistant_turn_for_local_step_only(monkeypatch
         assert other_body["messages"][-1]["role"] == "user"
         assert "add_generation_prompt" not in other_body
         assert "continue_final_message" not in other_body
+
+
+def test_sse_processor_dedupes_repeated_tool_call_ids():
+    from grimoire.chat_runs import _ChatSseProcessor
+
+    proc = _ChatSseProcessor()
+    chunks = [
+        _sse_chunk(
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "chatcmpl-tool-1234",
+                        "type": "function",
+                        "function": {"name": "web_search", "arguments": ""},
+                    }
+                ]
+            }
+        ),
+        _sse_chunk(
+            {
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "chatcmpl-tool-1234",
+                        "type": "function",
+                        "function": {"name": None, "arguments": '{"q":"hi"}'},
+                    }
+                ]
+            },
+            finish_reason="tool_calls",
+        ),
+        b"data: [DONE]\n\n",
+    ]
+    for c in chunks:
+        proc.feed_text(c.decode("utf-8"), on_prefill=lambda _: None, on_reasoning=lambda _: None, on_content=lambda _: None)
+
+    summary = proc.to_summary()
+    assert len(summary["tool_calls"]) == 1
+    assert summary["tool_calls"][0]["id"] == "chatcmpl-tool-1234"
+    assert summary["tool_calls"][0]["function"]["name"] == "web_search"
+    assert summary["tool_calls"][0]["function"]["arguments"] == '{"q":"hi"}'

@@ -349,6 +349,36 @@ class LlamaProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0]["choices"][0]["delta"]["reasoning_content"], "plan ")
         self.assertEqual(events[1]["choices"][0]["delta"]["reasoning_content"], "more")
 
+    async def test_rewrite_stream_model_dedupes_repeated_tool_call_ids(self):
+        import json
+
+        raw_chunks = [
+            b'data: {"model":"Step-5-Preview","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"chatcmpl-tool-abc","type":"function","function":{"name":"search","arguments":""}}]}}]}\n\n',
+            b'data: {"model":"Step-5-Preview","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"chatcmpl-tool-abc","type":"function","function":{"name":null,"arguments":"{\\"q\\":1}"}}]}}]}\n\n',
+            b'data: {"model":"Step-5-Preview","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"chatcmpl-tool-def","type":"function","function":{"name":"fetch","arguments":""}}]}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+
+        async def fake_stream():
+            for c in raw_chunks:
+                yield c
+
+        collected = bytearray()
+        async for out in llama_proxy._rewrite_stream_model(fake_stream(), "Step-5-Preview"):
+            collected.extend(out)
+
+        events = [
+            json.loads(line[6:])
+            for line in collected.decode().splitlines()
+            if line.startswith("data: ") and line != "data: [DONE]"
+        ]
+
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events[0]["choices"][0]["delta"]["tool_calls"][0]["id"], "chatcmpl-tool-abc")
+        self.assertNotIn("id", events[1]["choices"][0]["delta"]["tool_calls"][0])
+        self.assertEqual(events[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], '{"q":1}')
+        self.assertEqual(events[2]["choices"][0]["delta"]["tool_calls"][0]["id"], "chatcmpl-tool-def")
+
     def test_request_logit_bias_overrides_cli_logit_bias(self):
         payload = {"messages": []}
         cfg = {
