@@ -12,7 +12,7 @@ MTP k=2.
 | File | What it is |
 | --- | --- |
 | `launch2.sh` | The checkpoint's `serve/launch2.sh` with two hooks: `HOST` (bind address) and `DOCK_EXTRA` (extra `docker run` args on both ranks), plus `OMP_NUM_THREADS` defaulting to 2. |
-| `serve.sh` | Sets the paths, the patch mounts, `--kv-cache-dtype nvfp4`, and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
+| `serve.sh` | Sets the paths, the patch mounts, `KV_BYTES=11000000000`, `--kv-cache-dtype nvfp4`, and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
 | `fabric.env` | Both Sparks' fabric address, interface and both RoCE HCAs. |
 | `vllm-prompt-progress.patch` | [vLLM PR #40371](https://github.com/vllm-project/vllm/pull/40371) backported to the image's vLLM: a streamed request with `return_progress: true` gets `prompt_progress` chunks, one per 4,096-token prefill chunk. `serve.sh` bind-mounts the patched files from `~/step5/vllm-progress`. |
 | `vllm-nvfp4-kv.patch` | Adds `--kv-cache-dtype nvfp4` (FP4 E2M1 + block-16 FP8 E4M3 scales) to vLLM's `TRITON_ATTN` backend for `head_dim=192` on SM121: 3D split-KV Triton decode using hardware `cvt.rn.f16x2.e2m1x2` unpack, plus hybrid FlashAttention v2 prefill (zero-copy FP16 on fresh chunks, prefix-dequant + FA2 on later chunks). Applied into `~/step5/vllm-progress` on both Sparks. |
@@ -43,9 +43,9 @@ MTP k=2.
 
 ## Measured here (2026-12-02, NVFP4 KV + hybrid FA2 prefill)
 
-- Boot: 11-12 minutes with compile cache warm (15.5 minutes cold). About 7.5-7.9 GiB stays free on each Spark.
-- KV cache: 635,924 tokens in 8 GB/rank (up from 178,852 at FP16; 3.56x capacity, 4.85x concurrency at 128k).
-- Decode, greedy, single stream: short context 34-42 tok/s (63.3-63.6 ms/step); 35k context 32.4-36.6 tok/s
+- Boot: 11-14 minutes with compile cache warm (15.5 minutes cold). About 5.0-6.0 GiB stays free idle on each Spark (dips to 3.6-4.4 GiB mid-35k prefill).
+- KV cache: 874,386 tokens in 11 GB/rank (up from 178,852 at FP16 / 635,924 at 8 GB NVFP4; 4.89x capacity, 6.67x concurrency at 128k).
+- Decode, greedy, single stream (MTP k=2; k=3 ablated slower because verifying 4 tokens adds +15% MoE step time for +8-11% acceptance): short context 34-42 tok/s (63.3-63.6 ms/step); 35k context 32.4-36.6 tok/s
   (71.4-75.6 ms/step, down from 101.3 ms/step / 25.5 tok/s at FP16).
 - Prompt: 25,526 tokens in 26.6 s (`smoke.py --long 20000`, vs 27 s at FP16); 35k multi-turn prefix-cached follow-up
   (34,544/34,843 hit) in 1.21 s TTFT.

@@ -25,6 +25,7 @@ export MODEL_DIR=$HOME/models/$M
 export WORKER_MODEL_DIR=/mnt/spark2-models/$M
 export HOST=${HOST:-0.0.0.0} PORT=${PORT:-8890} SERVED=${SERVED:-Step-5-Preview}
 export DOCK_EXTRA=$mounts
+export KV_BYTES=${KV_BYTES:-11000000000}
 export EXTRA="${EXTRA:+$EXTRA }--kv-cache-dtype nvfp4"
 export ENV_EXTRA="ST_EXL3_ST_CHUNK_TOKENS=4096 STEP5_SKINNY=router,gproj,draft8,mtp8 ST_EXL3_PREP=1 ST_EXL3_TF=1"
 exec bash "$HERE/launch2.sh" "$@"
