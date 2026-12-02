@@ -1558,3 +1558,141 @@ def test_question_tool_dismissal_and_stop_cancellation(isolated_env, monkeypatch
         assert run2.pending_question is None
 
     asyncio.run(scenario())
+
+
+def test_chat_run_mid_turn_steer_at_tool_boundary_and_post_stream(isolated_env, monkeypatch):
+    """Queueing a steer mid-turn injects at the next tool boundary and post-stream without cutting off."""
+    import copy
+    from grimoire.chat_runs import fold_conversation_tree
+
+    store, mgr = isolated_env
+    user_hash = account_hash("test-user")
+    conv = store.upsert_conversation_tree(user_hash, {"id": "conv_steer_1", "name": "New chat"})
+
+    seen_payloads: list[dict] = []
+
+    def make_stream(call_idx, payload, _kwargs):
+        seen_payloads.append(copy.deepcopy(payload))
+
+        if call_idx == 0:
+            async def gen0():
+                yield _sse_chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_q_steer",
+                                "type": "function",
+                                "function": {
+                                    "name": "question",
+                                    "arguments": json.dumps(
+                                        {
+                                            "questions": [
+                                                {
+                                                    "header": "Target",
+                                                    "question": "Which target?",
+                                                    "type": "freeform",
+                                                }
+                                            ]
+                                        }
+                                    ),
+                                },
+                            }
+                        ]
+                    },
+                    finish_reason="tool_calls",
+                )
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen0()
+
+        if call_idx == 1:
+            async def gen1():
+                yield _sse_chunk({"content": "First steered answer."})
+                await asyncio.sleep(0.05)
+                yield _sse_chunk({}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+            return 200, gen1()
+
+        async def gen2():
+            yield _sse_chunk({"content": "Post-stream follow-up answer."}, finish_reason="stop")
+            yield b"data: [DONE]\n\n"
+
+        return 200, gen2()
+
+    _patch_model_streams(monkeypatch, make_stream)
+
+    async def scenario():
+        run, _u1, a1 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Start project",
+            model="test-model",
+        )
+
+        for _ in range(50):
+            if run.pending_question is not None:
+                break
+            await asyncio.sleep(0.01)
+        assert run.pending_question is not None
+
+        s_drop = run.enqueue_steer(steer_id="steer_drop", content="Ignore me")
+        s_keep = run.enqueue_steer(steer_id="steer_keep", content="Use minimal JSON")
+        assert s_drop is not None and s_keep is not None
+        assert run.cancel_steer("steer_drop") is True
+        assert run.cancel_steer("steer_drop") is False
+        assert [s["id"] for s in run.to_status_dict()["pendingSteers"]] == ["steer_keep"]
+
+        assert run.answer_question(run.pending_question["requestId"], [["Linux"]]) is True
+
+        for _ in range(100):
+            if any(ev_name == "steered" for _, ev_name, _ in run.events):
+                break
+            await asyncio.sleep(0.01)
+        s_post = run.enqueue_steer(steer_id="steer_post", content="Now summarize in 1 line")
+        assert s_post is not None
+
+        await asyncio.wait_for(run.task, timeout=5.0)
+        assert run.status == "completed"
+        assert run.final_node is not None
+        assert run.final_node["content"] == "Post-stream follow-up answer."
+        assert run.enqueue_steer(steer_id="late", content="Too late") is None
+
+        steered_events = [
+            json.loads(payload) for _, ev_name, payload in run.events if ev_name == "steered"
+        ]
+        assert len(steered_events) == 2
+        assert steered_events[0]["previousMessageId"] == a1["id"]
+        assert steered_events[0]["consumedSteerIds"] == ["steer_keep"]
+        assert steered_events[0]["userMessage"]["content"] == "Use minimal JSON"
+        assert steered_events[1]["consumedSteerIds"] == ["steer_post"]
+        assert steered_events[1]["userMessage"]["content"] == "Now summarize in 1 line"
+
+        assert len(seen_payloads) == 3
+        assert seen_payloads[1]["messages"][-2]["role"] == "tool"
+        assert seen_payloads[1]["messages"][-1] == {"role": "user", "content": "Use minimal JSON"}
+        assert seen_payloads[2]["messages"][-2] == {
+            "role": "assistant",
+            "content": "First steered answer.",
+        }
+        assert seen_payloads[2]["messages"][-1] == {
+            "role": "user",
+            "content": "Now summarize in 1 line",
+        }
+
+        raw = store.get_conversation_tree(user_hash, conv["id"])
+        assert raw is not None
+        nodes, _, curr_node, _ = fold_conversation_tree(raw)
+        assert curr_node == run.assistant_message_id
+        user_contents = [
+            n["content"]
+            for n in sorted(nodes.values(), key=lambda x: x["timestamp"])
+            if n["role"] == "user"
+        ]
+        assert user_contents == ["Start project", "Use minimal JSON", "Now summarize in 1 line"]
+
+    asyncio.run(scenario())
