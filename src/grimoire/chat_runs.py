@@ -1154,6 +1154,8 @@ class _ChatSseProcessor:
             delta = choice.get("delta")
             if isinstance(delta, dict):
                 rc = delta.get("reasoning_content")
+                if not (isinstance(rc, str) and rc):
+                    rc = delta.get("reasoning")
                 if isinstance(rc, str) and rc:
                     self.reasoning_content += rc
                     on_reasoning(rc)

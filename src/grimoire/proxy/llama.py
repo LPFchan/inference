@@ -150,52 +150,121 @@ def _telemetry_gpu_index(active):
     return active.gpu if len(gpus) == 1 else None
 
 
-def _rewrite_chunk_model(chunk, model_name):
-    """Replace the backend model id in one response payload with the gateway alias.
+def _normalize_response_payload(data, model_name):
+    """Rewrite echoed backend model ids and normalize vLLM reasoning fields in place.
 
-    The proxy rewrites the request's model to the backend's native id so the
-    engine accepts it, but the engine echoes that id back in its response. A
-    client that records the response's model (the webui tags each assistant
-    message with it) then holds a value that matches none of its listed models,
-    so it shows the conversation's model as unavailable. Rewrite the echoed id
-    back to the public alias before the client sees it. Handles a single SSE
-    event (data: {json} line) or a whole non-SSE JSON body; anything that does
-    not parse as a model-bearing payload passes through unchanged.
+    Returns True when `data` was modified.
+    - Echoed `model` is rewritten to the public gateway alias.
+    - vLLM 0.26+ emits reasoning in `reasoning` instead of `reasoning_content`;
+      populate `reasoning_content` when absent so clients expecting either field work.
+    """
+    changed = False
+    if "model" in data and data["model"] != model_name:
+        data["model"] = model_name
+        changed = True
+    choices = data.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            for field in ("delta", "message"):
+                obj = choice.get(field)
+                if not isinstance(obj, dict):
+                    continue
+                reasoning = obj.get("reasoning")
+                if isinstance(reasoning, str) and reasoning and not obj.get("reasoning_content"):
+                    obj["reasoning_content"] = reasoning
+                    changed = True
+    return changed
+
+
+def _rewrite_sse_line(line, model_name):
+    stripped = line.lstrip()
+    if not stripped.startswith(b"data:"):
+        return line
+    if line.endswith(b"\r\n"):
+        eol = b"\r\n"
+    elif line.endswith(b"\n"):
+        eol = b"\n"
+    else:
+        eol = b""
+    content = line[:len(line) - len(eol)] if eol else line
+    body = content[content.find(b":") + 1:].strip()
+    if not body or body == b"[DONE]":
+        return line
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return line
+    if isinstance(data, dict) and _normalize_response_payload(data, model_name):
+        return b"data: " + json.dumps(data).encode() + eol
+    return line
+
+
+def _rewrite_chunk_model(chunk, model_name):
+    """Normalize one response chunk (SSE event(s) or whole JSON body).
+
+    Rewrites echoed backend model ids back to the public alias and aliases
+    `reasoning` to `reasoning_content` when missing. Unparseable payloads pass
+    through unchanged.
     """
     if not chunk:
         return chunk
     stripped = chunk.lstrip()
     if stripped.startswith(b"data:"):
-        nl = chunk.find(b"\n")
-        if nl == -1:
-            return chunk
-        line = chunk[:nl]
-        rest = chunk[nl:]
-        body = line[line.find(b":") + 1:].strip()
-        if body == b"[DONE]":
-            return chunk
-        try:
-            data = json.loads(body)
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return chunk
-        if isinstance(data, dict) and "model" in data:
-            data["model"] = model_name
-            return b"data: " + json.dumps(data).encode() + rest
-        return chunk
+        parts = [
+            _rewrite_sse_line(line, model_name)
+            for line in chunk.splitlines(keepends=True)
+        ]
+        return b"".join(parts)
     try:
         data = json.loads(chunk)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return chunk
-    if isinstance(data, dict) and "model" in data:
-        data["model"] = model_name
+    if isinstance(data, dict) and _normalize_response_payload(data, model_name):
         return json.dumps(data).encode()
     return chunk
 
 
+_SSE_LINE_PREFIXES = (b"data:", b":", b"event:", b"id:", b"retry:")
+
+
 async def _rewrite_stream_model(stream, model_name):
-    """Yield response chunks with each model field rewritten to the alias."""
+    """Yield response chunks with model ids and vLLM reasoning fields normalized."""
+    buf = bytearray()
+    is_sse = None
+
     async for chunk in stream:
-        yield _rewrite_chunk_model(chunk, model_name)
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if is_sse is None:
+            stripped = bytes(buf).lstrip()
+            if not stripped:
+                continue
+            if stripped.startswith(_SSE_LINE_PREFIXES):
+                is_sse = True
+            elif any(p.startswith(stripped) for p in _SSE_LINE_PREFIXES):
+                continue
+            else:
+                is_sse = False
+        if is_sse:
+            out_parts = []
+            while True:
+                nl = buf.find(b"\n")
+                if nl == -1:
+                    break
+                line = bytes(buf[:nl + 1])
+                del buf[:nl + 1]
+                out_parts.append(_rewrite_sse_line(line, model_name))
+            if out_parts:
+                yield b"".join(out_parts)
+
+    if buf:
+        if is_sse:
+            yield _rewrite_sse_line(bytes(buf), model_name)
+        else:
+            yield _rewrite_chunk_model(bytes(buf), model_name)
 
 
 class _ManagedStream:

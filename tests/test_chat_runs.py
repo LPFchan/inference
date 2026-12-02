@@ -1696,3 +1696,28 @@ def test_chat_run_mid_turn_steer_at_tool_boundary_and_post_stream(isolated_env, 
         assert user_contents == ["Start project", "Use minimal JSON", "Now summarize in 1 line"]
 
     asyncio.run(scenario())
+
+
+def test_sse_processor_accepts_vllm_reasoning():
+    from grimoire.chat_runs import _ChatSseProcessor
+
+    proc = _ChatSseProcessor()
+    reasoning_deltas = []
+    chunks = [
+        _sse_chunk({"content": None, "reasoning": "step 1 "}),
+        _sse_chunk({"content": None, "reasoning": "step 2"}),
+        _sse_chunk({"content": "answer"}, finish_reason="stop"),
+        b"data: [DONE]\n\n",
+    ]
+    for c in chunks:
+        proc.feed_text(
+            c.decode("utf-8"),
+            on_prefill=lambda _: None,
+            on_reasoning=reasoning_deltas.append,
+            on_content=lambda _: None,
+        )
+
+    summary = proc.to_summary()
+    assert summary["reasoning_content"] == "step 1 step 2"
+    assert reasoning_deltas == ["step 1 ", "step 2"]
+    assert summary["content"] == "answer"
