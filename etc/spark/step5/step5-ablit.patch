@@ -1,0 +1,79 @@
+diff --git a/serve/patch/step5_spark/step5.py b/serve/patch/step5_spark/step5.py
+index fe2c994..ee9251b 100644
+--- a/serve/patch/step5_spark/step5.py
++++ b/serve/patch/step5_spark/step5.py
+@@ -99,6 +99,35 @@ def _dump(store, name, t):
+         store[name] = t.detach().float().cpu()
+ _CAPTURE_N = [0]
+ 
++_ABLIT_FILE = _os.environ.get("STEP5_ABLIT_FILE", "").strip()
++_ABLIT_LAMBDA_ENV = _os.environ.get("STEP5_ABLIT_LAMBDA", "").strip()
++_ABLIT_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None
++
++
++def _load_ablit_dirs() -> dict[int, tuple[torch.Tensor, torch.Tensor]]:
++    global _ABLIT_CACHE
++    if _ABLIT_CACHE is not None:
++        return _ABLIT_CACHE
++    if not _ABLIT_FILE:
++        _ABLIT_CACHE = {}
++        return _ABLIT_CACHE
++    from safetensors import safe_open
++
++    with safe_open(_ABLIT_FILE, framework="pt", device="cpu") as f:
++        meta = f.metadata() or {}
++        lam = float(_ABLIT_LAMBDA_ENV) if _ABLIT_LAMBDA_ENV else float(meta.get("lambda", "2.8"))
++        layers = f.get_tensor("layers").tolist()
++        dirs = f.get_tensor("directions").float()
++    out: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
++    if lam != 0.0:
++        for i, lid in enumerate(layers):
++            u = dirs[i].unsqueeze(1).contiguous()
++            v = (lam * dirs[i]).unsqueeze(0).contiguous()
++            out[int(lid)] = (u, v)
++    logger.info("step5 abliteration: %s (%d layers, lambda=%.3g)", _ABLIT_FILE, len(out), lam)
++    _ABLIT_CACHE = out
++    return _ABLIT_CACHE
++
+ # STEP5_SKINNY: comma list of decode-sized linears that run step5_spark.skinny instead of cuBLAS (inputs of at most
+ # skinny.MAX_ROWS rows; larger inputs keep F.linear): "router" (fp32 router, weights kept as their exact bf16 values),
+ # "gproj" (head-wise attention gate), "draft" (MTP draft heads). Set up by prepare_skinny() after weight loading.
+@@ -613,6 +642,14 @@ class Step5DecoderLayer(nn.Module):
+         )
+         self.prefix = prefix
+         self._last_layer = config.num_hidden_layers - 1
++        ablit = _load_ablit_dirs().get(layer_idx)
++        if ablit is not None:
++            dev = self.input_layernorm.weight.device
++            self.register_buffer("_ablit_u", ablit[0].to(dev), persistent=False)
++            self.register_buffer("_ablit_v", ablit[1].to(dev), persistent=False)
++            self._has_ablit = True
++        else:
++            self._has_ablit = False
+ 
+     def add_and_maybe_inplace_all_reduce(
+         self, in1: torch.Tensor, in2: torch.Tensor
+@@ -641,7 +678,10 @@ class Step5DecoderLayer(nn.Module):
+             hidden_states=hidden_states,
+         )
+         _dump(st, "attn_out", hidden_states)
+-        residual = residual + hidden_states.float()
++        attn_f = hidden_states.float()
++        if self._has_ablit:
++            attn_f = attn_f - (attn_f @ self._ablit_u.to(attn_f.dtype)) @ self._ablit_v.to(attn_f.dtype)
++        residual = residual + attn_f
+         _dump(st, "x_mid", residual)
+         hidden_states = self.post_attention_layernorm(residual).to(dtype)
+         _dump(st, "ln2", hidden_states)
+@@ -659,7 +699,10 @@ class Step5DecoderLayer(nn.Module):
+         else:
+             ffn_output = self.mlp(hidden_states)
+         _dump(st, "ffn_out", ffn_output)
+-        out = residual + ffn_output.float()
++        ffn_f = ffn_output.float()
++        if self._has_ablit:
++            ffn_f = ffn_f - (ffn_f @ self._ablit_u.to(ffn_f.dtype)) @ self._ablit_v.to(ffn_f.dtype)
++        out = residual + ffn_f
+         if st is not None:
+             st["x_out"] = out.detach().float().cpu()
+             _os.makedirs(_DUMP_DIR, exist_ok=True)

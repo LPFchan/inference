@@ -12,8 +12,10 @@ MTP k=2.
 | File | What it is |
 | --- | --- |
 | `launch2.sh` | The checkpoint's `serve/launch2.sh` with two hooks: `HOST` (bind address) and `DOCK_EXTRA` (extra `docker run` args on both ranks), plus `OMP_NUM_THREADS` defaulting to 2. |
-| `serve.sh` | Sets the paths, the patch mounts, `KV_BYTES=11000000000`, `--kv-cache-dtype nvfp4`, and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
+| `serve.sh` | Sets the paths, the patch mounts, `KV_BYTES=11000000000`, `--kv-cache-dtype nvfp4`, runtime abliteration (`ABLIT=1` default, `ABLIT=0` for stock, `ABLIT_LAMBDA` to override), and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
 | `fabric.env` | Both Sparks' fabric address, interface and both RoCE HCAs. |
+| `step5-ablit.patch` | Adds static runtime directional ablation (`y -= (y @ u) @ v`) on `attn_out` and `ffn_out` of layers listed in `STEP5_ABLIT_FILE` inside `step5.py` (CUDA-graph / `torch.compile` safe; zero ops on inactive layers or when unset). |
+| `ablit_L36_47.safetensors` | Per-layer biprojected refusal directions for causal layers 36–47 (`[12, 4096]` fp32, 197 KB, default `lambda=2.8`). See [`RSH-20261203-001`](../../../records/research/RSH-20261203-001-step5-runtime-abliteration.md). |
 | `vllm-prompt-progress.patch` | [vLLM PR #40371](https://github.com/vllm-project/vllm/pull/40371) backported to the image's vLLM: a streamed request with `return_progress: true` gets `prompt_progress` chunks, one per 4,096-token prefill chunk. `serve.sh` bind-mounts the patched files from `~/step5/vllm-progress`. |
 | `vllm-nvfp4-kv.patch` | Adds `--kv-cache-dtype nvfp4` (FP4 E2M1 + block-16 FP8 E4M3 scales) to vLLM's `TRITON_ATTN` backend for `head_dim=192` on SM121: 3D split-KV Triton decode using hardware `cvt.rn.f16x2.e2m1x2` unpack, plus hybrid FlashAttention v2 prefill (zero-copy FP16 on fresh chunks, prefix-dequant + FA2 on later chunks). Applied into `~/step5/vllm-progress` on both Sparks. |
 | `step5-vllm.service` | The systemd user unit on spark2; API on port 8890, served name `Step-5-Preview`. |
@@ -33,7 +35,8 @@ MTP k=2.
    on spark2, `docker save | ssh spark1 docker load` it over the cable, and tag it `step5-spark:4e28f849` on both
    (`serve.sh` runs that tag: a loaded image loses its registry digest, so the digest reference works on spark2 only).
 3. spark2: `bash ~/step5/serve/patch/step5_spark/tf_exl3/build.sh` (about 4 minutes, no GPU), then copy `tf_exl3` to
-   spark1's `~/step5/serve/patch/step5_spark/`.
+   spark1's `~/step5/serve/patch/step5_spark/`. Apply `step5-ablit.patch` in `~/step5` (`git apply`) and copy
+   `ablit_L36_47.safetensors` to `~/step5/serve/patch/step5_spark/` on both Sparks.
 4. Both: copy the image's `vllm` package files the patches touch to `~/step5/vllm-progress/vllm/...` (same relative
    paths) and `patch -p1` them there with `vllm-prompt-progress.patch` and `vllm-nvfp4-kv.patch`.
 5. spark2: copy `launch2.sh`, `serve.sh`, `fabric.env` to `~/step5/serve/` and the unit to `~/.config/systemd/user/`.
@@ -50,3 +53,4 @@ MTP k=2.
 - Prompt: 25,526 tokens in 26.6 s (`smoke.py --long 20000`, vs 27 s at FP16); 35k multi-turn prefix-cached follow-up
   (34,544/34,843 hit) in 1.21 s TTFT.
 - `smoke.py`: chat, tool call, reasoning, 25.5k prompt, and 35k buried-needle recall pass.
+- Runtime abliteration (`L36..47`, `lambda=2.8`, 2026-12-03): held-out refusal rate dropped from 40/40 (100%) stock to 0/40 (0.0%), benign KL `0.0871` (ΔNLL `+0.0726`, 91.4% top-1 on 1,424 assistant tokens), single-stream code decode 41.0 tok/s, MTP `k=2` mean accepted length 2.29/3.00 (pos0 80.5%, pos1 48.6%), `MemAvailable` 5.0 / 6.0 GiB idle, `smoke.py` (chat, tool call, reasoning) pass. Set `ABLIT=0` to run stock.
