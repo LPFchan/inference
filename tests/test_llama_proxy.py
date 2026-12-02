@@ -309,6 +309,46 @@ class LlamaProxyTests(unittest.IsolatedAsyncioTestCase):
         blob = b"not json at all"
         self.assertEqual(llama_proxy._rewrite_chunk_model(blob, "alias"), blob)
 
+    def test_rewrite_chunk_model_aliases_vllm_reasoning_to_reasoning_content(self):
+        import json
+
+        sse = b'data: {"model":"Step-5-Preview","choices":[{"index":0,"delta":{"content":null,"reasoning":"thinking"}}]}\n\n'
+        out = llama_proxy._rewrite_chunk_model(sse, "Step-5-Preview")
+        parsed = json.loads(out[len(b"data: "):].strip())
+        self.assertEqual(parsed["choices"][0]["delta"]["reasoning"], "thinking")
+        self.assertEqual(parsed["choices"][0]["delta"]["reasoning_content"], "thinking")
+
+        body = b'{"model":"Step-5-Preview","choices":[{"index":0,"message":{"role":"assistant","content":"ok","reasoning":"thought"}}]}'
+        out_json = json.loads(llama_proxy._rewrite_chunk_model(body, "Step-5-Preview"))
+        self.assertEqual(out_json["choices"][0]["message"]["reasoning_content"], "thought")
+        self.assertEqual(out_json["choices"][0]["message"]["reasoning"], "thought")
+
+    async def test_rewrite_stream_model_handles_split_and_multi_event_sse_reasoning(self):
+        import json
+
+        raw_chunks = [
+            b'data: {"model":"Step-5-Preview","choices":[{"index":0,"delta":{"reasoning":"plan "}}]}\n\ndata: {"model":"Step-5-Preview","choices":[{"index":0,"delta":{"reasoning":',
+            b'"more"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+
+        async def fake_stream():
+            for c in raw_chunks:
+                yield c
+
+        collected = bytearray()
+        async for out in llama_proxy._rewrite_stream_model(fake_stream(), "Step-5-Preview"):
+            collected.extend(out)
+
+        events = []
+        for line in collected.decode().splitlines():
+            if line.startswith("data: ") and line != "data: [DONE]":
+                events.append(json.loads(line[6:]))
+
+        self.assertEqual(len(events), 2)
+        self.assertEqual(events[0]["choices"][0]["delta"]["reasoning_content"], "plan ")
+        self.assertEqual(events[1]["choices"][0]["delta"]["reasoning_content"], "more")
+
     def test_request_logit_bias_overrides_cli_logit_bias(self):
         payload = {"messages": []}
         cfg = {
