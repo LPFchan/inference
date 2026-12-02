@@ -210,6 +210,60 @@ async def answer_chat_run_question(conversation_id: str, run_id: str, request: R
     return {"answered": answered, "runId": run_id, "requestId": request_id.strip()}
 
 
+@router.post("/history/{conversation_id}/runs/{run_id}/steer")
+async def steer_chat_run(conversation_id: str, run_id: str, request: Request):
+    """Queue a non-interrupting mid-turn steer onto an active server-side chat run."""
+    _, user_hash = require_api(request)
+    run = chat_run_manager.get_run(user_hash, conversation_id, run_id)
+    if run is None:
+        return {"accepted": False}
+    try:
+        data = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
+
+    content = data.get("content")
+    if content is None:
+        content = ""
+    if not isinstance(content, str):
+        raise HTTPException(status_code=400, detail="'content' must be a string")
+
+    steer_id = data.get("steerId") if isinstance(data.get("steerId"), str) else None
+    attachments = data.get("attachments") if isinstance(data.get("attachments"), list) else None
+    citations = data.get("citations") if isinstance(data.get("citations"), list) else None
+
+    if not content.strip() and not attachments and not citations:
+        raise HTTPException(
+            status_code=400,
+            detail="Steer message must contain content, attachments, or citations",
+        )
+
+    steer = run.enqueue_steer(
+        steer_id=steer_id,
+        content=content,
+        attachments=attachments,
+        citations=citations,
+    )
+    if steer is None:
+        return {"accepted": False}
+    return {"accepted": True, "steer": steer}
+
+
+@router.delete("/history/{conversation_id}/runs/{run_id}/steer/{steer_id}")
+async def cancel_chat_run_steer(
+    conversation_id: str, run_id: str, steer_id: str, request: Request
+):
+    """Cancel a queued mid-turn steer before it is injected."""
+    _, user_hash = require_api(request)
+    run = chat_run_manager.get_run(user_hash, conversation_id, run_id)
+    if run is None:
+        return {"cancelled": False}
+    cancelled = run.cancel_steer(steer_id)
+    return {"cancelled": cancelled, "runId": run_id, "steerId": steer_id}
+
+
 @router.post("/history/{conversation_id}/runs/{run_id}/stop")
 async def stop_chat_run(conversation_id: str, run_id: str, request: Request):
     """Explicitly cancel a running server-side chat turn."""

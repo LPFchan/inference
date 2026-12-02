@@ -943,6 +943,76 @@ def _push_assistant_with_tools(
     return emitted_any
 
 
+def append_node_to_completion_messages(
+    out: list[dict[str, Any]],
+    node: dict[str, Any],
+    image_registry: ConversationImageRegistry,
+) -> None:
+    if node.get("role") == "assistant" and _push_assistant_with_tools(out, node, image_registry):
+        for img in node.get("images") or []:
+            if isinstance(img, str) and img.strip():
+                image_registry.register(img)
+        return
+
+    parts: list[dict[str, Any]] = []
+    text_sections: list[str] = []
+    if node.get("citations"):
+        formatted = format_citations_for_prompt(node["citations"])
+        if formatted:
+            text_sections.append(formatted)
+    if node.get("content"):
+        text_sections.append(str(node["content"]))
+    for att in node.get("attachments") or []:
+        if not isinstance(att, dict):
+            continue
+        if att.get("kind") == "text" and att.get("textContent") is not None:
+            text_sections.append(f"[Attachment: {att.get('name', 'file')}]\n{att['textContent']}")
+        elif att.get("kind") == "image" and isinstance(att.get("dataUrl"), str) and att["dataUrl"]:
+            ref = image_registry.register(att["dataUrl"])
+            parts.append({
+                "type": "text",
+                "text": format_user_image_attachment_prompt(
+                    ref, att.get("name"), att.get("mimeType")
+                ),
+            })
+            parts.append({
+                "type": "image_url",
+                "image_url": {"url": att["dataUrl"]},
+            })
+    for img in node.get("images") or []:
+        if isinstance(img, str) and img.strip():
+            image_registry.register(img)
+
+    combined = "\n\n".join(text_sections)
+
+    if node.get("role") == "user" and out and out[-1].get("role") == "user":
+        last = out[-1]
+        merged_parts: list[dict[str, Any]] = []
+        prev_content = last.get("content")
+        if isinstance(prev_content, str):
+            if prev_content:
+                merged_parts.append({"type": "text", "text": prev_content})
+        elif isinstance(prev_content, list):
+            merged_parts.extend(prev_content)
+        if combined:
+            merged_parts.append({"type": "text", "text": combined})
+        merged_parts.extend(parts)
+        if len(merged_parts) == 1 and merged_parts[0].get("type") == "text":
+            last["content"] = merged_parts[0]["text"]
+        else:
+            last["content"] = merged_parts
+        return
+
+    if not parts:
+        out.append({"role": node["role"], "content": combined})
+    else:
+        full_parts: list[dict[str, Any]] = []
+        if combined:
+            full_parts.append({"type": "text", "text": combined})
+        full_parts.extend(parts)
+        out.append({"role": node["role"], "content": full_parts})
+
+
 def build_completion_messages_from_index(
     path: list[dict[str, Any]], start_idx: int
 ) -> tuple[list[dict[str, Any]], ConversationImageRegistry]:
@@ -953,50 +1023,7 @@ def build_completion_messages_from_index(
 
     out: list[dict[str, Any]] = []
     for node in path[clamped:]:
-        if node.get("role") == "assistant" and _push_assistant_with_tools(out, node, image_registry):
-            for img in node.get("images") or []:
-                if isinstance(img, str) and img.strip():
-                    image_registry.register(img)
-            continue
-
-        parts: list[dict[str, Any]] = []
-        text_sections: list[str] = []
-        if node.get("citations"):
-            formatted = format_citations_for_prompt(node["citations"])
-            if formatted:
-                text_sections.append(formatted)
-        if node.get("content"):
-            text_sections.append(str(node["content"]))
-        for att in node.get("attachments") or []:
-            if not isinstance(att, dict):
-                continue
-            if att.get("kind") == "text" and att.get("textContent") is not None:
-                text_sections.append(f"[Attachment: {att.get('name', 'file')}]\n{att['textContent']}")
-            elif att.get("kind") == "image" and isinstance(att.get("dataUrl"), str) and att["dataUrl"]:
-                ref = image_registry.register(att["dataUrl"])
-                parts.append({
-                    "type": "text",
-                    "text": format_user_image_attachment_prompt(
-                        ref, att.get("name"), att.get("mimeType")
-                    ),
-                })
-                parts.append({
-                    "type": "image_url",
-                    "image_url": {"url": att["dataUrl"]},
-                })
-        for img in node.get("images") or []:
-            if isinstance(img, str) and img.strip():
-                image_registry.register(img)
-
-        combined = "\n\n".join(text_sections)
-        if not parts:
-            out.append({"role": node["role"], "content": combined})
-        else:
-            full_parts: list[dict[str, Any]] = []
-            if combined:
-                full_parts.append({"type": "text", "text": combined})
-            full_parts.extend(parts)
-            out.append({"role": node["role"], "content": full_parts})
+        append_node_to_completion_messages(out, node, image_registry)
     return out, image_registry
 
 
@@ -1220,6 +1247,9 @@ class ChatRun:
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     pending_question: dict[str, Any] | None = None
     _pending_question_futures: dict[str, asyncio.Future] = field(default_factory=dict)
+    pending_steers: list[dict[str, Any]] = field(default_factory=list)
+    accepting_steers: bool = True
+    had_nonempty_turn: bool = False
     compaction: dict[str, Any] | None = None
     compacting: bool = False
     error: str | None = None
@@ -1392,7 +1422,84 @@ class ChatRun:
         }
         if self.pending_question is not None:
             status["pendingQuestion"] = copy.deepcopy(self.pending_question)
+        if self.pending_steers:
+            status["pendingSteers"] = copy.deepcopy(self.pending_steers)
         return status
+
+    def enqueue_steer(
+        self,
+        *,
+        steer_id: str | None,
+        content: str,
+        attachments: list[dict[str, Any]] | None = None,
+        citations: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.accepting_steers or self.status != "running" or self.stop_requested:
+            return None
+        sid = (steer_id or "").strip() or f"steer_{uuid.uuid4()}"
+        steer: dict[str, Any] = {
+            "id": sid,
+            "content": content,
+            "createdAt": _now_ms(),
+        }
+        if attachments:
+            steer["attachments"] = copy.deepcopy(attachments)
+        if citations:
+            steer["citations"] = copy.deepcopy(citations)
+        self.pending_steers.append(steer)
+        return copy.deepcopy(steer)
+
+    def cancel_steer(self, steer_id: str) -> bool:
+        before = len(self.pending_steers)
+        self.pending_steers = [s for s in self.pending_steers if s.get("id") != steer_id]
+        return len(self.pending_steers) < before
+
+    def drain_pending_steers(self, *, close_if_empty: bool = False) -> list[dict[str, Any]]:
+        if self.stop_requested:
+            if close_if_empty:
+                self.accepting_steers = False
+            self.pending_steers.clear()
+            return []
+        if self.pending_steers:
+            drained = list(self.pending_steers)
+            self.pending_steers.clear()
+            return drained
+        if close_if_empty:
+            self.accepting_steers = False
+        return []
+
+    def transition_for_steer(
+        self,
+        *,
+        prev_node: dict[str, Any],
+        user_msg: dict[str, Any],
+        next_assistant: dict[str, Any],
+        consumed_steer_ids: list[str],
+    ) -> None:
+        self.user_message_id = user_msg["id"]
+        self.assistant_message_id = next_assistant["id"]
+        self.assistant_timestamp = int(next_assistant["timestamp"])
+        self.content = ""
+        self.reasoning_content = ""
+        self.tool_calls = []
+        self.segments = []
+        self.images = []
+        self.artifacts = []
+        self.compaction = None
+        self.compacting = False
+        self.error = None
+        self.final_node = None
+        self.push_event(
+            "steered",
+            {
+                "conversationId": self.conversation_id,
+                "previousMessageId": prev_node["id"],
+                "previousNode": copy.deepcopy(prev_node),
+                "userMessage": copy.deepcopy(user_msg),
+                "assistantMessage": copy.deepcopy(next_assistant),
+                "consumedSteerIds": list(consumed_steer_ids),
+            },
+        )
 
     def answer_question(self, request_id: str, answers: list[list[str]] | None) -> bool:
         fut = self._pending_question_futures.pop(request_id, None)
@@ -1405,6 +1512,8 @@ class ChatRun:
 
     def request_stop(self) -> None:
         self.stop_requested = True
+        self.accepting_steers = False
+        self.pending_steers.clear()
         self.stop_event.set()
         self.pending_question = None
         for fut in list(self._pending_question_futures.values()):
@@ -2375,7 +2484,48 @@ class ChatRunManager:
                 if data_url:
                     emit_resolved_image(data_url, from_assistant_text=True)
 
-        for round_idx in range(MAX_TOOL_ROUNDS + 1):
+        has_steered = False
+        round_idx = 0
+
+        def _transition_with_steers(steers: list[dict[str, Any]]) -> None:
+            nonlocal emitted_artifacts, explicit_image_after_last_mcp, last_timings
+            nonlocal persisted_compaction, finish_error, has_steered, round_idx
+            turn_outcome = {
+                "content": "\n\n".join(content_parts),
+                "reasoning": "\n\n".join(reasoning_parts),
+                "toolCalls": list(all_tool_records),
+                "segments": list(segments),
+                "rounds": list(rounds),
+                "images": list(emitted_images),
+                "artifacts": list(emitted_artifacts),
+                "compaction": persisted_compaction,
+                "timings": last_timings,
+                "stopped": False,
+                "error": finish_error,
+            }
+            self._apply_steer_transition(
+                run=run,
+                steers=steers,
+                outcome=turn_outcome,
+                messages=messages,
+                image_registry=image_registry,
+                image_gen=image_gen,
+            )
+            content_parts.clear()
+            reasoning_parts.clear()
+            all_tool_records.clear()
+            segments.clear()
+            rounds.clear()
+            emitted_images.clear()
+            emitted_artifacts = []
+            explicit_image_after_last_mcp = False
+            last_timings = None
+            persisted_compaction = None
+            finish_error = None
+            has_steered = True
+            round_idx = 0
+
+        while round_idx <= MAX_TOOL_ROUNDS:
             if run.stop_requested:
                 stopped = True
                 break
@@ -2388,7 +2538,7 @@ class ChatRunManager:
             tools_tokens = estimate_tools_tokens(tools_for_req) if tools_for_req else 0
 
             # Proactive mid-turn compaction
-            if round_idx > 0 and not image_gen:
+            if (round_idx > 0 or has_steered) and not image_gen:
                 kept_start = select_mid_turn_compaction_split(
                     messages=messages,
                     context_length=context_length,
@@ -2501,7 +2651,7 @@ class ChatRunManager:
                         and is_context_overflow_error(overflow_status, overflow_body)
                     ):
                         retried_overflow = True
-                        if round_idx == 0 and persisted_compaction is None:
+                        if not has_steered and round_idx == 0 and persisted_compaction is None:
                             split = select_pre_turn_compaction_split(
                                 path=path,
                                 active_start_idx=compaction_start_idx,
@@ -2643,6 +2793,22 @@ class ChatRunManager:
                     "toolCalls": [],
                     "timings": summary.get("timings"),
                 })
+
+                if not stopped and not explicit_image_after_last_mcp:
+                    for rec in reversed(all_tool_records):
+                        if rec.get("source") != "mcp" or rec.get("status") != "completed":
+                            continue
+                        urls = _tool_record_image_urls(rec)
+                        if urls:
+                            for u in urls:
+                                emit_resolved_image(u)
+                            break
+
+                pending_steers = run.drain_pending_steers(close_if_empty=True)
+                if pending_steers:
+                    messages.append({"role": "assistant", "content": summary["content"]})
+                    _transition_with_steers(pending_steers)
+                    continue
                 break
 
             messages.append({
@@ -2981,6 +3147,20 @@ class ChatRunManager:
                     })
                 messages.append({"role": "user", "content": parts})
 
+            pending_steers = run.drain_pending_steers(close_if_empty=False)
+            if pending_steers:
+                if not stopped and not explicit_image_after_last_mcp:
+                    for rec in reversed(all_tool_records):
+                        if rec.get("source") != "mcp" or rec.get("status") != "completed":
+                            continue
+                        urls = _tool_record_image_urls(rec)
+                        if urls:
+                            for u in urls:
+                                emit_resolved_image(u)
+                            break
+                _transition_with_steers(pending_steers)
+                continue
+
             if round_idx + 1 == MAX_TOOL_ROUNDS:
                 messages.append({
                     "role": "system",
@@ -2989,6 +3169,7 @@ class ChatRunManager:
                         "Provide your final response now using the information already gathered."
                     ),
                 })
+            round_idx += 1
 
         if not stopped and not explicit_image_after_last_mcp:
             for rec in reversed(all_tool_records):
@@ -3014,7 +3195,155 @@ class ChatRunManager:
             "error": finish_error,
         }
 
-    def _persist_rounds(self, run: ChatRun, outcome: dict[str, Any], final_node: dict[str, Any]) -> None:
+    def _build_finalized_node(self, run: ChatRun, outcome: dict[str, Any]) -> dict[str, Any]:
+        error = outcome.get("error")
+        if (
+            not error
+            and not outcome["stopped"]
+            and not outcome["content"].strip()
+            and not outcome["reasoning"]
+            and not outcome["toolCalls"]
+            and not outcome["images"]
+            and not outcome.get("artifacts")
+        ):
+            error = "The model returned an empty response."
+
+        final_node: dict[str, Any] = {
+            "id": run.assistant_message_id,
+            "role": "assistant",
+            "content": outcome["content"],
+            "parent": run.user_message_id,
+            "children": [],
+            "model": run.model,
+            "timestamp": run.assistant_timestamp,
+            "compacting": False,
+            "streaming": False,
+        }
+        if outcome["reasoning"]:
+            final_node["reasoningContent"] = outcome["reasoning"]
+        if outcome["toolCalls"]:
+            final_node["toolCalls"] = outcome["toolCalls"]
+        if outcome["segments"]:
+            final_node["segments"] = outcome["segments"]
+        if outcome["images"]:
+            final_node["images"] = outcome["images"]
+        if outcome.get("artifacts"):
+            final_node["artifacts"] = outcome["artifacts"]
+        if outcome["compaction"]:
+            final_node["compaction"] = outcome["compaction"]
+        if error:
+            final_node["error"] = error
+        return final_node
+
+    def _apply_steer_transition(
+        self,
+        *,
+        run: ChatRun,
+        steers: list[dict[str, Any]],
+        outcome: dict[str, Any],
+        messages: list[dict[str, Any]],
+        image_registry: ConversationImageRegistry,
+        image_gen: bool,
+    ) -> None:
+        from grimoire.entrypoint import history_store
+
+        del image_gen
+        final_prev_node = self._build_finalized_node(run, outcome)
+        server_tail_id = self._persist_rounds(run, outcome, final_prev_node)
+
+        if not final_prev_node.get("error") and bool(final_prev_node["content"].strip()):
+            run.had_nonempty_turn = True
+
+        consumed_ids: list[str] = []
+        contents: list[str] = []
+        attachments: list[dict[str, Any]] = []
+        citations: list[dict[str, Any]] = []
+        for s in steers:
+            if isinstance(s.get("id"), str):
+                consumed_ids.append(s["id"])
+            text = str(s.get("content") or "").strip()
+            if text:
+                contents.append(text)
+            if isinstance(s.get("attachments"), list):
+                attachments.extend(s["attachments"])
+            if isinstance(s.get("citations"), list):
+                citations.extend(s["citations"])
+
+        combined_content = "\n\n".join(contents)
+        now = max(_now_ms(), int(final_prev_node["timestamp"]) + 1)
+        user_msg_id = f"msg_u_{uuid.uuid4()}"
+        next_assistant_id = f"msg_a_{uuid.uuid4()}"
+
+        user_extra = encode_extra_from_node(
+            attachments=attachments or None,
+            citations=citations or None,
+        )
+        user_body: dict[str, Any] = {
+            "id": user_msg_id,
+            "role": "user",
+            "type": "text",
+            "content": combined_content,
+            "parent": server_tail_id,
+            "timestamp": now,
+        }
+        if user_extra:
+            user_body["extra"] = user_extra
+        history_store.create_message_branch(run.user_hash, run.conversation_id, user_body)
+
+        assistant_body: dict[str, Any] = {
+            "id": next_assistant_id,
+            "role": "assistant",
+            "type": "text",
+            "content": "",
+            "parent": user_msg_id,
+            "timestamp": now + 1,
+            "model": run.model,
+        }
+        history_store.create_message_branch(run.user_hash, run.conversation_id, assistant_body)
+        history_store.patch_conversation_tree(
+            run.user_hash,
+            run.conversation_id,
+            {"currNode": next_assistant_id, "lastModified": now + 1},
+        )
+
+        prev_node_with_child = copy.deepcopy(final_prev_node)
+        if user_msg_id not in prev_node_with_child["children"]:
+            prev_node_with_child["children"].append(user_msg_id)
+
+        user_node: dict[str, Any] = {
+            "id": user_msg_id,
+            "role": "user",
+            "content": combined_content,
+            "parent": prev_node_with_child["id"],
+            "children": [next_assistant_id],
+            "timestamp": now,
+        }
+        if attachments:
+            user_node["attachments"] = attachments
+        if citations:
+            user_node["citations"] = citations
+
+        next_assistant_node: dict[str, Any] = {
+            "id": next_assistant_id,
+            "role": "assistant",
+            "content": "",
+            "parent": user_msg_id,
+            "children": [],
+            "model": run.model,
+            "timestamp": now + 1,
+            "toolCalls": [],
+            "streaming": True,
+        }
+
+        append_node_to_completion_messages(messages, user_node, image_registry)
+        run.transition_for_steer(
+            prev_node=prev_node_with_child,
+            user_msg=user_node,
+            next_assistant=next_assistant_node,
+            consumed_steer_ids=consumed_ids,
+        )
+
+    def _persist_rounds(self, run: ChatRun, outcome: dict[str, Any], final_node: dict[str, Any]) -> str:
         from grimoire.entrypoint import history_store
 
         rounds = outcome["rounds"] or [{
@@ -3121,6 +3450,7 @@ class ChatRunManager:
         except KeyError:
             # Conversation was deleted while the run was executing.
             pass
+        return prev_id
 
     async def _execute_run(self, run: ChatRun) -> None:
         image_gen = is_image_gen_model_id(run.model)
@@ -3128,43 +3458,9 @@ class ChatRunManager:
         try:
             try:
                 outcome = await self._execute_rounds(run, image_gen)
-                error = outcome.get("error")
-                if (
-                    not error
-                    and not outcome["stopped"]
-                    and not outcome["content"].strip()
-                    and not outcome["reasoning"]
-                    and not outcome["toolCalls"]
-                    and not outcome["images"]
-                    and not outcome.get("artifacts")
-                ):
-                    error = "The model returned an empty response."
-
-                final_node: dict[str, Any] = {
-                    "id": run.assistant_message_id,
-                    "role": "assistant",
-                    "content": outcome["content"],
-                    "parent": run.user_message_id,
-                    "children": [],
-                    "model": run.model,
-                    "timestamp": run.assistant_timestamp,
-                    "compacting": False,
-                    "streaming": False,
-                }
-                if outcome["reasoning"]:
-                    final_node["reasoningContent"] = outcome["reasoning"]
-                if outcome["toolCalls"]:
-                    final_node["toolCalls"] = outcome["toolCalls"]
-                if outcome["segments"]:
-                    final_node["segments"] = outcome["segments"]
-                if outcome["images"]:
-                    final_node["images"] = outcome["images"]
-                if outcome.get("artifacts"):
-                    final_node["artifacts"] = outcome["artifacts"]
-                if outcome["compaction"]:
-                    final_node["compaction"] = outcome["compaction"]
-                if error:
-                    final_node["error"] = error
+                run.accepting_steers = False
+                final_node = self._build_finalized_node(run, outcome)
+                error = final_node.get("error")
 
                 self._persist_rounds(run, outcome, final_node)
 
@@ -3187,7 +3483,7 @@ class ChatRunManager:
                     and not image_gen
                     and not outcome["stopped"]
                     and not error
-                    and bool(outcome["content"].strip())
+                    and (bool(outcome["content"].strip()) or run.had_nonempty_turn)
                 )
             except asyncio.CancelledError:
                 final_node = {
