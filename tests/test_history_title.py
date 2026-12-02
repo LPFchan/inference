@@ -969,3 +969,134 @@ def test_inkling2_jinja_opens_text_header_only_when_thinking_off_without_tools()
 
     no_gen_prompt = tpl.render(messages=msgs, enable_thinking=False, add_generation_prompt=False)
     assert not no_gen_prompt.endswith("<|message_model|><|content_text|>")
+
+
+def test_step_family_prefills_empty_assistant_and_reads_vllm_reasoning(title_env, monkeypatch):
+    store, reg, mgr, client, headers = title_env
+    user_hash = auth.account_hash("user-1")
+
+    step_cfg = {
+        "backend": "vllm-remote",
+        "remote-url": "http://spark2.test:8890",
+        "backend-model-id": "Step-5-Preview",
+        "capabilities": ["completion"],
+        "family": "step",
+    }
+    reg._data["models"]["Step-5-Preview"] = step_cfg
+    reg._data["family_defaults"]["step"] = {"vllm-reasoning-efforts": ["low", "medium", "high"]}
+    step_active = ActiveModel("Step-5-Preview", step_cfg, port=None, gpu=None)
+    step_active.backend_model_id = "Step-5-Preview"
+    step_active.remote_running = True
+    mgr._active["Step-5-Preview"] = step_active
+
+    conv = store.create_conversation(
+        user_hash,
+        title="New chat",
+        model="Step-5-Preview",
+        messages=[
+            {"role": "user", "content": "Why is my title regeneration failing?"},
+            {"role": "assistant", "content": "Because thinking burned max_tokens."},
+        ],
+    )
+
+    seen = {}
+
+    async def handler(req: httpx.Request):
+        seen["url"] = str(req.url)
+        seen["json"] = json.loads(req.content)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": None, "reasoning": "Title Regeneration Failure"},
+                        "finish_reason": "stop",
+                    }
+                ]
+            },
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(history_route, "get_proxy_client", lambda: http_client)
+
+    resp = client.post(f"/history/{conv['id']}/title", headers=headers)
+    asyncio.run(http_client.aclose())
+
+    assert resp.status_code == 200
+    assert resp.json() == {"conversation_id": conv["id"], "title": "Title Regeneration Failure"}
+    assert seen["url"] == "http://spark2.test:8890/v1/chat/completions"
+    assert seen["json"]["messages"][-1] == {"role": "assistant", "content": ""}
+    assert seen["json"]["add_generation_prompt"] is False
+    assert seen["json"]["continue_final_message"] is True
+    assert seen["json"]["max_tokens"] == 64
+    assert "reasoning_effort" not in seen["json"]
+
+
+def test_step_prefill_truncated_reasoning_returns_none_and_logs_reasoning_chars(title_env, monkeypatch, caplog):
+    store, reg, mgr, client, headers = title_env
+    user_hash = auth.account_hash("user-1")
+
+    step_cfg = {
+        "backend": "vllm-remote",
+        "remote-url": "http://spark2.test:8890",
+        "backend-model-id": "Step-5-Preview",
+        "capabilities": ["completion"],
+        "family": "step",
+    }
+    reg._data["models"]["Step-5-Preview"] = step_cfg
+    reg._data["family_defaults"]["step"] = {"vllm-reasoning-efforts": ["low", "medium", "high"]}
+    step_active = ActiveModel("Step-5-Preview", step_cfg, port=None, gpu=None)
+    step_active.backend_model_id = "Step-5-Preview"
+    step_active.remote_running = True
+    mgr._active["Step-5-Preview"] = step_active
+
+    conv = store.create_conversation(
+        user_hash,
+        title="New chat",
+        model="Step-5-Preview",
+        messages=[{"role": "user", "content": "Explain Linux epoll"}],
+    )
+
+    async def handler(_req: httpx.Request):
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {"content": None, "reasoning": "still thinking about epoll"},
+                        "finish_reason": "length",
+                    }
+                ]
+            },
+        )
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(history_route, "get_proxy_client", lambda: http_client)
+
+    with caplog.at_level("WARNING", logger=history_route.__name__):
+        resp = client.post(f"/history/{conv['id']}/title", headers=headers)
+    asyncio.run(http_client.aclose())
+
+    assert resp.status_code == 200
+    assert resp.json() == {"conversation_id": conv["id"], "title": None}
+    assert any(
+        "returned empty content" in rec.message
+        and "finish_reason=length" in rec.message
+        and "reasoning_chars=26" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_hosted_step_family_skips_vllm_prefill():
+    payload = history_route._build_title_payload(
+        "step-5",
+        "User: hi",
+        {"backend": "vllm-remote", "family": "step"},
+        {"vllm-reasoning-efforts": ["low", "medium", "high"]},
+        is_hosted=True,
+    )
+    assert "continue_final_message" not in payload
+    assert "add_generation_prompt" not in payload
+    assert len(payload["messages"]) == 1
+    assert payload["reasoning_effort"] == "low"
+
