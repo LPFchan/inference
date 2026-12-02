@@ -492,6 +492,13 @@ def _build_title_payload(
         payload["max_tokens"] = 64
         payload["chat_template_kwargs"] = {"enable_thinking": False}
         payload = apply_chat_template_kwargs(payload, cfg, family_defaults)
+    elif family == "step" and not is_hosted:
+        # Step's chat template always opens <think>; prefilling an empty assistant
+        # turn closes it (<think></think>) so the model writes only the title.
+        payload["messages"].append({"role": "assistant", "content": ""})
+        payload["add_generation_prompt"] = False
+        payload["continue_final_message"] = True
+        payload["max_tokens"] = 64
     elif "none" in efforts or family == "inkling":
         payload["reasoning_effort"] = "none"
         payload["max_tokens"] = 256
@@ -593,9 +600,24 @@ async def _call_title_completion(model_name: str, prompt_text: str, user_hash: s
         logger.warning("Malformed title completion response from '%s': %s", model_name, exc)
         return None
 
+    finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
+    reasoning = (
+        message.get("reasoning_content") or message.get("reasoning")
+        if isinstance(message, dict)
+        else None
+    )
+    if (
+        (not isinstance(content, str) or not content.strip())
+        and payload.get("continue_final_message")
+        and finish_reason != "length"
+        and isinstance(reasoning, str)
+        and reasoning.strip()
+    ):
+        # When </think> is prefilled in the prompt, vLLM's thinking parser
+        # places the post-</think> answer in reasoning/reasoning_content.
+        content = reasoning
+
     if not isinstance(content, str) or not content.strip():
-        finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
-        reasoning = message.get("reasoning_content") if isinstance(message, dict) else None
         logger.warning(
             "Title completion for '%s' returned empty content (finish_reason=%s, reasoning_chars=%d)",
             model_name,
