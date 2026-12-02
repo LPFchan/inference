@@ -1171,8 +1171,12 @@ class _ChatSseProcessor:
                         idx,
                         {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
                     )
-                    if isinstance(raw_tc.get("id"), str):
-                        entry["id"] += raw_tc["id"]
+                    tc_id = raw_tc.get("id")
+                    if isinstance(tc_id, str) and tc_id:
+                        if not entry["id"]:
+                            entry["id"] = tc_id
+                        elif tc_id != entry["id"]:
+                            entry["id"] += tc_id
                     if isinstance(raw_tc.get("type"), str) and raw_tc["type"]:
                         entry["type"] = raw_tc["type"]
                     fn = raw_tc.get("function")
