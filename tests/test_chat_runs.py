@@ -1721,3 +1721,60 @@ def test_sse_processor_accepts_vllm_reasoning():
     assert summary["reasoning_content"] == "step 1 step 2"
     assert reasoning_deltas == ["step 1 ", "step 2"]
     assert summary["content"] == "answer"
+
+
+def test_step_compaction_prefills_assistant_turn_for_local_step_only(monkeypatch):
+    from grimoire import chat_runs
+
+    captured = []
+
+    async def fake_stream_completion(run, kv_conv_id, body, **kwargs):
+        captured.append((run.model, body))
+        return {"content": "Compact summary."}
+
+    monkeypatch.setattr(chat_runs, "_stream_completion_inprocess", fake_stream_completion)
+
+    configs = {
+        "Step-5-Preview": {"family": "step", "backend": "vllm-remote"},
+        "Step-Hosted": {"family": "step", "backend": "vllm-remote", "remote-api-key-env": "KEY"},
+        "Other-Model": {"family": "qwen", "backend": "vllm-remote"},
+    }
+    monkeypatch.setattr(chat_runs.registry, "resolve", lambda m: m)
+    monkeypatch.setattr(chat_runs.registry, "get", lambda m: configs.get(m))
+
+    async def scenario():
+        for model in ("Step-5-Preview", "Step-Hosted", "Other-Model"):
+            run = chat_runs.ChatRun(
+                run_id=f"run_{model}",
+                conversation_id="conv_1",
+                user_hash="u1",
+                user_sub="sub1",
+                is_admin_caller=False,
+                assistant_message_id="a1",
+                user_message_id="u1",
+                model=model,
+                assistant_timestamp=1,
+                expected_title="New chat",
+                was_blank_conversation=False,
+                system_prompt="",
+                local_date="2026-12-03",
+            )
+            out = await chat_runs._run_compaction_summary(
+                run,
+                prior_summary=None,
+                older_messages=[{"role": "user", "content": "hi"}],
+                context_length=131072,
+            )
+            assert out == "Compact summary."
+
+    asyncio.run(scenario())
+
+    local_step_body = captured[0][1]
+    assert local_step_body["messages"][-1] == {"role": "assistant", "content": "\n"}
+    assert local_step_body["add_generation_prompt"] is False
+    assert local_step_body["continue_final_message"] is True
+
+    for _, other_body in captured[1:]:
+        assert other_body["messages"][-1]["role"] == "user"
+        assert "add_generation_prompt" not in other_body
+        assert "continue_final_message" not in other_body
