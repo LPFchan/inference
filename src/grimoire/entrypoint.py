@@ -94,7 +94,9 @@ from grimoire.routes.downloads import router as downloads_router
 from grimoire.routes.web_bundle import router as web_bundle_router
 from grimoire.routes.web_fetch import router as web_fetch_router
 from grimoire.routes.chat_runs import router as chat_runs_router
+from grimoire.routes.memory import router as memory_router
 from grimoire.chat_runs import chat_run_manager
+from grimoire.optmem import optmem_nap_coordinator, optmem_nap_loop
 from grimoire.proxy.sse import (
     _extract_assistant_text,
     _usage_from_object,
@@ -205,15 +207,17 @@ async def lifespan(_app):
 
     sampler_task = asyncio.create_task(telemetry_sampler())
     title_backfill_task = asyncio.create_task(title_backfill_loop())
+    optmem_nap_task = asyncio.create_task(optmem_nap_loop())
     try:
         yield
     finally:
-        for bg_task in (title_backfill_task, sampler_task):
+        for bg_task in (optmem_nap_task, title_backfill_task, sampler_task):
             bg_task.cancel()
             try:
                 await bg_task
             except (asyncio.CancelledError, Exception):
                 pass
+        await optmem_nap_coordinator.shutdown()
         await chat_run_manager.shutdown()
         await manager.shutdown(keep_remote=getattr(_app.state, "restarting", False))
         await close_proxy_client()
@@ -231,6 +235,7 @@ app.include_router(downloads_router)
 app.include_router(web_bundle_router)
 app.include_router(web_fetch_router)
 app.include_router(chat_runs_router)
+app.include_router(memory_router)
 
 
 @app.get("/health")

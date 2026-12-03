@@ -80,7 +80,18 @@ from grimoire.chat_tools_builtin import (
     parse_question_tool_arguments,
     upsert_artifact,
 )
+from grimoire.optmem import (
+    MEMORY_TOOL_NAMES,
+    OPTMEM_TOOL_DEFINITIONS,
+    OptMemError,
+    execute_memory_tool,
+    format_optmem_system_section,
+    is_memory_tool,
+    optmem_nap_coordinator,
+    optmem_store,
+)
 from grimoire.registry import registry
+from grimoire.routes.memory import is_memory_enabled_for_user
 from grimoire.routes.web_fetch import (
     DEFAULT_FETCH_MAX_CHARS,
     MAX_FETCH_MAX_CHARS,
@@ -112,6 +123,7 @@ _RESERVED_SERVER_TOOL_NAMES = frozenset({
     ARTIFACT_CREATE_TOOL_NAME,
     ARTIFACT_EDIT_TOOL_NAME,
     QUESTION_TOOL_NAME,
+    *MEMORY_TOOL_NAMES,
 })
 
 
@@ -278,6 +290,8 @@ def assemble_system_prompt(
     local_date: str,
     user_instructions: str,
     fleet: dict[str, Any] | None = None,
+    memory_context: str | None = None,
+    memory_entry_chars: int = 280,
 ) -> str:
     vendor = infer_model_vendor(model_id)
     prompt = f"You are {model_id}, a large language model from {vendor}. Today's date is {local_date}."
@@ -302,6 +316,10 @@ def assemble_system_prompt(
     user = (user_instructions or "").strip()
     if user:
         prompt += f"\n\n## User Instructions\n\n{user}"
+    if memory_context is not None:
+        prompt += "\n\n" + format_optmem_system_section(
+            memory_context, entry_chars=memory_entry_chars
+        )
     return prompt
 
 
@@ -372,6 +390,7 @@ def _infer_tool_source(name: str) -> str:
             ARTIFACT_CREATE_TOOL_NAME,
             ARTIFACT_EDIT_TOOL_NAME,
             QUESTION_TOOL_NAME,
+            *MEMORY_TOOL_NAMES,
         )
     ):
         return "local"
@@ -2413,6 +2432,7 @@ class ChatRunManager:
             ARTIFACT_CREATE_TOOL_NAME,
             ARTIFACT_EDIT_TOOL_NAME,
             QUESTION_TOOL_NAME,
+            *MEMORY_TOOL_NAMES,
         }
         mcp_tools: list[dict[str, Any]] = []
         routes: dict[str, dict[str, Any]] = {}
@@ -2472,8 +2492,37 @@ class ChatRunManager:
         ):
             run.fleet = await _run_cancellable(run, _fetch_fleet_snapshot_for_run(run))
 
+        memory_enabled = (not image_gen) and is_memory_enabled_for_user(run.user_hash)
+        memory_snapshot: str | None = None
+        memory_entry_chars = 280
+        if memory_enabled:
+            try:
+                memory_entry_chars = optmem_store.get_config(run.user_hash)["ENTRY_CHARS"]
+                memory_snapshot = history_store.get_conversation_memory_snapshot(
+                    run.user_hash, run.conversation_id
+                )
+                if memory_snapshot is None:
+                    wake_res = optmem_store.wake(run.user_hash)
+                    if wake_res["pendingCompressions"] > 0:
+                        optmem_nap_coordinator.schedule_nap(
+                            run.user_hash, preferred_model=run.model
+                        )
+                    memory_snapshot = wake_res["text"]
+                    history_store.set_conversation_memory_snapshot(
+                        run.user_hash, run.conversation_id, memory_snapshot
+                    )
+            except Exception as exc:
+                logger.warning("Failed loading OptMem snapshot for %s: %s", run.conversation_id, exc)
+                memory_enabled = False
+                memory_snapshot = None
+
         assembled_sys = assemble_system_prompt(
-            run.model, run.local_date, run.system_prompt, run.fleet
+            run.model,
+            run.local_date,
+            run.system_prompt,
+            run.fleet,
+            memory_context=memory_snapshot if memory_enabled else None,
+            memory_entry_chars=memory_entry_chars,
         )
         explicit_sys: str | None = None
         if path and path[0].get("role") == "system":
@@ -2500,6 +2549,8 @@ class ChatRunManager:
             direct_tools.append(WEB_FETCH_TOOL_DEFINITION)
             direct_tools.extend(ARTIFACT_TOOL_DEFINITIONS)
             direct_tools.append(QUESTION_TOOL_DEFINITION)
+            if memory_enabled:
+                direct_tools.extend(OPTMEM_TOOL_DEFINITIONS)
             if (
                 FLEET_READ_SKILL_TOOL_NAME not in client_tool_map
                 and isinstance(run.fleet, dict)
@@ -2987,12 +3038,14 @@ class ChatRunManager:
                 )
                 is_artifact = is_artifact_tool(fn_name)
                 is_question = is_question_tool(fn_name)
+                is_memory = memory_enabled and is_memory_tool(fn_name)
                 is_builtin = (
                     is_tool_search
                     or is_web_fetch
                     or is_fleet_read_skill
                     or is_artifact
                     or is_question
+                    or is_memory
                 )
                 route = None if (is_builtin or client_tool is not None) else routes.get(fn_name)
                 if route is not None:
@@ -3111,6 +3164,36 @@ class ChatRunManager:
                         record["finishedAt"] = _now_ms()
                         run.apply_tool_call(record)
                         model_output = f"Error: {err_msg}"
+                elif is_memory:
+                    if args_parse_error is not None:
+                        record["status"] = "error"
+                        record["error"] = args_parse_error
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"Error: {args_parse_error}"
+                    else:
+                        try:
+                            model_output = execute_memory_tool(
+                                optmem_store,
+                                run.user_hash,
+                                fn_name,
+                                parsed_args,
+                                local_date=run.local_date,
+                                schedule_nap_cb=lambda uh: optmem_nap_coordinator.schedule_nap(
+                                    uh, preferred_model=run.model
+                                ),
+                            )
+                            record["status"] = "completed"
+                            record["output"] = model_output
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                        except (OptMemError, Exception) as exc:
+                            err_msg = str(exc)
+                            record["status"] = "error"
+                            record["error"] = err_msg
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                            model_output = f"Error: {err_msg}"
                 elif is_web_fetch:
                     try:
                         output_text, img_url = await _run_cancellable(

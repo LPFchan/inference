@@ -47,6 +47,7 @@ async def get_chat_run_capabilities(request: Request):
     return {
         "clientTools": True,
         "webBundle": True,
+        "optmem": True,
     }
 
 
