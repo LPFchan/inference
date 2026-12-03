@@ -654,6 +654,27 @@ def extract_unlocked_tool_names_from_history(path: list[dict[str, Any]]) -> set[
     return names
 
 
+def _extract_mcp_original_tool_name(exposed_name: str) -> str:
+    lower = exposed_name.strip().lower()
+    if "__" in lower:
+        return lower.rsplit("__", 1)[1]
+    return lower
+
+
+def is_always_eager_mcp_tool(entry: dict[str, Any]) -> bool:
+    """MCP tools exempt from `tool_search` deferral (web search and tweet fetch)."""
+    exposed = str((entry.get("definition") or {}).get("function", {}).get("name") or "")
+    orig = _extract_mcp_original_tool_name(exposed)
+    if not orig:
+        return False
+    return (
+        "web_search" in orig
+        or orig == "search_web"
+        or orig == "fetch_tweet"
+        or "tweet_fetch" in orig
+    )
+
+
 def select_tools_for_turn(
     direct_tools: list[dict[str, Any]],
     mcp_tools: list[dict[str, Any]],
@@ -677,8 +698,22 @@ def select_tools_for_turn(
             push_unique(entry["definition"])
         return result
 
-    push_unique(build_tool_search_definition(mcp_tools))
+    eager_mcp: list[dict[str, Any]] = []
+    deferred_mcp: list[dict[str, Any]] = []
     for entry in sorted_mcp:
+        if is_always_eager_mcp_tool(entry):
+            eager_mcp.append(entry)
+        else:
+            deferred_mcp.append(entry)
+
+    for entry in eager_mcp:
+        push_unique(entry["definition"])
+
+    if not deferred_mcp:
+        return result
+
+    push_unique(build_tool_search_definition(deferred_mcp))
+    for entry in deferred_mcp:
         if entry["definition"]["function"]["name"] in loaded_tool_names:
             push_unique(entry["definition"])
     return result
