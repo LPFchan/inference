@@ -1820,3 +1820,88 @@ def test_sse_processor_dedupes_repeated_tool_call_ids():
     assert summary["tool_calls"][0]["id"] == "chatcmpl-tool-1234"
     assert summary["tool_calls"][0]["function"]["name"] == "web_search"
     assert summary["tool_calls"][0]["function"]["arguments"] == '{"q":"hi"}'
+
+
+def test_select_tools_for_turn_keeps_web_search_and_tweet_fetch_eager():
+    from grimoire.chat_mcp import (
+        TOOL_SEARCH_TOOL_NAME,
+        is_always_eager_mcp_tool,
+        search_mcp_tools,
+        select_tools_for_turn,
+    )
+
+    def mk_mcp(server: str, name: str) -> dict:
+        return {
+            "serverName": server,
+            "definition": {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": f"Tool {name}",
+                    "parameters": {"type": "object", "properties": {}},
+                },
+            },
+        }
+
+    mcp = [
+        mk_mcp("Exa", "mcp__exa__web_search_exa"),
+        mk_mcp("Exa", "mcp__exa__web_fetch_exa"),
+        mk_mcp("tweet-fetch", "mcp__tweet__fetch_tweet"),
+        mk_mcp("tweet-fetch", "mcp__tweet__get_replies"),
+        *[mk_mcp("Photos", f"mcp__photos__tool_{i:02d}") for i in range(10)],
+    ]
+    assert is_always_eager_mcp_tool(mcp[0]) is True
+    assert is_always_eager_mcp_tool(mcp[1]) is False
+    assert is_always_eager_mcp_tool(mcp[2]) is True
+    assert is_always_eager_mcp_tool(mcp[3]) is False
+
+    direct = [
+        {
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Fetch URL",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        }
+    ]
+    initial = select_tools_for_turn(direct, mcp, set())
+    names = [t["function"]["name"] for t in initial]
+    assert names == [
+        "web_fetch",
+        "mcp__exa__web_search_exa",
+        "mcp__tweet__fetch_tweet",
+        TOOL_SEARCH_TOOL_NAME,
+    ]
+    tool_search_desc = initial[-1]["function"]["description"]
+    assert "Exa (1)" in tool_search_desc
+    assert "tweet-fetch (1)" in tool_search_desc
+    assert "Photos (10)" in tool_search_desc
+
+    # Unlocking a deferred tool appends after tool_search without duplicating eager tools.
+    next_turn = select_tools_for_turn(
+        direct,
+        mcp,
+        {"mcp__exa__web_search_exa", "mcp__photos__tool_00"},
+    )
+    assert [t["function"]["name"] for t in next_turn] == [
+        "web_fetch",
+        "mcp__exa__web_search_exa",
+        "mcp__tweet__fetch_tweet",
+        TOOL_SEARCH_TOOL_NAME,
+        "mcp__photos__tool_00",
+    ]
+
+    # Browsing or searching deferred tools excludes already-eager tools.
+    browse = search_mcp_tools(mcp, "*", limit=20)
+    browse_names = [m["definition"]["function"]["name"] for m in browse["matches"]]
+    assert browse["totalMatched"] == 12
+    assert "mcp__exa__web_search_exa" not in browse_names
+    assert "mcp__tweet__fetch_tweet" not in browse_names
+    assert "mcp__exa__web_fetch_exa" in browse_names
+    assert "mcp__tweet__get_replies" in browse_names
+
+    exa_search = search_mcp_tools(mcp, "exa", limit=10)
+    assert [m["definition"]["function"]["name"] for m in exa_search["matches"]] == [
+        "mcp__exa__web_fetch_exa",
+    ]
