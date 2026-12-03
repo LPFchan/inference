@@ -75,6 +75,7 @@ async def start_chat_run(conversation_id: str, request: Request):
     local_date = data.get("localDate") if isinstance(data.get("localDate"), str) else None
     mcp_servers = _parse_mcp_servers(data.get("mcpServers"))
     fleet = data.get("fleet") if isinstance(data.get("fleet"), dict) else None
+    client_tools = data.get("clientTools") if isinstance(data.get("clientTools"), list) else None
     mcp_session = request.headers.get(config.INTERNAL_MCP_SESSION_HEADER, "")
 
     try:
@@ -95,6 +96,7 @@ async def start_chat_run(conversation_id: str, request: Request):
             mcp_servers=mcp_servers,
             mcp_session=mcp_session,
             fleet=fleet,
+            client_tools=client_tools,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -208,6 +210,39 @@ async def answer_chat_run_question(conversation_id: str, run_id: str, request: R
 
     answered = run.answer_question(request_id.strip(), answers)
     return {"answered": answered, "runId": run_id, "requestId": request_id.strip()}
+
+
+@router.post("/history/{conversation_id}/runs/{run_id}/tool-result")
+async def submit_chat_run_tool_result(conversation_id: str, run_id: str, request: Request):
+    """Deliver a locally-executed client tool result for a pending `client_tool_required` event."""
+    _, user_hash = require_api(request)
+    run = chat_run_manager.get_run(user_hash, conversation_id, run_id)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
+    try:
+        data = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON") from exc
+    if not isinstance(data, dict):
+        raise HTTPException(status_code=400, detail="Body must be a JSON object")
+
+    request_id = data.get("requestId")
+    if not isinstance(request_id, str) or not request_id.strip():
+        raise HTTPException(status_code=400, detail="Missing 'requestId'")
+
+    result_payload = {
+        "output": data.get("output") if isinstance(data.get("output"), str) else "",
+        "error": data.get("error") if isinstance(data.get("error"), str) else None,
+        "isError": bool(data.get("isError")),
+        "screenshotDataUrl": data.get("screenshotDataUrl")
+        if isinstance(data.get("screenshotDataUrl"), str)
+        else None,
+        "screenshotDataUrls": data.get("screenshotDataUrls")
+        if isinstance(data.get("screenshotDataUrls"), list)
+        else None,
+    }
+    accepted = run.submit_client_tool_result(request_id.strip(), result_payload)
+    return {"accepted": accepted, "runId": run_id, "requestId": request_id.strip()}
 
 
 @router.post("/history/{conversation_id}/runs/{run_id}/steer")

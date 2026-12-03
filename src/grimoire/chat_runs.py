@@ -103,6 +103,68 @@ MAX_RETAINED_FINISHED_RUNS = 50
 WEB_FETCH_TOOL_NAME = "web_fetch"
 FLEET_READ_SKILL_TOOL_NAME = "fleet_read_skill"
 _MAX_LISTED_EXTRA_SKILL_FILES = 50
+_ALLOWED_CLIENT_TOOL_SOURCES = frozenset({"local", "browser", "cua"})
+_RESERVED_SERVER_TOOL_NAMES = frozenset({
+    TOOL_SEARCH_TOOL_NAME,
+    WEB_FETCH_TOOL_NAME,
+    ARTIFACT_CREATE_TOOL_NAME,
+    ARTIFACT_EDIT_TOOL_NAME,
+    QUESTION_TOOL_NAME,
+})
+
+
+def is_allowed_client_tool_name(name: str) -> bool:
+    """Allow desktop-delegated local/browser/CUA tools and local fleet_read_skill only."""
+    trimmed = name.strip()
+    lower = trimmed.lower()
+    if not trimmed or lower in _RESERVED_SERVER_TOOL_NAMES or "passage" in lower:
+        return False
+    return (
+        lower == FLEET_READ_SKILL_TOOL_NAME
+        or lower.startswith("local_")
+        or lower.startswith("browser_")
+        or lower.startswith("cua_")
+    )
+
+
+def normalize_client_tools(raw_tools: Any) -> dict[str, dict[str, Any]]:
+    """Validate and normalize client-delegated tool definitions sent on POST /runs."""
+    if not isinstance(raw_tools, list):
+        return {}
+    normalized: dict[str, dict[str, Any]] = {}
+    for item in raw_tools:
+        if not isinstance(item, dict):
+            continue
+        defn = item.get("definition")
+        if not isinstance(defn, dict):
+            continue
+        fn = defn.get("function")
+        if not isinstance(fn, dict):
+            continue
+        name = str(fn.get("name") or "").strip()
+        if not is_allowed_client_tool_name(name):
+            continue
+        source = str(item.get("source") or "").strip().lower()
+        if source not in _ALLOWED_CLIENT_TOOL_SOURCES:
+            if name.lower().startswith("browser_"):
+                source = "browser"
+            elif name.lower().startswith("cua_"):
+                source = "cua"
+            else:
+                source = "local"
+        fn_copy: dict[str, Any] = {
+            "name": name,
+            "parameters": fn.get("parameters")
+            if isinstance(fn.get("parameters"), dict)
+            else {"type": "object", "properties": {}},
+        }
+        if isinstance(fn.get("description"), str) and fn["description"].strip():
+            fn_copy["description"] = fn["description"]
+        normalized[name] = {
+            "source": source,
+            "definition": {"type": "function", "function": fn_copy},
+        }
+    return normalized
 
 FLEET_READ_SKILL_TOOL_DEFINITION: dict[str, Any] = {
     "type": "function",
@@ -1231,6 +1293,7 @@ class ChatRun:
     mcp_servers: list[McpServerConfig] = field(default_factory=list)
     mcp_session: str = ""
     fleet: dict[str, Any] | None = None
+    client_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     status: str = "running"  # running | completed | stopped | error
     stream_closed: bool = False
@@ -1253,6 +1316,8 @@ class ChatRun:
     artifacts: list[dict[str, Any]] = field(default_factory=list)
     pending_question: dict[str, Any] | None = None
     _pending_question_futures: dict[str, asyncio.Future] = field(default_factory=dict)
+    pending_client_tool: dict[str, Any] | None = None
+    _pending_client_tool_futures: dict[str, asyncio.Future] = field(default_factory=dict)
     pending_steers: list[dict[str, Any]] = field(default_factory=list)
     accepting_steers: bool = True
     had_nonempty_turn: bool = False
@@ -1428,6 +1493,8 @@ class ChatRun:
         }
         if self.pending_question is not None:
             status["pendingQuestion"] = copy.deepcopy(self.pending_question)
+        if self.pending_client_tool is not None:
+            status["pendingClientTool"] = copy.deepcopy(self.pending_client_tool)
         if self.pending_steers:
             status["pendingSteers"] = copy.deepcopy(self.pending_steers)
         return status
@@ -1516,6 +1583,15 @@ class ChatRun:
         fut.set_result(answers)
         return True
 
+    def submit_client_tool_result(self, request_id: str, result: dict[str, Any]) -> bool:
+        fut = self._pending_client_tool_futures.pop(request_id, None)
+        if self.pending_client_tool and self.pending_client_tool.get("requestId") == request_id:
+            self.pending_client_tool = None
+        if fut is None or fut.done():
+            return False
+        fut.set_result(result)
+        return True
+
     def request_stop(self) -> None:
         self.stop_requested = True
         self.accepting_steers = False
@@ -1526,6 +1602,11 @@ class ChatRun:
             if not fut.done():
                 fut.cancel()
         self._pending_question_futures.clear()
+        self.pending_client_tool = None
+        for fut in list(self._pending_client_tool_futures.values()):
+            if not fut.done():
+                fut.cancel()
+        self._pending_client_tool_futures.clear()
         step = self._active_step_task
         if step is not None and not step.done():
             step.cancel()
@@ -2173,6 +2254,7 @@ class ChatRunManager:
         mcp_servers: list[McpServerConfig] | None = None,
         mcp_session: str = "",
         fleet: dict[str, Any] | None = None,
+        client_tools: list[dict[str, Any]] | None = None,
     ) -> tuple[ChatRun, dict[str, Any], dict[str, Any]]:
         from grimoire.entrypoint import history_store
 
@@ -2238,6 +2320,7 @@ class ChatRunManager:
                 for srv in (mcp_servers or [])
                 if not is_blocked_mcp_target(server_id=srv.id, url=srv.url)
             ]
+            normalized_client_tools = normalize_client_tools(client_tools)
 
             run = ChatRun(
                 run_id=f"run_{uuid.uuid4()}",
@@ -2258,6 +2341,7 @@ class ChatRunManager:
                 mcp_servers=filtered_servers,
                 mcp_session=mcp_session,
                 fleet=fleet if isinstance(fleet, dict) else None,
+                client_tools=normalized_client_tools,
                 title=expected_title,
             )
             self._runs[run.run_id] = run
@@ -2394,18 +2478,31 @@ class ChatRunManager:
         mcp_tools, routes = ([], {}) if image_gen else await self._gather_mcp_tools(run)
         loaded_mcp_tools = extract_unlocked_tool_names_from_history(path)
         context_length = None if image_gen else resolve_model_context_length(run.model)
+        client_tool_map = {} if image_gen else dict(run.client_tools)
+        has_mcp_web_search = any(
+            (
+                "web_search" in str(r.get("originalToolName") or "").lower()
+                or str(r.get("originalToolName") or "").lower() == "search_web"
+            )
+            for r in routes.values()
+        )
         direct_tools: list[dict[str, Any]] = []
         if not image_gen:
             direct_tools.append(WEB_FETCH_TOOL_DEFINITION)
             direct_tools.extend(ARTIFACT_TOOL_DEFINITIONS)
             direct_tools.append(QUESTION_TOOL_DEFINITION)
             if (
-                isinstance(run.fleet, dict)
+                FLEET_READ_SKILL_TOOL_NAME not in client_tool_map
+                and isinstance(run.fleet, dict)
                 and run.fleet.get("enabled")
                 and isinstance(run.fleet.get("skills"), list)
                 and len(run.fleet["skills"]) > 0
             ):
                 direct_tools.append(FLEET_READ_SKILL_TOOL_DEFINITION)
+            for ct_name in sorted(client_tool_map.keys()):
+                if has_mcp_web_search and ct_name == "local_web_search":
+                    continue
+                direct_tools.append(client_tool_map[ct_name]["definition"])
         artifact_store = ConversationArtifactStore.from_path(path)
 
         active_node_tokens = [
@@ -2853,7 +2950,10 @@ class ChatRunManager:
 
                 is_tool_search = fn_name == TOOL_SEARCH_TOOL_NAME
                 is_web_fetch = fn_name == WEB_FETCH_TOOL_NAME
-                is_fleet_read_skill = fn_name == FLEET_READ_SKILL_TOOL_NAME
+                client_tool = client_tool_map.get(fn_name)
+                is_fleet_read_skill = (
+                    client_tool is None and fn_name == FLEET_READ_SKILL_TOOL_NAME
+                )
                 is_artifact = is_artifact_tool(fn_name)
                 is_question = is_question_tool(fn_name)
                 is_builtin = (
@@ -2863,14 +2963,19 @@ class ChatRunManager:
                     or is_artifact
                     or is_question
                 )
-                route = None if is_builtin else routes.get(fn_name)
+                route = None if (is_builtin or client_tool is not None) else routes.get(fn_name)
                 if route is not None:
                     loaded_mcp_tools.add(fn_name)
 
+                record_source = (
+                    client_tool["source"]
+                    if client_tool is not None
+                    else ("local" if is_builtin else "mcp")
+                )
                 record: dict[str, Any] = {
                     "id": call_id,
                     "name": fn_name,
-                    "source": "local" if is_builtin else "mcp",
+                    "source": record_source,
                     "status": "pending",
                     "args": parsed_args,
                     "startedAt": _now_ms(),
@@ -3011,6 +3116,91 @@ class ChatRunManager:
                         )
                         record["status"] = "completed"
                         record["output"] = model_output
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                    except asyncio.CancelledError:
+                        record["status"] = "error"
+                        record["error"] = "Cancelled"
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        round_tool_records.append(copy.deepcopy(record))
+                        all_tool_records.append(copy.deepcopy(record))
+                        stopped = True
+                        break
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        record["status"] = "error"
+                        record["error"] = err_msg
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"Error: {err_msg}"
+                elif client_tool is not None:
+                    try:
+                        request_id = f"ct_{uuid.uuid4()}"
+                        ct_payload = {
+                            "requestId": request_id,
+                            "conversationId": run.conversation_id,
+                            "messageId": run.assistant_message_id,
+                            "toolCallId": call_id,
+                            "toolName": fn_name,
+                            "source": client_tool["source"],
+                            "args": parsed_args,
+                        }
+                        loop = asyncio.get_running_loop()
+                        fut: asyncio.Future = loop.create_future()
+                        run._pending_client_tool_futures[request_id] = fut
+                        run.pending_client_tool = ct_payload
+                        run.push_event("client_tool_required", ct_payload)
+                        try:
+                            ct_res = await _run_cancellable(run, fut)
+                        finally:
+                            run._pending_client_tool_futures.pop(request_id, None)
+                            if (
+                                run.pending_client_tool
+                                and run.pending_client_tool.get("requestId") == request_id
+                            ):
+                                run.pending_client_tool = None
+
+                        is_err = bool(ct_res.get("isError")) or bool(ct_res.get("error"))
+                        raw_output = ct_res.get("output")
+                        raw_error = ct_res.get("error")
+                        image_urls: list[str] = []
+                        raw_multi = ct_res.get("screenshotDataUrls")
+                        if isinstance(raw_multi, list):
+                            for item in raw_multi:
+                                if isinstance(item, str) and item.strip().startswith("data:image/"):
+                                    image_urls.append(item.strip())
+                        raw_single = ct_res.get("screenshotDataUrl")
+                        if (
+                            isinstance(raw_single, str)
+                            and raw_single.strip().startswith("data:image/")
+                            and raw_single.strip() not in image_urls
+                        ):
+                            image_urls.insert(0, raw_single.strip())
+
+                        if is_err:
+                            err_text = (
+                                str(raw_error)
+                                if isinstance(raw_error, str) and raw_error.strip()
+                                else (
+                                    str(raw_output)
+                                    if isinstance(raw_output, str) and raw_output.strip()
+                                    else "Client tool execution failed"
+                                )
+                            )
+                            record["status"] = "error"
+                            record["error"] = err_text
+                            model_output = f"Error: {err_text}"
+                        else:
+                            model_output = str(raw_output) if isinstance(raw_output, str) else ""
+                            record["status"] = "completed"
+                            record["output"] = model_output
+                        if image_urls:
+                            record["screenshotDataUrl"] = image_urls[0]
+                            if len(image_urls) > 1:
+                                record["screenshotDataUrls"] = list(image_urls)
+                            for img_u in image_urls:
+                                multimodal_followups.append((fn_name, img_u))
                         record["finishedAt"] = _now_ms()
                         run.apply_tool_call(record)
                     except asyncio.CancelledError:
