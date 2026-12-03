@@ -1826,6 +1826,7 @@ def test_select_tools_for_turn_keeps_web_search_and_tweet_fetch_eager():
     from grimoire.chat_mcp import (
         TOOL_SEARCH_TOOL_NAME,
         is_always_eager_mcp_tool,
+        search_mcp_tools,
         select_tools_for_turn,
     )
 
@@ -1889,4 +1890,18 @@ def test_select_tools_for_turn_keeps_web_search_and_tweet_fetch_eager():
         "mcp__tweet__fetch_tweet",
         TOOL_SEARCH_TOOL_NAME,
         "mcp__photos__tool_00",
+    ]
+
+    # Browsing or searching deferred tools excludes already-eager tools.
+    browse = search_mcp_tools(mcp, "*", limit=20)
+    browse_names = [m["definition"]["function"]["name"] for m in browse["matches"]]
+    assert browse["totalMatched"] == 12
+    assert "mcp__exa__web_search_exa" not in browse_names
+    assert "mcp__tweet__fetch_tweet" not in browse_names
+    assert "mcp__exa__web_fetch_exa" in browse_names
+    assert "mcp__tweet__get_replies" in browse_names
+
+    exa_search = search_mcp_tools(mcp, "exa", limit=10)
+    assert [m["definition"]["function"]["name"] for m in exa_search["matches"]] == [
+        "mcp__exa__web_fetch_exa",
     ]

@@ -555,10 +555,11 @@ def search_mcp_tools(
     limit: int | None = None,
 ) -> dict[str, Any]:
     capped = _clamp_tool_search_limit(limit)
+    deferred_tools = [e for e in mcp_tools if not is_always_eager_mcp_tool(e)]
     trimmed = query.strip().lower()
     if not trimmed or trimmed == "*":
         ordered = sorted(
-            mcp_tools,
+            deferred_tools,
             key=lambda e: (e["serverName"], e["definition"]["function"]["name"]),
         )
         return {"matches": ordered[:capped], "totalMatched": len(ordered)}
@@ -568,7 +569,7 @@ def search_mcp_tools(
         return {"matches": [], "totalMatched": 0}
 
     scored: list[tuple[int, str, dict[str, Any]]] = []
-    for entry in mcp_tools:
+    for entry in deferred_tools:
         fn = entry["definition"]["function"]
         name = fn["name"].lower()
         server = (entry.get("serverName") or "").lower()
