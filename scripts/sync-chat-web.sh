@@ -82,7 +82,8 @@ fi
 # so Grimoire's /web-bundle/* endpoints never read a partially rsynced directory.
 BUNDLE_TMP="$DEST/.bundle.tar.gz.tmp.$$"
 MANIFEST_TMP="$DEST/.bundle.manifest.json.tmp.$$"
-trap 'rm -f "$BUNDLE_TMP" "$MANIFEST_TMP"' EXIT
+SYNC_LOCK="$DEST/.bundle.syncing"
+trap 'rm -f "$BUNDLE_TMP" "$MANIFEST_TMP" "$SYNC_LOCK"' EXIT
 python3 - "$SRC" "$BUNDLE_TMP" "$MANIFEST_TMP" <<'PY'
 import gzip, hashlib, io, json, sys, tarfile
 from datetime import datetime, timezone
@@ -136,10 +137,12 @@ PY
 
 # Trailing slashes keep $DEST's own directory inode intact for live bind mounts;
 # --delete-after transfers new assets and index.html before pruning old hashed files;
-# --filter protects the prebuilt bundle dotfiles while swapping them atomically after rsync.
+# .bundle.syncing tells /web-bundle/* to return 503 until rsync and atomic swap complete.
+touch "$SYNC_LOCK"
 rsync -a --delete --delete-after --filter='P .bundle.*' "$SRC/" "$DEST/"
 mv -f "$BUNDLE_TMP" "$DEST/.bundle.tar.gz"
 mv -f "$MANIFEST_TMP" "$DEST/.bundle.manifest.json"
+rm -f "$SYNC_LOCK"
 
 FILE_COUNT="$(find "$DEST" -type f | wc -l | tr -d ' ')"
 INDEX_BYTES="$(wc -c < "$DEST/index.html" | tr -d ' ')"

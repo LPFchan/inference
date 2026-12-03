@@ -40,7 +40,7 @@ def _parse_mcp_servers(raw: Any) -> list[McpServerConfig]:
     return servers
 
 
-@router.get("/history/run-capabilities")
+@router.get("/chat-runs/capabilities")
 async def get_chat_run_capabilities(request: Request):
     """Advertise server-run features supported by this Grimoire instance."""
     require_api(request)

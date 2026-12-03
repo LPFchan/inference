@@ -104,3 +104,10 @@ def test_web_bundle_pinned_digest_and_prebuilt_atomic_archive(tmp_path: Path, mo
     a2 = client.get(f"/web-bundle/archive.tar.gz?sha256={sha}")
     assert a2.status_code == 200
     assert a2.content == archive_bytes
+
+    # Syncing sentinel forces 503 until publication finishes.
+    (tmp_path / ".bundle.syncing").write_text("", encoding="utf-8")
+    assert client.get("/web-bundle/manifest.json").status_code == 503
+    assert client.get("/web-bundle/archive.tar.gz").status_code == 503
+    (tmp_path / ".bundle.syncing").unlink()
+    assert client.get("/web-bundle/manifest.json").status_code == 200

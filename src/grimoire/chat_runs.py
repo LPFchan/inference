@@ -2952,8 +2952,11 @@ class ChatRunManager:
                 parsed_args: dict[str, Any] = {}
                 args_parse_error: str | None = None
                 if args_raw.strip():
+                    def _reject_nonfinite(tok: str) -> Any:
+                        raise ValueError(f"non-finite JSON constant '{tok}'")
+
                     try:
-                        decoded_args = json.loads(args_raw)
+                        decoded_args = json.loads(args_raw, parse_constant=_reject_nonfinite)
                         if not isinstance(decoded_args, dict):
                             args_parse_error = (
                                 "Invalid tool arguments: expected a JSON object"
@@ -2962,6 +2965,8 @@ class ChatRunManager:
                             parsed_args = decoded_args
                     except ValueError as exc:
                         args_parse_error = f"Invalid JSON tool arguments: {exc}"
+                elif client_tool_map.get(fn_name) is not None:
+                    args_parse_error = "Invalid tool arguments: expected a JSON object"
 
                 is_tool_search = fn_name == TOOL_SEARCH_TOOL_NAME
                 is_web_fetch = fn_name == WEB_FETCH_TOOL_NAME
@@ -3159,6 +3164,7 @@ class ChatRunManager:
                     else:
                         try:
                             request_id = f"ct_{uuid.uuid4()}"
+                            timeout_ms = max(1, int(CLIENT_TOOL_TIMEOUT_SECONDS * 1000))
                             ct_payload: dict[str, Any] = {
                                 "requestId": request_id,
                                 "conversationId": run.conversation_id,
@@ -3167,9 +3173,8 @@ class ChatRunManager:
                                 "toolName": fn_name,
                                 "source": client_tool["source"],
                                 "args": parsed_args,
+                                "timeoutMs": timeout_ms,
                             }
-                            if run.client_session_id:
-                                ct_payload["clientSessionId"] = run.client_session_id
                             loop = asyncio.get_running_loop()
                             fut: asyncio.Future = loop.create_future()
                             run._pending_client_tool_futures[request_id] = fut

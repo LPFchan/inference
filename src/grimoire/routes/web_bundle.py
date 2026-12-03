@@ -33,6 +33,7 @@ router = APIRouter()
 
 _PREBUILT_MANIFEST_NAME = ".bundle.manifest.json"
 _PREBUILT_ARCHIVE_NAME = ".bundle.tar.gz"
+_SYNCING_SENTINEL_NAME = ".bundle.syncing"
 _MAX_CACHED_DIGESTS = 2
 
 
@@ -129,6 +130,12 @@ def _scan_webui_files(root: Path) -> tuple[list[tuple[str, Path, int, int]], flo
 
 
 def _build_snapshot(root: Path) -> _BundleSnapshot:
+    if (root / _SYNCING_SENTINEL_NAME).exists():
+        raise HTTPException(
+            status_code=503,
+            detail="Web bundle is currently being updated; retry shortly",
+        )
+
     prebuilt = _try_load_prebuilt(root)
     if prebuilt is not None:
         return prebuilt

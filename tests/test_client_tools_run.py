@@ -313,9 +313,17 @@ def test_tool_result_http_route_validates_and_delivers(monkeypatch):
             return True
 
     mgr._runs["run_1"] = _StubRun()  # type: ignore[assignment]
-    resp_caps = client.get("/history/run-capabilities")
+    resp_caps = client.get("/chat-runs/capabilities")
     assert resp_caps.status_code == 200
     assert resp_caps.json()["clientTools"] is True
+
+    # Also verify against the full assembled entrypoint FastAPI app (no route shadowing).
+    from grimoire import entrypoint as entrypoint_mod
+
+    full_client = TestClient(entrypoint_mod.app)
+    resp_full = full_client.get("/chat-runs/capabilities")
+    assert resp_full.status_code == 200
+    assert resp_full.json() == {"clientTools": True, "webBundle": True}
 
     resp_wrong_session = client.post(
         "/history/conv_1/runs/run_1/tool-result",
@@ -353,6 +361,24 @@ def test_client_tool_rejects_malformed_json_and_times_out_cleanly(tmp_path, monk
                             },
                             {
                                 "index": 1,
+                                "id": "call_blank",
+                                "type": "function",
+                                "function": {
+                                    "name": "browser_click",
+                                    "arguments": "   ",
+                                },
+                            },
+                            {
+                                "index": 2,
+                                "id": "call_nan",
+                                "type": "function",
+                                "function": {
+                                    "name": "browser_click",
+                                    "arguments": '{"x": NaN}',
+                                },
+                            },
+                            {
+                                "index": 3,
                                 "id": "call_timeout",
                                 "type": "function",
                                 "function": {
@@ -410,12 +436,16 @@ def test_client_tool_rejects_malformed_json_and_times_out_cleanly(tmp_path, monk
             for _seq, ev_name, payload in run.events
             if ev_name == "client_tool_required"
         ]
-        # Malformed JSON must never be dispatched to the desktop client.
+        # Malformed, blank, and non-finite JSON must never be dispatched to the desktop client.
         assert [d["toolName"] for d in dispatched] == ["local_read_file"]
-        assert dispatched[0]["clientSessionId"] == "sess_123"
+        assert "clientSessionId" not in dispatched[0]
+        assert dispatched[0]["timeoutMs"] == 80
         by_id = {tc["id"]: tc for tc in run.tool_calls}
         assert by_id["call_bad_json"]["status"] == "error"
         assert "Invalid JSON" in by_id["call_bad_json"]["error"]
+        assert by_id["call_blank"]["status"] == "error"
+        assert by_id["call_nan"]["status"] == "error"
+        assert "non-finite" in by_id["call_nan"]["error"]
         assert by_id["call_timeout"]["status"] == "error"
         assert "timed out" in by_id["call_timeout"]["error"]
 
