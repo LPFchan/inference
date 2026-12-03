@@ -19,6 +19,7 @@ import codecs
 import copy
 import json
 import logging
+import math
 import re
 import time
 import unicodedata
@@ -2955,8 +2956,18 @@ class ChatRunManager:
                     def _reject_nonfinite(tok: str) -> Any:
                         raise ValueError(f"non-finite JSON constant '{tok}'")
 
+                    def _parse_finite_float(raw_num: str) -> float:
+                        val = float(raw_num)
+                        if not math.isfinite(val):
+                            raise ValueError(f"non-finite JSON float '{raw_num}'")
+                        return val
+
                     try:
-                        decoded_args = json.loads(args_raw, parse_constant=_reject_nonfinite)
+                        decoded_args = json.loads(
+                            args_raw,
+                            parse_constant=_reject_nonfinite,
+                            parse_float=_parse_finite_float,
+                        )
                         if not isinstance(decoded_args, dict):
                             args_parse_error = (
                                 "Invalid tool arguments: expected a JSON object"
@@ -3165,6 +3176,7 @@ class ChatRunManager:
                         try:
                             request_id = f"ct_{uuid.uuid4()}"
                             timeout_ms = max(1, int(CLIENT_TOOL_TIMEOUT_SECONDS * 1000))
+                            expires_at = _now_ms() + timeout_ms
                             ct_payload: dict[str, Any] = {
                                 "requestId": request_id,
                                 "conversationId": run.conversation_id,
@@ -3174,6 +3186,7 @@ class ChatRunManager:
                                 "source": client_tool["source"],
                                 "args": parsed_args,
                                 "timeoutMs": timeout_ms,
+                                "expiresAt": expires_at,
                             }
                             loop = asyncio.get_running_loop()
                             fut: asyncio.Future = loop.create_future()

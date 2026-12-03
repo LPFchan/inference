@@ -78,12 +78,23 @@ if [[ ! -w "$DEST" ]]; then
   exit 1
 fi
 
-# Pre-build a deterministic .bundle.tar.gz from immutable $SRC before updating $DEST
-# so Grimoire's /web-bundle/* endpoints never read a partially rsynced directory.
+# Serialize concurrent syncs and pre-build a deterministic .bundle.tar.gz from immutable
+# $SRC before updating $DEST so Grimoire's /web-bundle/* never serves a partial release.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$DEST/.bundle.lock"
+  flock 9
+fi
 BUNDLE_TMP="$DEST/.bundle.tar.gz.tmp.$$"
 MANIFEST_TMP="$DEST/.bundle.manifest.json.tmp.$$"
 SYNC_LOCK="$DEST/.bundle.syncing"
-trap 'rm -f "$BUNDLE_TMP" "$MANIFEST_TMP" "$SYNC_LOCK"' EXIT
+SYNC_OK=0
+cleanup_sync() {
+  rm -f "$BUNDLE_TMP" "$MANIFEST_TMP"
+  if [[ "$SYNC_OK" -eq 1 ]]; then
+    rm -f "$SYNC_LOCK"
+  fi
+}
+trap cleanup_sync EXIT
 python3 - "$SRC" "$BUNDLE_TMP" "$MANIFEST_TMP" <<'PY'
 import gzip, hashlib, io, json, sys, tarfile
 from datetime import datetime, timezone
@@ -142,6 +153,7 @@ touch "$SYNC_LOCK"
 rsync -a --delete --delete-after --filter='P .bundle.*' "$SRC/" "$DEST/"
 mv -f "$BUNDLE_TMP" "$DEST/.bundle.tar.gz"
 mv -f "$MANIFEST_TMP" "$DEST/.bundle.manifest.json"
+SYNC_OK=1
 rm -f "$SYNC_LOCK"
 
 FILE_COUNT="$(find "$DEST" -type f | wc -l | tr -d ' ')"

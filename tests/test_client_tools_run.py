@@ -379,6 +379,15 @@ def test_client_tool_rejects_malformed_json_and_times_out_cleanly(tmp_path, monk
                             },
                             {
                                 "index": 3,
+                                "id": "call_overflow",
+                                "type": "function",
+                                "function": {
+                                    "name": "browser_click",
+                                    "arguments": '{"x": 1e309}',
+                                },
+                            },
+                            {
+                                "index": 4,
                                 "id": "call_timeout",
                                 "type": "function",
                                 "function": {
@@ -440,12 +449,15 @@ def test_client_tool_rejects_malformed_json_and_times_out_cleanly(tmp_path, monk
         assert [d["toolName"] for d in dispatched] == ["local_read_file"]
         assert "clientSessionId" not in dispatched[0]
         assert dispatched[0]["timeoutMs"] == 80
+        assert isinstance(dispatched[0]["expiresAt"], int) and dispatched[0]["expiresAt"] > 0
         by_id = {tc["id"]: tc for tc in run.tool_calls}
         assert by_id["call_bad_json"]["status"] == "error"
         assert "Invalid JSON" in by_id["call_bad_json"]["error"]
         assert by_id["call_blank"]["status"] == "error"
         assert by_id["call_nan"]["status"] == "error"
         assert "non-finite" in by_id["call_nan"]["error"]
+        assert by_id["call_overflow"]["status"] == "error"
+        assert "non-finite" in by_id["call_overflow"]["error"]
         assert by_id["call_timeout"]["status"] == "error"
         assert "timed out" in by_id["call_timeout"]["error"]
 
