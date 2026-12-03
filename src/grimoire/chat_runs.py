@@ -103,6 +103,7 @@ MAX_RETAINED_FINISHED_RUNS = 50
 WEB_FETCH_TOOL_NAME = "web_fetch"
 FLEET_READ_SKILL_TOOL_NAME = "fleet_read_skill"
 _MAX_LISTED_EXTRA_SKILL_FILES = 50
+CLIENT_TOOL_TIMEOUT_SECONDS = 600.0
 _ALLOWED_CLIENT_TOOL_SOURCES = frozenset({"local", "browser", "cua"})
 _RESERVED_SERVER_TOOL_NAMES = frozenset({
     TOOL_SEARCH_TOOL_NAME,
@@ -1294,6 +1295,7 @@ class ChatRun:
     mcp_session: str = ""
     fleet: dict[str, Any] | None = None
     client_tools: dict[str, dict[str, Any]] = field(default_factory=dict)
+    client_session_id: str | None = None
 
     status: str = "running"  # running | completed | stopped | error
     stream_closed: bool = False
@@ -2255,6 +2257,7 @@ class ChatRunManager:
         mcp_session: str = "",
         fleet: dict[str, Any] | None = None,
         client_tools: list[dict[str, Any]] | None = None,
+        client_session_id: str | None = None,
     ) -> tuple[ChatRun, dict[str, Any], dict[str, Any]]:
         from grimoire.entrypoint import history_store
 
@@ -2342,6 +2345,11 @@ class ChatRunManager:
                 mcp_session=mcp_session,
                 fleet=fleet if isinstance(fleet, dict) else None,
                 client_tools=normalized_client_tools,
+                client_session_id=(
+                    client_session_id.strip()
+                    if isinstance(client_session_id, str) and client_session_id.strip()
+                    else None
+                ),
                 title=expected_title,
             )
             self._runs[run.run_id] = run
@@ -2942,11 +2950,18 @@ class ChatRunManager:
                 call_id = str(tc.get("id") or "").strip() or f"tc_{uuid.uuid4()}"
                 args_raw = str(fn.get("arguments") or "")
                 parsed_args: dict[str, Any] = {}
+                args_parse_error: str | None = None
                 if args_raw.strip():
                     try:
-                        parsed_args = _value_to_args_record(json.loads(args_raw))
-                    except ValueError:
-                        parsed_args = {}
+                        decoded_args = json.loads(args_raw)
+                        if not isinstance(decoded_args, dict):
+                            args_parse_error = (
+                                "Invalid tool arguments: expected a JSON object"
+                            )
+                        else:
+                            parsed_args = decoded_args
+                    except ValueError as exc:
+                        args_parse_error = f"Invalid JSON tool arguments: {exc}"
 
                 is_tool_search = fn_name == TOOL_SEARCH_TOOL_NAME
                 is_web_fetch = fn_name == WEB_FETCH_TOOL_NAME
@@ -3135,90 +3150,109 @@ class ChatRunManager:
                         run.apply_tool_call(record)
                         model_output = f"Error: {err_msg}"
                 elif client_tool is not None:
-                    try:
-                        request_id = f"ct_{uuid.uuid4()}"
-                        ct_payload = {
-                            "requestId": request_id,
-                            "conversationId": run.conversation_id,
-                            "messageId": run.assistant_message_id,
-                            "toolCallId": call_id,
-                            "toolName": fn_name,
-                            "source": client_tool["source"],
-                            "args": parsed_args,
-                        }
-                        loop = asyncio.get_running_loop()
-                        fut: asyncio.Future = loop.create_future()
-                        run._pending_client_tool_futures[request_id] = fut
-                        run.pending_client_tool = ct_payload
-                        run.push_event("client_tool_required", ct_payload)
+                    if args_parse_error is not None:
+                        record["status"] = "error"
+                        record["error"] = args_parse_error
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"Error: {args_parse_error}"
+                    else:
                         try:
-                            ct_res = await _run_cancellable(run, fut)
-                        finally:
-                            run._pending_client_tool_futures.pop(request_id, None)
-                            if (
-                                run.pending_client_tool
-                                and run.pending_client_tool.get("requestId") == request_id
-                            ):
-                                run.pending_client_tool = None
-
-                        is_err = bool(ct_res.get("isError")) or bool(ct_res.get("error"))
-                        raw_output = ct_res.get("output")
-                        raw_error = ct_res.get("error")
-                        image_urls: list[str] = []
-                        raw_multi = ct_res.get("screenshotDataUrls")
-                        if isinstance(raw_multi, list):
-                            for item in raw_multi:
-                                if isinstance(item, str) and item.strip().startswith("data:image/"):
-                                    image_urls.append(item.strip())
-                        raw_single = ct_res.get("screenshotDataUrl")
-                        if (
-                            isinstance(raw_single, str)
-                            and raw_single.strip().startswith("data:image/")
-                            and raw_single.strip() not in image_urls
-                        ):
-                            image_urls.insert(0, raw_single.strip())
-
-                        if is_err:
-                            err_text = (
-                                str(raw_error)
-                                if isinstance(raw_error, str) and raw_error.strip()
-                                else (
-                                    str(raw_output)
-                                    if isinstance(raw_output, str) and raw_output.strip()
-                                    else "Client tool execution failed"
+                            request_id = f"ct_{uuid.uuid4()}"
+                            ct_payload: dict[str, Any] = {
+                                "requestId": request_id,
+                                "conversationId": run.conversation_id,
+                                "messageId": run.assistant_message_id,
+                                "toolCallId": call_id,
+                                "toolName": fn_name,
+                                "source": client_tool["source"],
+                                "args": parsed_args,
+                            }
+                            if run.client_session_id:
+                                ct_payload["clientSessionId"] = run.client_session_id
+                            loop = asyncio.get_running_loop()
+                            fut: asyncio.Future = loop.create_future()
+                            run._pending_client_tool_futures[request_id] = fut
+                            run.pending_client_tool = ct_payload
+                            run.push_event("client_tool_required", ct_payload)
+                            try:
+                                ct_res = await asyncio.wait_for(
+                                    _run_cancellable(run, fut),
+                                    timeout=CLIENT_TOOL_TIMEOUT_SECONDS,
                                 )
-                            )
+                            finally:
+                                run._pending_client_tool_futures.pop(request_id, None)
+                                if (
+                                    run.pending_client_tool
+                                    and run.pending_client_tool.get("requestId") == request_id
+                                ):
+                                    run.pending_client_tool = None
+
+                            is_err = bool(ct_res.get("isError")) or bool(ct_res.get("error"))
+                            raw_output = ct_res.get("output")
+                            raw_error = ct_res.get("error")
+                            image_urls: list[str] = []
+                            raw_multi = ct_res.get("screenshotDataUrls")
+                            if isinstance(raw_multi, list):
+                                for item in raw_multi:
+                                    if isinstance(item, str) and item.strip().startswith("data:image/"):
+                                        image_urls.append(item.strip())
+                            raw_single = ct_res.get("screenshotDataUrl")
+                            if (
+                                isinstance(raw_single, str)
+                                and raw_single.strip().startswith("data:image/")
+                                and raw_single.strip() not in image_urls
+                            ):
+                                image_urls.insert(0, raw_single.strip())
+
+                            if is_err:
+                                err_text = (
+                                    str(raw_error)
+                                    if isinstance(raw_error, str) and raw_error.strip()
+                                    else (
+                                        str(raw_output)
+                                        if isinstance(raw_output, str) and raw_output.strip()
+                                        else "Client tool execution failed"
+                                    )
+                                )
+                                record["status"] = "error"
+                                record["error"] = err_text
+                                model_output = f"Error: {err_text}"
+                            else:
+                                model_output = str(raw_output) if isinstance(raw_output, str) else ""
+                                record["status"] = "completed"
+                                record["output"] = model_output
+                            if image_urls:
+                                record["screenshotDataUrl"] = image_urls[0]
+                                if len(image_urls) > 1:
+                                    record["screenshotDataUrls"] = list(image_urls)
+                                for img_u in image_urls:
+                                    multimodal_followups.append((fn_name, img_u))
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                        except asyncio.TimeoutError:
+                            err_msg = "Client tool timed out waiting for desktop response"
                             record["status"] = "error"
-                            record["error"] = err_text
-                            model_output = f"Error: {err_text}"
-                        else:
-                            model_output = str(raw_output) if isinstance(raw_output, str) else ""
-                            record["status"] = "completed"
-                            record["output"] = model_output
-                        if image_urls:
-                            record["screenshotDataUrl"] = image_urls[0]
-                            if len(image_urls) > 1:
-                                record["screenshotDataUrls"] = list(image_urls)
-                            for img_u in image_urls:
-                                multimodal_followups.append((fn_name, img_u))
-                        record["finishedAt"] = _now_ms()
-                        run.apply_tool_call(record)
-                    except asyncio.CancelledError:
-                        record["status"] = "error"
-                        record["error"] = "Cancelled"
-                        record["finishedAt"] = _now_ms()
-                        run.apply_tool_call(record)
-                        round_tool_records.append(copy.deepcopy(record))
-                        all_tool_records.append(copy.deepcopy(record))
-                        stopped = True
-                        break
-                    except Exception as exc:
-                        err_msg = str(exc)
-                        record["status"] = "error"
-                        record["error"] = err_msg
-                        record["finishedAt"] = _now_ms()
-                        run.apply_tool_call(record)
-                        model_output = f"Error: {err_msg}"
+                            record["error"] = err_msg
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                            model_output = f"Error: {err_msg}"
+                        except asyncio.CancelledError:
+                            record["status"] = "error"
+                            record["error"] = "Cancelled"
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                            round_tool_records.append(copy.deepcopy(record))
+                            all_tool_records.append(copy.deepcopy(record))
+                            stopped = True
+                            break
+                        except Exception as exc:
+                            err_msg = str(exc)
+                            record["status"] = "error"
+                            record["error"] = err_msg
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                            model_output = f"Error: {err_msg}"
                 elif route is not None:
                     ok, resolved = resolve_attachment_tool_args(
                         parsed_args, image_registry, route.get("inputSchema")

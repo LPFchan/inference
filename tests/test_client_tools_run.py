@@ -305,6 +305,7 @@ def test_tool_result_http_route_validates_and_delivers(monkeypatch):
         user_hash = "hash_1"
         conversation_id = "conv_1"
         run_id = "run_1"
+        client_session_id = "sess_owner_1"
 
         def submit_client_tool_result(self, req_id, payload):
             loop_holder["req_id"] = req_id
@@ -312,11 +313,110 @@ def test_tool_result_http_route_validates_and_delivers(monkeypatch):
             return True
 
     mgr._runs["run_1"] = _StubRun()  # type: ignore[assignment]
+    resp_caps = client.get("/history/run-capabilities")
+    assert resp_caps.status_code == 200
+    assert resp_caps.json()["clientTools"] is True
+
+    resp_wrong_session = client.post(
+        "/history/conv_1/runs/run_1/tool-result",
+        json={"requestId": "ct_42", "clientSessionId": "sess_other", "output": "nope"},
+    )
+    assert resp_wrong_session.status_code == 403
+
     resp_ok = client.post(
         "/history/conv_1/runs/run_1/tool-result",
-        json={"requestId": "ct_42", "output": "hello", "isError": False},
+        json={"requestId": "ct_42", "clientSessionId": "sess_owner_1", "output": "hello", "isError": False},
     )
     assert resp_ok.status_code == 200
     assert resp_ok.json() == {"accepted": True, "runId": "run_1", "requestId": "ct_42"}
     assert loop_holder["req_id"] == "ct_42"
     assert loop_holder["payload"]["output"] == "hello"
+
+
+def test_client_tool_rejects_malformed_json_and_times_out_cleanly(tmp_path, monkeypatch):
+    monkeypatch.setattr(chat_runs, "CLIENT_TOOL_TIMEOUT_SECONDS", 0.08)
+
+    def stream_factory(idx, _payload, _kwargs):
+        async def gen():
+            if idx == 0:
+                yield _sse_chunk(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_bad_json",
+                                "type": "function",
+                                "function": {
+                                    "name": "browser_click",
+                                    "arguments": "{bad json",
+                                },
+                            },
+                            {
+                                "index": 1,
+                                "id": "call_timeout",
+                                "type": "function",
+                                "function": {
+                                    "name": "local_read_file",
+                                    "arguments": json.dumps({"path": "a.txt"}),
+                                },
+                            },
+                        ]
+                    },
+                    finish_reason="tool_calls",
+                )
+                yield b"data: [DONE]\n\n"
+            else:
+                yield _sse_chunk({"content": "Recovered from errors"}, finish_reason="stop")
+                yield b"data: [DONE]\n\n"
+
+        return 200, gen()
+
+    store, mgr, _ = _patch_env(tmp_path, monkeypatch, stream_factory)
+    user_hash = "user_hash_err"
+    conv = store.upsert_conversation_tree(user_hash, {"id": "conv_err", "name": "New chat"})
+
+    async def scenario():
+        run, _, _ = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="sub_1",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Test invalid args and timeout",
+            model="GLM-5.3",
+            client_session_id="sess_123",
+            client_tools=[
+                {
+                    "source": "local",
+                    "definition": {
+                        "type": "function",
+                        "function": {"name": "browser_click", "parameters": {"type": "object"}},
+                    },
+                },
+                {
+                    "source": "local",
+                    "definition": {
+                        "type": "function",
+                        "function": {"name": "local_read_file", "parameters": {"type": "object"}},
+                    },
+                },
+            ],
+        )
+        await run.task
+        assert run.status == "completed"
+        assert run.content == "Recovered from errors"
+        dispatched = [
+            json.loads(payload)
+            for _seq, ev_name, payload in run.events
+            if ev_name == "client_tool_required"
+        ]
+        # Malformed JSON must never be dispatched to the desktop client.
+        assert [d["toolName"] for d in dispatched] == ["local_read_file"]
+        assert dispatched[0]["clientSessionId"] == "sess_123"
+        by_id = {tc["id"]: tc for tc in run.tool_calls}
+        assert by_id["call_bad_json"]["status"] == "error"
+        assert "Invalid JSON" in by_id["call_bad_json"]["error"]
+        assert by_id["call_timeout"]["status"] == "error"
+        assert "timed out" in by_id["call_timeout"]["error"]
+
+    asyncio.run(scenario())

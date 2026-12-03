@@ -40,6 +40,16 @@ def _parse_mcp_servers(raw: Any) -> list[McpServerConfig]:
     return servers
 
 
+@router.get("/history/run-capabilities")
+async def get_chat_run_capabilities(request: Request):
+    """Advertise server-run features supported by this Grimoire instance."""
+    require_api(request)
+    return {
+        "clientTools": True,
+        "webBundle": True,
+    }
+
+
 @router.post("/history/{conversation_id}/runs")
 async def start_chat_run(conversation_id: str, request: Request):
     """Start a durable background chat turn for a conversation."""
@@ -76,6 +86,9 @@ async def start_chat_run(conversation_id: str, request: Request):
     mcp_servers = _parse_mcp_servers(data.get("mcpServers"))
     fleet = data.get("fleet") if isinstance(data.get("fleet"), dict) else None
     client_tools = data.get("clientTools") if isinstance(data.get("clientTools"), list) else None
+    client_session_id = (
+        data.get("clientSessionId") if isinstance(data.get("clientSessionId"), str) else None
+    )
     mcp_session = request.headers.get(config.INTERNAL_MCP_SESSION_HEADER, "")
 
     try:
@@ -97,6 +110,7 @@ async def start_chat_run(conversation_id: str, request: Request):
             mcp_session=mcp_session,
             fleet=fleet,
             client_tools=client_tools,
+            client_session_id=client_session_id,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -229,6 +243,11 @@ async def submit_chat_run_tool_result(conversation_id: str, run_id: str, request
     request_id = data.get("requestId")
     if not isinstance(request_id, str) or not request_id.strip():
         raise HTTPException(status_code=400, detail="Missing 'requestId'")
+
+    if run.client_session_id:
+        caller_session = data.get("clientSessionId")
+        if not isinstance(caller_session, str) or caller_session.strip() != run.client_session_id:
+            raise HTTPException(status_code=403, detail="Client tool result session mismatch")
 
     result_payload = {
         "output": data.get("output") if isinstance(data.get("output"), str) else "",

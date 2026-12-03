@@ -78,9 +78,68 @@ if [[ ! -w "$DEST" ]]; then
   exit 1
 fi
 
+# Pre-build a deterministic .bundle.tar.gz from immutable $SRC before updating $DEST
+# so Grimoire's /web-bundle/* endpoints never read a partially rsynced directory.
+BUNDLE_TMP="$DEST/.bundle.tar.gz.tmp.$$"
+MANIFEST_TMP="$DEST/.bundle.manifest.json.tmp.$$"
+trap 'rm -f "$BUNDLE_TMP" "$MANIFEST_TMP"' EXIT
+python3 - "$SRC" "$BUNDLE_TMP" "$MANIFEST_TMP" <<'PY'
+import gzip, hashlib, io, json, sys, tarfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+src = Path(sys.argv[1]).resolve()
+bundle_tmp = Path(sys.argv[2])
+manifest_tmp = Path(sys.argv[3])
+
+entries = []
+latest_mtime = 0.0
+for p in sorted(src.rglob("*")):
+    if p.is_symlink() or not p.is_file():
+        continue
+    rel = p.relative_to(src)
+    if any(part.startswith(".") for part in rel.parts):
+        continue
+    st = p.stat()
+    latest_mtime = max(latest_mtime, st.st_mtime)
+    entries.append((rel.as_posix(), p))
+entries.sort(key=lambda x: x[0])
+
+buf = io.BytesIO()
+with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
+    with tarfile.open(fileobj=gz, mode="w") as tf:
+        for rel_posix, full_path in entries:
+            raw = full_path.read_bytes()
+            info = tarfile.TarInfo(name=rel_posix)
+            info.size = len(raw)
+            info.mtime = 0
+            info.mode = 0o644
+            info.uid = 0
+            info.gid = 0
+            info.uname = ""
+            info.gname = ""
+            tf.addfile(info, io.BytesIO(raw))
+
+archive_bytes = buf.getvalue()
+sha256 = hashlib.sha256(archive_bytes).hexdigest()
+bundle_tmp.write_bytes(archive_bytes)
+manifest_tmp.write_text(
+    json.dumps({
+        "sha256": sha256,
+        "size": len(archive_bytes),
+        "fileCount": len(entries),
+        "updatedAt": datetime.fromtimestamp(latest_mtime, tz=timezone.utc).isoformat(),
+    }),
+    encoding="utf-8",
+)
+PY
+
 # Trailing slashes keep $DEST's own directory inode intact for live bind mounts;
-# --delete-after transfers new assets and index.html before pruning old hashed files.
-rsync -a --delete --delete-after "$SRC/" "$DEST/"
+# --delete-after transfers new assets and index.html before pruning old hashed files;
+# --filter protects the prebuilt bundle dotfiles while swapping them atomically after rsync.
+rsync -a --delete --delete-after --filter='P .bundle.*' "$SRC/" "$DEST/"
+mv -f "$BUNDLE_TMP" "$DEST/.bundle.tar.gz"
+mv -f "$MANIFEST_TMP" "$DEST/.bundle.manifest.json"
 
 FILE_COUNT="$(find "$DEST" -type f | wc -l | tr -d ' ')"
 INDEX_BYTES="$(wc -c < "$DEST/index.html" | tr -d ' ')"
