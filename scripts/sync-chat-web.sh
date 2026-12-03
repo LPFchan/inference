@@ -55,6 +55,19 @@ if [[ ! -d "$CHAT_REPO" ]]; then
   exit 1
 fi
 
+mkdir -p "$DEST"
+if [[ ! -w "$DEST" ]]; then
+  echo "error: destination directory is not writable: $DEST" >&2
+  echo "hint: if Docker created $DEST as root, fix ownership before syncing." >&2
+  exit 1
+fi
+
+# Serialize concurrent builds and syncs before modifying $CHAT_REPO/dist or $DEST.
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$DEST/.bundle.lock"
+  flock 9
+fi
+
 if [[ "$BUILD" -eq 1 ]]; then
   if ! command -v npm >/dev/null 2>&1; then
     echo "error: npm is required for --build but not found in PATH" >&2
@@ -71,19 +84,8 @@ if [[ ! -f "$SRC/index.html" ]]; then
   exit 1
 fi
 
-mkdir -p "$DEST"
-if [[ ! -w "$DEST" ]]; then
-  echo "error: destination directory is not writable: $DEST" >&2
-  echo "hint: if Docker created $DEST as root, fix ownership before syncing." >&2
-  exit 1
-fi
-
-# Serialize concurrent syncs and pre-build a deterministic .bundle.tar.gz from immutable
-# $SRC before updating $DEST so Grimoire's /web-bundle/* never serves a partial release.
-if command -v flock >/dev/null 2>&1; then
-  exec 9>"$DEST/.bundle.lock"
-  flock 9
-fi
+# Pre-build a deterministic .bundle.tar.gz from immutable $SRC before updating $DEST
+# so Grimoire's /web-bundle/* never serves a partial release.
 BUNDLE_TMP="$DEST/.bundle.tar.gz.tmp.$$"
 MANIFEST_TMP="$DEST/.bundle.manifest.json.tmp.$$"
 SYNC_LOCK="$DEST/.bundle.syncing"
