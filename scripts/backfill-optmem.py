@@ -41,32 +41,16 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)]|#\d+)\s*")
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+")
-_NORM_TOKEN_RE = re.compile(r"[a-z0-9가-힣]+")
 
 
-def _note_tokens(text: str) -> set[str]:
+def _normalize_note(text: str) -> str:
     lowered = re.sub(r"^(?:the\s+)?user(?:'s)?\s+", "", text.strip().lower())
-    return set(_NORM_TOKEN_RE.findall(lowered))
+    return re.sub(r"\W+", " ", lowered).strip()
 
 
-def _is_duplicate_note(candidate: str, seen_norm: set[str], seen_tokens: list[set[str]]) -> bool:
-    norm = re.sub(r"\W+", " ", candidate.lower()).strip()
-    if norm in seen_norm:
-        return True
-    toks = _note_tokens(candidate)
-    if not toks:
-        return True
-    for prev in seen_tokens:
-        if not prev:
-            continue
-        inter = len(toks & prev)
-        union = len(toks | prev)
-        if union > 0 and (inter / union) >= 0.72:
-            return True
-        smaller = min(len(toks), len(prev))
-        if smaller >= 6 and (inter / smaller) >= 0.88:
-            return True
-    return False
+def _is_duplicate_note(candidate: str, seen_norm: set[str]) -> bool:
+    norm = _normalize_note(candidate)
+    return not norm or norm in seen_norm
 
 
 def _get_auth_token() -> str:
@@ -271,6 +255,7 @@ def _call_llm(
             if (
                 (not isinstance(content, str) or not content.strip())
                 and payload.get("continue_final_message")
+                and choice.get("finish_reason") != "length"
                 and isinstance(reasoning, str)
                 and reasoning.strip()
             ):
@@ -356,8 +341,8 @@ def _run_nap_all(
                 api_key,
                 model,
                 prompt,
-                fast_no_think=True,
-                max_tokens=192,
+                fast_no_think=(attempt == 0),
+                max_tokens=192 if attempt == 0 else 1024,
             )
             cleaned = clean_nap_summary(raw)
             if not cleaned:
@@ -427,7 +412,6 @@ def main() -> int:
             recent_notes: deque[str] = deque(maxlen=30)
             extracted_items: list[tuple[str, str]] = []
             seen_norm: set[str] = set()
-            seen_tokens: list[set[str]] = []
             deduped_count = 0
             failed_count = 0
             last_date = "0000-00-00"
@@ -468,11 +452,10 @@ def main() -> int:
                         print(f"      + {n}", flush=True)
 
                 for n in notes:
-                    if _is_duplicate_note(n, seen_norm, seen_tokens):
+                    if _is_duplicate_note(n, seen_norm):
                         deduped_count += 1
                         continue
-                    seen_norm.add(re.sub(r"\W+", " ", n.lower()).strip())
-                    seen_tokens.append(_note_tokens(n))
+                    seen_norm.add(_normalize_note(n))
                     extracted_items.append((conv_date, n))
                     recent_notes.append(n)
                     last_date = conv_date
