@@ -93,6 +93,7 @@ from grimoire.routes.presets import router as presets_router
 from grimoire.routes.downloads import router as downloads_router
 from grimoire.routes.web_bundle import router as web_bundle_router
 from grimoire.routes.web_fetch import router as web_fetch_router
+from grimoire.routes.attachments import router as attachments_router
 from grimoire.routes.chat_runs import router as chat_runs_router
 from grimoire.routes.memory import router as memory_router
 from grimoire.chat_runs import chat_run_manager
@@ -234,6 +235,7 @@ app.include_router(presets_router)
 app.include_router(downloads_router)
 app.include_router(web_bundle_router)
 app.include_router(web_fetch_router)
+app.include_router(attachments_router)
 app.include_router(chat_runs_router)
 app.include_router(memory_router)
 

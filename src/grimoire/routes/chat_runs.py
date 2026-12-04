@@ -48,6 +48,7 @@ async def get_chat_run_capabilities(request: Request):
         "clientTools": True,
         "webBundle": True,
         "optmem": True,
+        "fileAttachments": True,
     }
 
 
