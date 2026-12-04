@@ -323,7 +323,12 @@ def test_tool_result_http_route_validates_and_delivers(monkeypatch):
     full_client = TestClient(entrypoint_mod.app)
     resp_full = full_client.get("/chat-runs/capabilities")
     assert resp_full.status_code == 200
-    assert resp_full.json() == {"clientTools": True, "webBundle": True}
+    assert resp_full.json() == {
+        "clientTools": True,
+        "webBundle": True,
+        "optmem": True,
+        "fileAttachments": True,
+    }
 
     resp_wrong_session = client.post(
         "/history/conv_1/runs/run_1/tool-result",

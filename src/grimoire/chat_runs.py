@@ -32,6 +32,15 @@ from typing import Any, Callable
 from fastapi import HTTPException
 
 from grimoire import config
+from grimoire.attachments import (
+    ATTACHMENT_READ_TOOL_DEFINITION,
+    ATTACHMENT_READ_TOOL_NAME,
+    ConversationFileRegistry,
+    format_linked_file_prompt,
+    is_attachment_read_tool,
+    should_link_text_attachment,
+    spill_oversized_attachments,
+)
 from grimoire.chat_compaction import (
     FALLBACK_TRUNCATION_SUMMARY,
     build_compaction_request_body,
@@ -120,6 +129,7 @@ _ALLOWED_CLIENT_TOOL_SOURCES = frozenset({"local", "browser", "cua"})
 _RESERVED_SERVER_TOOL_NAMES = frozenset({
     TOOL_SEARCH_TOOL_NAME,
     WEB_FETCH_TOOL_NAME,
+    ATTACHMENT_READ_TOOL_NAME,
     ARTIFACT_CREATE_TOOL_NAME,
     ARTIFACT_EDIT_TOOL_NAME,
     QUESTION_TOOL_NAME,
@@ -387,6 +397,7 @@ def _infer_tool_source(name: str) -> str:
             "fleet_read_skill",
             TOOL_SEARCH_TOOL_NAME,
             WEB_FETCH_TOOL_NAME,
+            ATTACHMENT_READ_TOOL_NAME,
             ARTIFACT_CREATE_TOOL_NAME,
             ARTIFACT_EDIT_TOOL_NAME,
             QUESTION_TOOL_NAME,
@@ -1026,10 +1037,49 @@ def _push_assistant_with_tools(
     return emitted_any
 
 
+def _register_node_files(
+    node: dict[str, Any],
+    file_registry: ConversationFileRegistry,
+    user_hash: str,
+) -> None:
+    node_id = str(node.get("id") or "")
+    for idx, att in enumerate(node.get("attachments") or []):
+        if not isinstance(att, dict) or att.get("kind") == "image":
+            continue
+        name = str(att.get("name") or "file")
+        mime_type = str(att.get("mimeType") or "application/octet-stream")
+        raw_size = att.get("sizeBytes")
+        size_bytes = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else None
+        file_id = att.get("fileId")
+        if isinstance(file_id, str) and file_id.strip():
+            file_registry.register_stored(
+                user_hash=user_hash,
+                file_id=file_id.strip(),
+                name=name,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+            )
+            continue
+        text_content = att.get("textContent")
+        if isinstance(text_content, str) and should_link_text_attachment(name, mime_type, text_content):
+            att_id = str(att.get("id") or f"{idx}:{name}")
+            file_registry.register_inline(
+                key_hint=f"{node_id}:{att_id}",
+                text=text_content,
+                name=name,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+            )
+
+
 def append_node_to_completion_messages(
     out: list[dict[str, Any]],
     node: dict[str, Any],
     image_registry: ConversationImageRegistry,
+    *,
+    file_registry: ConversationFileRegistry | None = None,
+    user_hash: str = "",
+    has_local_tools: bool = False,
 ) -> None:
     if node.get("role") == "assistant" and _push_assistant_with_tools(out, node, image_registry):
         for img in node.get("images") or []:
@@ -1045,12 +1095,11 @@ def append_node_to_completion_messages(
             text_sections.append(formatted)
     if node.get("content"):
         text_sections.append(str(node["content"]))
-    for att in node.get("attachments") or []:
+    node_id = str(node.get("id") or "")
+    for idx, att in enumerate(node.get("attachments") or []):
         if not isinstance(att, dict):
             continue
-        if att.get("kind") == "text" and att.get("textContent") is not None:
-            text_sections.append(f"[Attachment: {att.get('name', 'file')}]\n{att['textContent']}")
-        elif att.get("kind") == "image" and isinstance(att.get("dataUrl"), str) and att["dataUrl"]:
+        if att.get("kind") == "image" and isinstance(att.get("dataUrl"), str) and att["dataUrl"]:
             ref = image_registry.register(att["dataUrl"])
             parts.append({
                 "type": "text",
@@ -1062,6 +1111,61 @@ def append_node_to_completion_messages(
                 "type": "image_url",
                 "image_url": {"url": att["dataUrl"]},
             })
+            continue
+
+        name = str(att.get("name") or "file")
+        mime_type = str(att.get("mimeType") or "application/octet-stream")
+        raw_size = att.get("sizeBytes")
+        size_bytes = raw_size if isinstance(raw_size, int) and not isinstance(raw_size, bool) else None
+        raw_file_id = att.get("fileId")
+        file_id = raw_file_id.strip() if isinstance(raw_file_id, str) and raw_file_id.strip() else None
+        raw_local_path = att.get("localPath")
+        local_path = (
+            raw_local_path.strip()
+            if isinstance(raw_local_path, str) and raw_local_path.strip()
+            else None
+        )
+        text_content = att.get("textContent") if isinstance(att.get("textContent"), str) else None
+
+        if text_content is not None and not should_link_text_attachment(name, mime_type, text_content):
+            if local_path and has_local_tools:
+                text_sections.append(f"[Attachment: {name} (local path: {local_path})]\n{text_content}")
+            else:
+                text_sections.append(f"[Attachment: {name}]\n{text_content}")
+            continue
+
+        file_uri: str | None = None
+        if file_id and file_registry is not None:
+            file_uri = file_registry.register_stored(
+                user_hash=user_hash,
+                file_id=file_id,
+                name=name,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+            )
+        elif text_content is not None and file_registry is not None:
+            att_id = str(att.get("id") or f"{idx}:{name}")
+            file_uri = file_registry.register_inline(
+                key_hint=f"{node_id}:{att_id}",
+                text=text_content,
+                name=name,
+                mime_type=mime_type,
+                size_bytes=size_bytes,
+            )
+
+        if file_uri or local_path:
+            text_sections.append(
+                format_linked_file_prompt(
+                    name=name,
+                    mime_type=mime_type,
+                    size_bytes=size_bytes,
+                    file_uri=file_uri,
+                    local_path=local_path,
+                    has_local_tools=has_local_tools,
+                )
+            )
+        elif text_content is not None:
+            text_sections.append(f"[Attachment: {name}]\n{text_content}")
     for img in node.get("images") or []:
         if isinstance(img, str) and img.strip():
             image_registry.register(img)
@@ -1097,29 +1201,59 @@ def append_node_to_completion_messages(
 
 
 def build_completion_messages_from_index(
-    path: list[dict[str, Any]], start_idx: int
+    path: list[dict[str, Any]],
+    start_idx: int,
+    *,
+    file_registry: ConversationFileRegistry | None = None,
+    user_hash: str = "",
+    has_local_tools: bool = False,
 ) -> tuple[list[dict[str, Any]], ConversationImageRegistry]:
     image_registry = ConversationImageRegistry()
     clamped = max(0, min(start_idx, len(path)))
     for i in range(clamped):
         _register_node_images(path[i], image_registry)
+        if file_registry is not None:
+            _register_node_files(path[i], file_registry, user_hash)
 
     out: list[dict[str, Any]] = []
     for node in path[clamped:]:
-        append_node_to_completion_messages(out, node, image_registry)
+        append_node_to_completion_messages(
+            out,
+            node,
+            image_registry,
+            file_registry=file_registry,
+            user_hash=user_hash,
+            has_local_tools=has_local_tools,
+        )
     return out, image_registry
 
 
 def build_completion_context(
     path: list[dict[str, Any]],
+    *,
+    file_registry: ConversationFileRegistry | None = None,
+    user_hash: str = "",
+    has_local_tools: bool = False,
 ) -> tuple[list[dict[str, Any]], ConversationImageRegistry, dict[str, Any] | None, int]:
     found = find_latest_compaction(path)
     if found is not None:
         cutoff_idx, compaction = found
         active_start_idx = min(cutoff_idx + 1, len(path))
-        messages, image_registry = build_completion_messages_from_index(path, active_start_idx)
+        messages, image_registry = build_completion_messages_from_index(
+            path,
+            active_start_idx,
+            file_registry=file_registry,
+            user_hash=user_hash,
+            has_local_tools=has_local_tools,
+        )
         return messages, image_registry, copy.deepcopy(compaction), active_start_idx
-    messages, image_registry = build_completion_messages_from_index(path, 0)
+    messages, image_registry = build_completion_messages_from_index(
+        path,
+        0,
+        file_registry=file_registry,
+        user_hash=user_hash,
+        has_local_tools=has_local_tools,
+    )
     return messages, image_registry, None, 0
 
 
@@ -1538,7 +1672,9 @@ class ChatRun:
             "createdAt": _now_ms(),
         }
         if attachments:
-            steer["attachments"] = copy.deepcopy(attachments)
+            steer["attachments"] = spill_oversized_attachments(
+                self.user_hash, copy.deepcopy(attachments)
+            )
         if citations:
             steer["citations"] = copy.deepcopy(citations)
         self.pending_steers.append(steer)
@@ -2293,6 +2429,7 @@ class ChatRunManager:
                 if logical_parent_id
                 else None
             )
+            attachments = spill_oversized_attachments(user_hash, attachments)
             user_extra = encode_extra_from_node(attachments=attachments, citations=citations)
             user_payload: dict[str, Any] = {
                 "id": user_msg_id,
@@ -2422,6 +2559,7 @@ class ChatRunManager:
         used_names = {
             TOOL_SEARCH_TOOL_NAME,
             WEB_FETCH_TOOL_NAME,
+            ATTACHMENT_READ_TOOL_NAME,
             FLEET_READ_SKILL_TOOL_NAME,
             ARTIFACT_CREATE_TOOL_NAME,
             ARTIFACT_EDIT_TOOL_NAME,
@@ -2474,7 +2612,17 @@ class ChatRunManager:
         conv_raw = history_store.get_conversation_tree(run.user_hash, run.conversation_id)
         nodes, _, _, _ = fold_conversation_tree(conv_raw)
         path = resolve_path_to_leaf(nodes, run.user_message_id)
-        messages, image_registry, active_compaction, active_start_idx = build_completion_context(path)
+        client_tool_map = {} if image_gen else dict(run.client_tools)
+        has_local_tools = any(
+            name in client_tool_map for name in ("local_read_file", "local_run_shell")
+        )
+        file_registry = ConversationFileRegistry()
+        messages, image_registry, active_compaction, active_start_idx = build_completion_context(
+            path,
+            file_registry=file_registry,
+            user_hash=run.user_hash,
+            has_local_tools=has_local_tools,
+        )
         persisted_compaction: dict[str, Any] | None = None
 
         if (
@@ -2541,7 +2689,6 @@ class ChatRunManager:
         mcp_tools, routes = ([], {}) if image_gen else await self._gather_mcp_tools(run)
         loaded_mcp_tools = extract_unlocked_tool_names_from_history(path)
         context_length = None if image_gen else resolve_model_context_length(run.model)
-        client_tool_map = {} if image_gen else dict(run.client_tools)
         has_mcp_web_search = any(
             (
                 "web_search" in str(r.get("originalToolName") or "").lower()
@@ -2571,7 +2718,15 @@ class ChatRunManager:
         artifact_store = ConversationArtifactStore.from_path(path)
 
         active_node_tokens = [
-            estimate_messages_tokens(build_completion_messages_from_index([node], 0)[0])
+            estimate_messages_tokens(
+                build_completion_messages_from_index(
+                    [node],
+                    0,
+                    file_registry=ConversationFileRegistry(),
+                    user_hash=run.user_hash,
+                    has_local_tools=has_local_tools,
+                )[0]
+            )
             for node in path[compaction_start_idx:]
         ]
 
@@ -2592,7 +2747,11 @@ class ChatRunManager:
                 run.apply_delta({"compacting": True})
                 try:
                     older_msgs, _ = build_completion_messages_from_index(
-                        path[: split["cutoffIdx"] + 1], compaction_start_idx
+                        path[: split["cutoffIdx"] + 1],
+                        compaction_start_idx,
+                        file_registry=file_registry,
+                        user_hash=run.user_hash,
+                        has_local_tools=has_local_tools,
                     )
                     summary_text = await _run_compaction_summary(
                         run,
@@ -2608,7 +2767,11 @@ class ChatRunManager:
                             "createdAt": _now_ms(),
                         }
                         messages, image_registry = build_completion_messages_from_index(
-                            path, split["keptStartIdx"]
+                            path,
+                            split["keptStartIdx"],
+                            file_registry=file_registry,
+                            user_hash=run.user_hash,
+                            has_local_tools=has_local_tools,
                         )
                         active_compaction = info
                         persisted_compaction = info
@@ -2687,6 +2850,8 @@ class ChatRunManager:
                 outcome=turn_outcome,
                 messages=messages,
                 image_registry=image_registry,
+                file_registry=file_registry,
+                has_local_tools=has_local_tools,
                 image_gen=image_gen,
             )
             content_parts.clear()
@@ -2709,7 +2874,12 @@ class ChatRunManager:
                 break
 
             is_final_synthesis = round_idx == MAX_TOOL_ROUNDS
-            active_tool_defs = select_tools_for_turn(direct_tools, mcp_tools, loaded_mcp_tools)
+            round_direct_tools = (
+                [*direct_tools, ATTACHMENT_READ_TOOL_DEFINITION]
+                if (not image_gen and len(file_registry) > 0)
+                else direct_tools
+            )
+            active_tool_defs = select_tools_for_turn(round_direct_tools, mcp_tools, loaded_mcp_tools)
             tools_for_req = (
                 active_tool_defs if (not is_final_synthesis and active_tool_defs and not image_gen) else None
             )
@@ -2845,7 +3015,11 @@ class ChatRunManager:
                                 summary_text = FALLBACK_TRUNCATION_SUMMARY
                                 try:
                                     older_msgs, _ = build_completion_messages_from_index(
-                                        path[: split["cutoffIdx"] + 1], compaction_start_idx
+                                        path[: split["cutoffIdx"] + 1],
+                                        compaction_start_idx,
+                                        file_registry=file_registry,
+                                        user_hash=run.user_hash,
+                                        has_local_tools=has_local_tools,
                                     )
                                     generated = await _run_compaction_summary(
                                         run,
@@ -2869,7 +3043,11 @@ class ChatRunManager:
                                     "createdAt": _now_ms(),
                                 }
                                 messages, image_registry = build_completion_messages_from_index(
-                                    path, split["keptStartIdx"]
+                                    path,
+                                    split["keptStartIdx"],
+                                    file_registry=file_registry,
+                                    user_hash=run.user_hash,
+                                    has_local_tools=has_local_tools,
                                 )
                                 _apply_system_prompt(messages, base_system_prompt, info)
                                 active_compaction = info
@@ -3044,6 +3222,7 @@ class ChatRunManager:
                 is_artifact = is_artifact_tool(fn_name)
                 is_question = is_question_tool(fn_name)
                 is_memory = memory_enabled and is_memory_tool(fn_name)
+                is_attachment_read = is_attachment_read_tool(fn_name) and len(file_registry) > 0
                 is_builtin = (
                     is_tool_search
                     or is_web_fetch
@@ -3051,6 +3230,7 @@ class ChatRunManager:
                     or is_artifact
                     or is_question
                     or is_memory
+                    or is_attachment_read
                 )
                 route = None if (is_builtin or client_tool is not None) else routes.get(fn_name)
                 if route is not None:
@@ -3205,6 +3385,38 @@ class ChatRunManager:
                             record["finishedAt"] = _now_ms()
                             run.apply_tool_call(record)
                             model_output = f"Error: {err_msg}"
+                elif is_attachment_read:
+                    if args_parse_error is not None:
+                        record["status"] = "error"
+                        record["error"] = args_parse_error
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"attachment_read error: {args_parse_error}"
+                    else:
+                        try:
+                            model_output = await _run_cancellable(
+                                run, asyncio.to_thread(file_registry.read_attachment, parsed_args)
+                            )
+                            record["status"] = "completed"
+                            record["output"] = model_output
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                        except asyncio.CancelledError:
+                            record["status"] = "error"
+                            record["error"] = "Cancelled"
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                            round_tool_records.append(copy.deepcopy(record))
+                            all_tool_records.append(copy.deepcopy(record))
+                            stopped = True
+                            break
+                        except Exception as exc:
+                            err_msg = str(exc)
+                            record["status"] = "error"
+                            record["error"] = err_msg
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                            model_output = f"attachment_read error: {err_msg}"
                 elif is_web_fetch:
                     try:
                         output_text, img_url = await _run_cancellable(
@@ -3595,6 +3807,8 @@ class ChatRunManager:
         outcome: dict[str, Any],
         messages: list[dict[str, Any]],
         image_registry: ConversationImageRegistry,
+        file_registry: ConversationFileRegistry,
+        has_local_tools: bool,
         image_gen: bool,
     ) -> None:
         from grimoire.entrypoint import history_store
@@ -3626,6 +3840,7 @@ class ChatRunManager:
         user_msg_id = f"msg_u_{uuid.uuid4()}"
         next_assistant_id = f"msg_a_{uuid.uuid4()}"
 
+        attachments = spill_oversized_attachments(run.user_hash, attachments) or []
         user_extra = encode_extra_from_node(
             attachments=attachments or None,
             citations=citations or None,
@@ -3687,7 +3902,14 @@ class ChatRunManager:
             "streaming": True,
         }
 
-        append_node_to_completion_messages(messages, user_node, image_registry)
+        append_node_to_completion_messages(
+            messages,
+            user_node,
+            image_registry,
+            file_registry=file_registry,
+            user_hash=run.user_hash,
+            has_local_tools=has_local_tools,
+        )
         run.transition_for_steer(
             prev_node=prev_node_with_child,
             user_msg=user_node,
