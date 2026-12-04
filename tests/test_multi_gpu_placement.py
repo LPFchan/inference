@@ -18,7 +18,6 @@ from grimoire.model_manager import (
     configure_gpu_environment,
     validate_multi_gpu_selectors,
 )
-from grimoire.proxy.llama import _telemetry_gpu_index
 from grimoire.registry import ModelRegistry
 
 
@@ -211,12 +210,6 @@ class PlacementTests(unittest.TestCase):
         self.assertEqual(second.stop_calls, 1)
         self.assertEqual(restored, ["first"])
         self.assertNotIn("new", manager.active)
-
-    def test_multi_gpu_telemetry_is_suppressed(self):
-        scalar = MagicMock(gpu=0, gpus=[0])
-        sharded = MagicMock(gpu=0, gpus=[0, 1])
-        self.assertEqual(_telemetry_gpu_index(scalar), 0)
-        self.assertIsNone(_telemetry_gpu_index(sharded))
 
     def test_launcher_uses_ordered_multi_gpu_visibility(self):
         cfg = {

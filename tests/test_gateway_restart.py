@@ -62,12 +62,8 @@ def test_lifespan_probes_remote_backends_on_boot(monkeypatch):
     async def _fake_shutdown(keep_remote=False):
         calls.append(("shutdown", keep_remote))
 
-    async def _noop_sampler():
-        await asyncio.sleep(60)
-
     monkeypatch.setattr(entrypoint, "init_proxy_client", lambda: None)
     monkeypatch.setattr(entrypoint, "close_proxy_client", lambda: asyncio.sleep(0))
-    monkeypatch.setattr(entrypoint, "telemetry_sampler", _noop_sampler)
     monkeypatch.setattr(entrypoint.usage_store, "import_legacy_token_stats", lambda *a, **kw: 0)
     monkeypatch.setattr(entrypoint.presets, "get_active_name", lambda: None)
     monkeypatch.setattr(entrypoint.registry, "snapshot", lambda: {"models": {}})
@@ -91,12 +87,8 @@ def test_lifespan_boot_survives_remote_probe_error(monkeypatch):
     async def _fake_shutdown(keep_remote=False):
         return None
 
-    async def _noop_sampler():
-        await asyncio.sleep(60)
-
     monkeypatch.setattr(entrypoint, "init_proxy_client", lambda: None)
     monkeypatch.setattr(entrypoint, "close_proxy_client", lambda: asyncio.sleep(0))
-    monkeypatch.setattr(entrypoint, "telemetry_sampler", _noop_sampler)
     monkeypatch.setattr(entrypoint.usage_store, "import_legacy_token_stats", lambda *a, **kw: 0)
     monkeypatch.setattr(entrypoint.presets, "get_active_name", lambda: None)
     monkeypatch.setattr(entrypoint.registry, "snapshot", lambda: {"models": {}})

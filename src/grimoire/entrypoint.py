@@ -49,8 +49,6 @@ from grimoire.config import (
     MODEL_STATUS_LOADING,
     MODEL_STATUS_LOADED,
     MODEL_STATUS_FAILED,
-    DASHBOARD_WINDOWS_S,
-    DASHBOARD_BINS,
     DEFAULT_GENERATION_PARAMS,
 )
 from grimoire.history import history_store, identity_hash
@@ -84,7 +82,7 @@ from grimoire.proxy.client import (
     send_while_connected,
 )
 from grimoire.routes.history import router as history_router, title_backfill_loop
-from grimoire.routes.dashboard import router as dashboard_router
+from grimoire.routes.stats import router as stats_router
 from grimoire.routes.models import router as models_router
 from grimoire.routes.registry import router as registry_router
 from grimoire.routes.plugins import router as plugins_router
@@ -103,13 +101,10 @@ from grimoire.proxy.sse import (
     _extract_assistant_text,
     _usage_from_object,
     _extract_usage,
-    _extract_tokens_per_sec,
-    _extract_chunk_tokens_per_sec,
     _sse_error_frames,
     _delta_sse,
     _final_sse,
 )
-from grimoire.telemetry import telemetry_sampler, telemetry_store
 from grimoire.usage import usage_store
 
 logger = logging.getLogger(__name__)
@@ -207,14 +202,13 @@ async def lifespan(_app):
     except Exception as exc:
         logger.warning("Remote status probe on boot failed: %s", exc)
 
-    sampler_task = asyncio.create_task(telemetry_sampler())
     title_backfill_task = asyncio.create_task(title_backfill_loop())
     optmem_nap_task = asyncio.create_task(optmem_nap_loop())
     attachment_gc_task = asyncio.create_task(attachment_gc_loop())
     try:
         yield
     finally:
-        for bg_task in (attachment_gc_task, optmem_nap_task, title_backfill_task, sampler_task):
+        for bg_task in (attachment_gc_task, optmem_nap_task, title_backfill_task):
             bg_task.cancel()
             try:
                 await bg_task
@@ -228,7 +222,7 @@ async def lifespan(_app):
 
 app = FastAPI(title="Grimoire Gateway", version="0.1.0", lifespan=lifespan)
 app.include_router(history_router)
-app.include_router(dashboard_router)
+app.include_router(stats_router)
 app.include_router(models_router)
 app.include_router(registry_router)
 app.include_router(plugins_router)
@@ -286,7 +280,6 @@ async def _record_response_stream(
     model_name,
     model_cfg,
     payload,
-    gpu_index=None,
     record_history=True,
     record_usage=True,
 ):
@@ -331,13 +324,6 @@ async def _record_response_stream(
                 cost_rates=model_cfg.get("cost"),
                 cache_read_input_tokens=usage.get("cached_tokens"),
             )
-
-        if gpu_index is not None:
-            tps = _extract_tokens_per_sec(raw)
-            if tps is None:
-                tps = _extract_tokens_per_sec(bytes(usage_tail))
-            if tps is not None and tps > 0:
-                telemetry_store.record(time.time(), [(gpu_index, "gpu_tokens_per_sec", tps)])
 
         assistant_text = _extract_assistant_text(raw)
         if record_history and assistant_text and conversation_id:
