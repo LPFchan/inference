@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html.parser
 import io
@@ -27,6 +28,12 @@ FALLBACK_ATTACHMENTS_DIR = os.path.expanduser("~/.local/share/grimoire/attachmen
 MAX_ATTACHMENT_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MiB
 INLINE_ATTACHMENT_MAX_CHARS = 32_768
 MAX_XML_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+
+DEFAULT_ATTACHMENT_TTL_DAYS = 30.0
+ATTACHMENT_ORPHAN_GRACE_SECONDS = 24 * 3600
+ATTACHMENT_TMP_STALE_SECONDS = 3600
+ATTACHMENT_GC_INITIAL_DELAY_SECONDS = 30.0
+ATTACHMENT_GC_INTERVAL_SECONDS = 6 * 3600
 
 ATTACHMENT_READ_TOOL_NAME = "attachment_read"
 ATTACHMENT_READ_DEFAULT_LIMIT = 20_000
@@ -753,8 +760,167 @@ class AttachmentStore:
         bin_path, meta = found
         return meta, bin_path.read_bytes()
 
+    def _existing_base_dir(self) -> Path | None:
+        if self._resolved_dir is not None:
+            return self._resolved_dir if self._resolved_dir.is_dir() else None
+        if self._explicit_dir is not None:
+            return self._explicit_dir if self._explicit_dir.is_dir() else None
+        for candidate in (Path(DEFAULT_ATTACHMENTS_DIR), Path(FALLBACK_ATTACHMENTS_DIR)):
+            if candidate.is_dir():
+                return candidate
+        return None
+
+    def prune(
+        self,
+        *,
+        referenced_ids: set[str] | None = None,
+        ttl_days: float | None = None,
+        orphan_grace_seconds: float = ATTACHMENT_ORPHAN_GRACE_SECONDS,
+        now_s: float | None = None,
+    ) -> dict[str, int]:
+        """Reclaim expired attachments (TTL), unreferenced orphans, and stale temp uploads."""
+        stats = {
+            "deletedExpired": 0,
+            "deletedOrphans": 0,
+            "deletedTmp": 0,
+            "freedBytes": 0,
+        }
+        root = self._existing_base_dir()
+        if root is None:
+            return stats
+
+        now = time.time() if now_s is None else float(now_s)
+        if ttl_days is None:
+            raw_ttl = os.environ.get("GRIMOIRE_ATTACHMENT_TTL_DAYS", "").strip()
+            try:
+                ttl_days = float(raw_ttl) if raw_ttl else DEFAULT_ATTACHMENT_TTL_DAYS
+            except ValueError:
+                ttl_days = DEFAULT_ATTACHMENT_TTL_DAYS
+        ttl_seconds = max(0.0, float(ttl_days)) * 86400.0
+
+        def _unlink_with_size(p: Path) -> int:
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            try:
+                p.unlink(missing_ok=True)
+                return size
+            except OSError:
+                return 0
+
+        try:
+            user_dirs = [entry for entry in root.iterdir() if entry.is_dir()]
+        except OSError:
+            return stats
+
+        for user_dir in user_dirs:
+            file_ids: set[str] = set()
+            try:
+                entries = list(user_dir.iterdir())
+            except OSError:
+                continue
+
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                name = entry.name
+                if name.endswith(".tmp"):
+                    try:
+                        age = max(0.0, now - entry.stat().st_mtime)
+                    except OSError:
+                        continue
+                    if age >= ATTACHMENT_TMP_STALE_SECONDS:
+                        stats["freedBytes"] += _unlink_with_size(entry)
+                        stats["deletedTmp"] += 1
+                    continue
+                if name.endswith(".bin") or name.endswith(".json"):
+                    stem = name.rsplit(".", 1)[0]
+                    if _validate_file_id(stem):
+                        file_ids.add(stem)
+
+            for file_id in file_ids:
+                bin_path = user_dir / f"{file_id}.bin"
+                meta_path = user_dir / f"{file_id}.json"
+                has_bin = bin_path.is_file()
+                has_meta = meta_path.is_file()
+
+                created_s: float | None = None
+                if has_meta:
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        raw_created = meta.get("createdAt")
+                        if isinstance(raw_created, (int, float)) and not isinstance(raw_created, bool):
+                            created_s = float(raw_created) / 1000.0
+                    except Exception:
+                        created_s = None
+                if created_s is None:
+                    ref_path = bin_path if has_bin else meta_path
+                    try:
+                        created_s = ref_path.stat().st_mtime
+                    except OSError:
+                        continue
+
+                age_s = max(0.0, now - created_s)
+                if not (has_bin and has_meta):
+                    if age_s >= ATTACHMENT_TMP_STALE_SECONDS:
+                        stats["freedBytes"] += _unlink_with_size(bin_path) + _unlink_with_size(meta_path)
+                        stats["deletedOrphans"] += 1
+                    continue
+
+                if ttl_seconds > 0.0 and age_s >= ttl_seconds:
+                    stats["freedBytes"] += _unlink_with_size(bin_path) + _unlink_with_size(meta_path)
+                    stats["deletedExpired"] += 1
+                elif (
+                    referenced_ids is not None
+                    and file_id not in referenced_ids
+                    and age_s >= orphan_grace_seconds
+                ):
+                    stats["freedBytes"] += _unlink_with_size(bin_path) + _unlink_with_size(meta_path)
+                    stats["deletedOrphans"] += 1
+
+            try:
+                if not any(user_dir.iterdir()):
+                    user_dir.rmdir()
+            except OSError:
+                pass
+
+        total_deleted = stats["deletedExpired"] + stats["deletedOrphans"] + stats["deletedTmp"]
+        if total_deleted > 0:
+            logger.info(
+                "Pruned %d attachment(s) (%d expired, %d orphan, %d stale tmp; freed %.2f MiB)",
+                total_deleted,
+                stats["deletedExpired"],
+                stats["deletedOrphans"],
+                stats["deletedTmp"],
+                stats["freedBytes"] / (1024 * 1024),
+            )
+        return stats
+
 
 attachment_store = AttachmentStore()
+
+
+async def attachment_gc_loop() -> None:
+    """Periodically prune expired (30-day TTL) and orphaned (>24h unreferenced) attachments."""
+    from grimoire.entrypoint import history_store
+
+    await asyncio.sleep(ATTACHMENT_GC_INITIAL_DELAY_SECONDS)
+    while True:
+        try:
+            referenced_ids: set[str] | None = None
+            try:
+                referenced_ids = await asyncio.to_thread(
+                    history_store.list_referenced_attachment_ids
+                )
+            except Exception as exc:
+                logger.warning("Failed listing referenced attachments; skipping orphan sweep: %s", exc)
+            await asyncio.to_thread(attachment_store.prune, referenced_ids=referenced_ids)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Attachment GC sweep failed: %s", exc)
+        await asyncio.sleep(ATTACHMENT_GC_INTERVAL_SECONDS)
 
 
 @dataclass
