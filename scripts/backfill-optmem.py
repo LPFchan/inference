@@ -41,6 +41,32 @@ _THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+[.)]|#\d+)\s*")
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+")
+_NORM_TOKEN_RE = re.compile(r"[a-z0-9가-힣]+")
+
+
+def _note_tokens(text: str) -> set[str]:
+    lowered = re.sub(r"^(?:the\s+)?user(?:'s)?\s+", "", text.strip().lower())
+    return set(_NORM_TOKEN_RE.findall(lowered))
+
+
+def _is_duplicate_note(candidate: str, seen_norm: set[str], seen_tokens: list[set[str]]) -> bool:
+    norm = re.sub(r"\W+", " ", candidate.lower()).strip()
+    if norm in seen_norm:
+        return True
+    toks = _note_tokens(candidate)
+    if not toks:
+        return True
+    for prev in seen_tokens:
+        if not prev:
+            continue
+        inter = len(toks & prev)
+        union = len(toks | prev)
+        if union > 0 and (inter / union) >= 0.72:
+            return True
+        smaller = min(len(toks), len(prev))
+        if smaller >= 6 and (inter / smaller) >= 0.88:
+            return True
+    return False
 
 
 def _get_auth_token() -> str:
@@ -392,6 +418,7 @@ def main() -> int:
 
         grouped = _load_conversations(args.history_db, only_user_hash=args.user_hash)
         print(f"Loaded {sum(len(v) for v in grouped.values())} non-empty conversations across {len(grouped)} user(s).")
+        any_failed = False
 
         for uh, convs in grouped.items():
             if args.limit > 0:
@@ -399,6 +426,10 @@ def main() -> int:
             user_ckpt: dict[str, list[str]] = checkpoint.setdefault(uh, {})
             recent_notes: deque[str] = deque(maxlen=30)
             extracted_items: list[tuple[str, str]] = []
+            seen_norm: set[str] = set()
+            seen_tokens: list[set[str]] = []
+            deduped_count = 0
+            failed_count = 0
             last_date = "0000-00-00"
 
             print(f"\n=== User {uh[:12]} ({len(convs)} conversations) ===")
@@ -419,6 +450,7 @@ def main() -> int:
                         max_tokens=512,
                     )
                     if raw is None:
+                        failed_count += 1
                         print(
                             f"  [{idx}/{len(convs)}] {conv_date} {conv['title'][:45]!r} -> [ERROR] extraction failed; leaving uncheckpointed for retry",
                             file=sys.stderr,
@@ -436,11 +468,27 @@ def main() -> int:
                         print(f"      + {n}", flush=True)
 
                 for n in notes:
+                    if _is_duplicate_note(n, seen_norm, seen_tokens):
+                        deduped_count += 1
+                        continue
+                    seen_norm.add(re.sub(r"\W+", " ", n.lower()).strip())
+                    seen_tokens.append(_note_tokens(n))
                     extracted_items.append((conv_date, n))
                     recent_notes.append(n)
                     last_date = conv_date
 
-            print(f"User {uh[:12]}: extracted {len(extracted_items)} total memories from {len(convs)} conversations.")
+            print(
+                f"User {uh[:12]}: extracted {len(extracted_items)} unique memories "
+                f"(deduped {deduped_count}, failed {failed_count}) from {len(convs)} conversations."
+            )
+            if failed_count > 0:
+                any_failed = True
+                print(
+                    f"  [defer import] {failed_count} conversation(s) failed extraction for {uh[:12]}; "
+                    "re-run to retry failed conversations from checkpoint before importing.",
+                    file=sys.stderr,
+                )
+                continue
             if args.dry_run or not extracted_items:
                 continue
 
@@ -462,7 +510,7 @@ def main() -> int:
                 done = _run_nap_all(client, store, uh, args.origin, api_key, args.model)
                 print(f"  [nap] Done: compressed {done} blocks, remaining={store.pending_count(uh)}")
 
-    return 0
+        return 1 if any_failed else 0
 
 
 if __name__ == "__main__":
