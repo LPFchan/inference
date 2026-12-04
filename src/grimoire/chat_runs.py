@@ -2072,16 +2072,10 @@ def _apply_system_prompt(
     compaction: dict[str, Any] | None,
 ) -> None:
     has_sys = bool(messages) and str(messages[0].get("role") or "").lower() == "system"
-    existing_text = (
-        messages[0].get("content")
-        if has_sys and isinstance(messages[0].get("content"), str)
-        else None
-    )
-    effective_base = existing_text if existing_text is not None else base_system_prompt
     final_prompt = (
-        format_compacted_system_prompt(effective_base, compaction)
+        format_compacted_system_prompt(base_system_prompt, compaction)
         if compaction
-        else effective_base
+        else base_system_prompt
     )
     if has_sys:
         messages[0] = {"role": "system", "content": final_prompt}
@@ -2529,7 +2523,18 @@ class ChatRunManager:
             sys_msgs, _ = build_completion_messages_from_index([path[0]], 0)
             if sys_msgs and isinstance(sys_msgs[0].get("content"), str):
                 explicit_sys = sys_msgs[0]["content"]
-        base_system_prompt = explicit_sys if explicit_sys is not None else assembled_sys
+        if explicit_sys is not None:
+            if memory_enabled:
+                mem_section = format_optmem_system_section(
+                    memory_snapshot or "", entry_chars=memory_entry_chars
+                )
+                base_system_prompt = (
+                    f"{explicit_sys}\n\n{mem_section}" if explicit_sys.strip() else mem_section
+                )
+            else:
+                base_system_prompt = explicit_sys
+        else:
+            base_system_prompt = assembled_sys
         base_system_tokens = estimate_text_tokens(base_system_prompt)
         compaction_start_idx = 1 if (active_start_idx == 0 and explicit_sys is not None) else active_start_idx
 

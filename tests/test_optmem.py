@@ -331,3 +331,66 @@ def test_chat_run_freezes_wake_snapshot_and_executes_memory_tools(tmp_path, monk
         "Step-5-Preview", "2026-12-04", "Be concise.", None, memory_context="#0 2026-12-01 hi"
     )
     assert assembled.index("## User Instructions") < assembled.index("## Memory (OptMem)")
+
+
+def test_chat_run_appends_optmem_to_explicit_system_message(tmp_path, monkeypatch):
+    from grimoire import chat_runs as cr
+    from grimoire import entrypoint as ep
+    from grimoire.routes import memory as memory_routes
+    from grimoire.settings import SettingsStore
+
+    hstore = HistoryStore(str(tmp_path / "history.sqlite3"))
+    mstore = OptMemStore(str(tmp_path / "optmem"))
+    sstore = SettingsStore(str(tmp_path / "settings.sqlite3"))
+    coord = OptMemNapCoordinator(mstore)
+
+    monkeypatch.setattr(ep, "history_store", hstore)
+    monkeypatch.setattr(cr, "optmem_store", mstore)
+    monkeypatch.setattr(cr, "optmem_nap_coordinator", coord)
+    monkeypatch.setattr(memory_routes, "settings_store", sstore)
+
+    u = _u("sys-user")
+    mstore.note(u, "User runs Grimoire on Linux", date_str="2026-12-01")
+    conv = hstore.upsert_conversation_tree(u, {"id": "conv-explicit-sys", "name": "Legacy"})
+    sys_msg = hstore.create_message_branch(
+        u,
+        conv["id"],
+        {"id": "msg_sys", "role": "system", "type": "system", "content": "Custom system policy."},
+    )
+
+    mgr = ChatRunManager()
+    captured: list[dict] = []
+
+    async def fake_stream(run, conv_id, req_body, **kwargs):
+        captured.append(json.loads(json.dumps(req_body)))
+        return {
+            "content": "Done",
+            "reasoning": "",
+            "tool_calls": [],
+            "usage": None,
+            "timings": None,
+            "finish_reason": "stop",
+        }
+
+    async def _run():
+        with (
+            patch.object(cr, "_stream_completion_inprocess", side_effect=fake_stream),
+            patch.object(cr, "_generate_turn1_title_for_run", new=AsyncMock()),
+        ):
+            run, _, _ = await mgr.start_run(
+                user_hash=u,
+                user_sub="sys-user",
+                is_admin_caller=True,
+                conversation_id=conv["id"],
+                parent_id=sys_msg["id"],
+                content="Hello",
+                model="Step-5-Preview",
+                local_date="2026-12-04",
+            )
+            await run.task
+
+    asyncio.run(_run())
+    sys_content = captured[0]["messages"][0]["content"]
+    assert sys_content.startswith("Custom system policy.")
+    assert "## Memory (OptMem)" in sys_content
+    assert "User runs Grimoire on Linux" in sys_content
