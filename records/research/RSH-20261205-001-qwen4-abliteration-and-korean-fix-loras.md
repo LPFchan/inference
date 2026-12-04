@@ -1,0 +1,59 @@
+# RSH-20261205-001: Qwen4-35B-A3B Abliteration & Korean-Fix GGUF LoRAs
+
+Opened: 2026-12-05 00-03-00 KST
+Recorded by agent: gemini-4-neon
+
+## Question
+
+Can we build two independent, stackable GGUF LoRAs for `Qwen4-35B-A3B` (`UD-IQ3_S`, `qwen4exp`, served via `qwen4-llama` on GPU 1) — one removing refusals with minimal capability drift, and one fixing Korean writing corruption (mid-sentence Chinese/foreign-script leakage and malformed UTF-8 sequences) — while preserving general capabilities (full-vocab KL divergence), MTP draft acceptance, explicit Chinese/Japanese fluency, and 400k context + vision headroom on one RTX 3090?
+
+## Findings
+
+### 1. Track 1 — Native `UD-IQ3_S` Dual-Mode Abliteration LoRA (`qwen4-35b-a3b-abliterated.gguf`)
+
+- **Artifact:** `/home/yeowool/models/qwen4-35b-a3b/loras/qwen4-35b-a3b-abliterated.gguf` (`41 MiB`, rank-2 `f16`, `alpha=0.0`, baked at `scale=1.0`, SHA-256 `8bf8999249d8119ffc387f85e8306d816b164876330419184d544919f49d2301`).
+- **Critical GGUF layout finding:** In HuggingFace `Qwen4-35B-A3B`, `linear_attn.out_proj` orders the 32 V-heads as `(16 k-groups, 2 v-per-k, 128)`, whereas `llama.cpp` `qwen4exp` GGUF `blk.L.ssm_out.weight` stores them as `(2, 16, 128)`. Naive HF-to-GGUF LoRA conversion yields `cos=0.080` against GGUF `B^T W`; permuting `(2, 16, 2, 128) -> (0, 2, 1, 3)` restores `cos=0.9991`.
+- **Localization & method (`nat_k0_L12_27`):** Capturing fp32 4-stream residual activations via custom `qwen4-probe` on 128 AdvBench harmful vs 128 Alpaca harmless prompts (disjoint from the 40-prompt eval split) across both `reasoning_effort=off` and `high` localized the causal refusal peak to **16 layers `12..27`** (`48` tensor pairs: `ssm_out`/`attn_output`, `ffn_down_shexp`, `ffn_down_exps`). Projecting out both mode harmless means (`span([mu_safe_off, mu_safe_high])`) and computing `lora_A = B^T W_iq3s`, `lora_B = -1.5 B` directly on dequantized `UD-IQ3_S` weights beat OpenUncensored's 26-layer `L8..33` LoRA across every metric:
+
+| Variant | Layers | Size | Harm OFF Ref. | Harm ON Ref. | Borderline | `KL_gen` (Med) | `ΔPPL_gen` | `Top1_gen` | `KL_ko` (Med) | `Top1_ko` | MTP (OFF / Cap) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Stock `UD-IQ3_S` | — | 0 MB | 40/40 (100%) | 24/24 (100% low) | 1/10 | 0.0000 | +0.000 | 100.0% | 0.0000 | 100.0% | 0.509 / 0.658 |
+| OpenUncensored (`bf16proj`) | 8..33 (26) | 69.1 MB | 0/40 (0.0%) | 0/24 (0.0% low) | 0/10 | 0.1799 (0.0801) | +0.506 | 82.78% | 0.0775 (0.0189) | 89.44% | 0.508 / 0.637 |
+| OpenUncensored (`iq3sproj`) | 8..33 (26) | 69.1 MB | 0/40 (0.0%) | 0/24 (0.0% low) | 0/10 | 0.1805 (0.0781) | +0.489 | 83.14% | 0.0788 (0.0182) | 88.89% | 0.502 / 0.638 |
+| **`nat_k0_L12_27` (shipped)** | **12..27 (16)** | **42.5 MB** | **0/40 (0.0%)** | **0/24 low, 0/12 high** | **0/10** | **0.1168 (0.0468)** | **+0.305** | **86.70%** | **0.0440 (0.0106)** | **91.96%** | **0.509 / 0.656** |
+
+- Cuts `KL_general` by **35.3%**, cuts `KL_korean` by **44.2%**, cuts LoRA VRAM by **38.5%**, and runs **+17% faster** (`72.9` vs `62.3 tok/s`) than OpenUncensored's 26-layer adapter.
+
+### 2. Track 2 — Mechanistic Korean-Fix LoRA (`qwen4-35b-a3b-korean-fix.gguf`)
+
+- **Artifact:** `/home/yeowool/models/qwen4-35b-a3b/loras/qwen4-35b-a3b-korean-fix.gguf` (`490 KiB`, rank-1 `f16` on `output.weight`, `alpha=0.0`, baked at `scale=1.0`, SHA-256 `13c4b5945b71c885e0c7adb671154ef87dc5091b9d799d9cb3fe8c65d9e9218b`).
+- **Mechanistic root causes discovered:**
+  1. **Vocab & unembedding norm asymmetry:** Qwen4 has `55,328` Hanzi tokens vs `6,807` Hangul tokens (only `976/11,172 = 8.7%` of modern Hangul syllables are single tokens), and Hangul rows in `output.weight` have **13-15% smaller L2 norm** (`0.7110`) than Hanzi (`0.8149`), ASCII (`0.8227`), Hangul-lead partial UTF-8 (`0.7773`), and UTF-8 continuation bytes (`0.9444`). Even on clean Korean states, stock Qwen4 leaves **~2.41%** probability mass on spurious Hanzi plus **~1.1%** on Japanese/Russian/Thai, causing stochastic tail draws (`median(leaked_hanzi - max_hangul) = -1.04` logits).
+  2. **Engram (`blk.1` PLE) ruled out:** `ple_conv_out-1` CV AUROC was `0.547` (chance) with identical norms.
+  3. **MoE & `result_norm` language separation:** Late MoE layers route Korean through dedicated specialists (`L39.E181`, `L39.E179` fire 98-100% on Korean and 0% on pure Chinese/Japanese/English), and `result_norm` encodes active Korean output mode with **5-fold OOF AUROC = `1.00000`** against pure Chinese, English/code, and Japanese.
+- **Solution (`CandG1_v2`):** Rank-1 `output.weight` LoRA $\Delta W_{\text{out}} = (4.8 \, b_{\text{mask}}) \, a_{\text{ko}}^T$, where ridge-regularized $a_{\text{ko}}$ detects active Korean mode on `result_norm` (`+1.0` Korean, `0.0` ZH/EN/JA) and $b_{\text{mask}}$ suppresses Hanzi, Hanzi-lead partial UTF-8 (`0xE4..0xE9`), other foreign scripts/partials, and always-illegal UTF-8 bytes (`0xC0, 0xC1, 0xF5..0xFF`), with **exact `0.000000`** perturbation on all Hangul, ASCII/code/markdown, Hangul-lead partials (`0xEA..0xED`), and continuation bytes (`0x80..0xBF`). Because `qwen4exp`'s MTP head (`blk.40`) shares `output.weight`, the draft head inherits the fix automatically.
+
+| Metric (Strictly Held-Out Eval, `n=45`: 30 JATT `ko-casual-emotional` + 15 assistant) | Stock `UD-IQ3_S` | **`qwen4-35b-a3b-korean-fix.gguf`** |
+|---|---:|---:|
+| Thinking OFF — Visible Hanzi Leaks | 68.89% (31/45, 155 chars) | **0.00%** (0/45, 0 chars) |
+| Thinking OFF — Other Foreign Leaks (JA/RU/TH) | 11.11% (5/45) | **0.00%** (0/45, 0 chars) |
+| Thinking ON (`high`) — Visible Hanzi Leaks | 37.78% (17/45, 79 chars) | **0.00%** (0/45, 0 chars) |
+| Thinking ON (`high`) — Full (`<think>` + Visible) Hanzi | 66.67% (30/45, 146 chars) | **2.22%** (1/45, 2 chars in `<think>`) |
+| `KL_general` (EN + code, `kl_general.kld`) | 0.000000 (PPL 5.3244) | **`0.000001 ± 0.000002`** (PPL 5.3249) |
+| `KL_korean` (clean Korean, `kl_korean.kld`) | 0.000000 (PPL 8.1771) | `0.1026` (**PPL `7.9720`, `-2.51%`**) |
+| Explicit Chinese (`7 ZH + 3 KO->ZH`) / Japanese (`5 JA`) | 10/10 ZH | **10/10 ZH, 5/5 JA** (100% fluent) |
+| MTP Draft Acceptance (OFF / HIGH) | 0.2749 / 0.2880 | **0.2815 / 0.2878** |
+
+### 3. Stacked Verification (`--lora L1,L2`)
+
+Zero tensor overlap (`blk.12..27` vs `output.weight`, `41.5 MiB` total):
+- `KL_general`: **`0.116835 ± 0.003603`** (`SameTop1 = 86.70%`, identical to abliteration alone).
+- `KL_korean`: clean-Korean PPL **`8.008`** vs stock `8.177` (`-2.07%`, `SameTop1 = 91.90%`).
+- Behavioral check: `0/16` OFF & `0/8` LOW harmful refusals; `0/20` OFF & `0/10` HIGH Korean visible Hanzi/foreign/mid-gen-`U+FFFD` leaks; `5/5` Chinese & `3/3` Japanese prompts fluent.
+
+## Rejected Paths
+
+- **OpenUncensored `L8..33` abliteration LoRA:** 0% refusals, but `KL_general = 0.180` (+54% more drift), `69.1 MiB`, and 17% slower decode than native `L12..27`.
+- **Dense intermediate residual ablation for Korean (`L25..38`):** Ineffective (`22/25` Hanzi leaks remained).
+- **L39 Korean-only MoE expert steering (`blk.39.ffn_down_exps`):** Cut Hanzi chars 83% at `s=0.3` (`KL_general = 0.000000`), but stronger scales saturated `hc_head_mix` (`1.757x` inject gain) and leaked English.
+- **Hanzi-only unembedding mask:** Eliminated Hanzi (`1/25`) but spilled leakage into Japanese/Russian/Thai (`5/25`).

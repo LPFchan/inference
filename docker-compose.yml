@@ -120,6 +120,7 @@ services:
       - ${MODELS_DIR}:/models:ro
     environment:
       - NVIDIA_VISIBLE_DEVICES=1
+      - QWEN4_EXTRA_ARGS=${QWEN4_EXTRA_ARGS---lora /models/qwen4-35b-a3b/loras/qwen4-35b-a3b-abliterated.gguf,/models/qwen4-35b-a3b/loras/qwen4-35b-a3b-korean-fix.gguf}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18001/health"]
       interval: 15s
