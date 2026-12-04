@@ -62,6 +62,7 @@ class HistoryStore:
         ("forked_from_id", "TEXT"),
         ("mcp_overrides_json", "TEXT"),
         ("last_modified_ms", "INTEGER"),
+        ("memory_snapshot", "TEXT"),
     )
     MSG_TREE_COLUMNS = (
         ("parent_id", "TEXT"),
@@ -482,6 +483,25 @@ class HistoryStore:
             values.append(conversation_id)
             conn.execute(f"UPDATE conversations SET {', '.join(sets)} WHERE id = ?", values)
         return self.get_conversation_tree(user_hash, conversation_id)
+
+    def get_conversation_memory_snapshot(self, user_hash, conversation_id):
+        """Return the frozen OptMem wake snapshot stored for a conversation, or None."""
+        with self._lock, self._connect() as conn:
+            self._ensure_owner(conn, user_hash, conversation_id)
+            row = conn.execute(
+                "SELECT memory_snapshot FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+            return row["memory_snapshot"] if row else None
+
+    def set_conversation_memory_snapshot(self, user_hash, conversation_id, snapshot):
+        """Persist the frozen OptMem wake snapshot for a conversation without touching lastModified."""
+        with self._lock, self._connect() as conn:
+            self._ensure_owner(conn, user_hash, conversation_id)
+            conn.execute(
+                "UPDATE conversations SET memory_snapshot = ? WHERE id = ?",
+                (snapshot, conversation_id),
+            )
 
     def delete_conversation_with_options(self, user_hash, conversation_id, delete_with_forks=False):
         """Delete a conversation; optionally cascade through fork descendants."""
