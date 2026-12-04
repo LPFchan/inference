@@ -86,9 +86,9 @@ services:
       - grimoire
 
   # Dedicated Inkling-2-Mini engine (alesha-pro/maya-inkling-mini) pinned to GPU 1.
-  # Paired with Grimoire's `single-gpu` preset (GPU 0 free for local llama.cpp) and
-  # registered as a `vllm-remote` model at http://maya-ik2:18000.
+  # Kept behind a compose profile while qwen4-llama owns GPU 1.
   maya-ik2:
+    profiles: ["maya-ik2"]
     build:
       context: ./docker/maya-ik2
     image: maya-ik2:local
@@ -105,3 +105,24 @@ services:
       timeout: 5s
       retries: 10
       start_period: 30s
+
+  # Dedicated mainline llama.cpp engine for Qwen4-35B-A3B pinned to GPU 1.
+  # Paired with Grimoire's `single-gpu` preset (GPU 0 free for local llama.cpp) and
+  # registered as a `vllm-remote` model at http://qwen4-llama:18001.
+  qwen4-llama:
+    build:
+      context: ./docker/qwen4-llama
+    image: qwen4-llama:local
+    container_name: qwen4-llama
+    runtime: nvidia
+    restart: unless-stopped
+    volumes:
+      - ${MODELS_DIR}:/models:ro
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=1
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s

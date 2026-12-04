@@ -970,6 +970,18 @@
       "ctx-size": 131072,
       "family": "step",
       "added": "2026-12-01T09:12:33.597334+00:00"
+    },
+    "Qwen4-35B-A3B": {
+      "backend": "vllm-remote",
+      "remote-url": "http://qwen4-llama:18001",
+      "backend-model-id": "qwen4-35b-a3b",
+      "capabilities": [
+        "completion",
+        "multimodal"
+      ],
+      "ctx-size": 327680,
+      "family": "qwen4",
+      "added": "2026-12-04T04:26:00+00:00"
     }
   },
   "fixed": {
@@ -991,6 +1003,15 @@
         "low"
       ],
       "vllm-default-effort": "medium"
+    },
+    "qwen4": {
+      "vllm-reasoning-efforts": [
+        "off",
+        "low",
+        "high",
+        "xhigh"
+      ],
+      "vllm-default-effort": "high"
     },
     "glm": {
       "vllm-reasoning-efforts": [
