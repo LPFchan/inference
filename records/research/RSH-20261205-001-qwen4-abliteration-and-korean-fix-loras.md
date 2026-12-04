@@ -26,18 +26,18 @@ Can we build two independent, stackable GGUF LoRAs for `Qwen4-35B-A3B` (`UD-IQ3_
 
 ### 2. Track 2 — Mechanistic Korean-Fix LoRA (`qwen4-35b-a3b-korean-fix.gguf`)
 
-- **Artifact (v3, shipped):** `/home/yeowool/models/qwen4-35b-a3b/loras/qwen4-35b-a3b-korean-fix.gguf` (`490 KiB`, rank-1 `f16` on `output.weight`, `alpha=0.0`, baked at `scale=1.0`, SHA-256 `5a657310e57634ef7c8ab6d2c78edc5f54ad346f25e0b59b3501c2253ad15c6b`; prior v2 backup SHA-256 `13c4b5945b71c885e0c7adb671154ef87dc5091b9d799d9cb3fe8c65d9e9218b`).
+- **Artifact (v3, shipped):** `/home/yeowool/models/qwen4-35b-a3b/loras/qwen4-35b-a3b-korean-fix.gguf` (`490 KiB`, rank-1 `f16` on `output.weight`, `alpha=0.0`, baked at `scale=1.0`, SHA-256 `13a0e917b31f0da3a91dbaad5dfe3e9a9a955dea7bd6d9aebe14c63478b5f209` (`v3_an_2.4_hwk`, also exported as HF PEFT under `/home/yeowool/qwen4-lora-exp/publish-korean-fix/`); prior v2 backup SHA-256 `13c4b5945b71c885e0c7adb671154ef87dc5091b9d799d9cb3fe8c65d9e9218b`).
 - **Mechanistic root causes discovered:**
   1. **Vocab & unembedding norm asymmetry:** Qwen4 has `55,328` Hanzi tokens vs `6,807` Hangul tokens (only `976/11,172 = 8.7%` of modern Hangul syllables are single tokens), and Hangul rows in `output.weight` have **13-15% smaller L2 norm** (`0.7110`) than Hanzi (`0.8149`), ASCII (`0.8227`), Hangul-lead partial UTF-8 (`0.7773`), and UTF-8 continuation bytes (`0.9444`). Even on clean Korean states, stock Qwen4 leaves **~2.41%** probability mass on spurious Hanzi, **~1.1%** on Japanese/Russian/Thai, and **~1.8%** on random lowercase English words (e.g., `뭘 kind of 기분이야?`, `집에서 simple하게`, `gradually`, `blaming`, `feelings` — `30/45` stock and `19/45` v2 held-out Korean prompts leaked lowercase English).
   2. **Engram (`blk.1` PLE) ruled out:** `ple_conv_out-1` CV AUROC was `0.547` (chance) with identical norms.
   3. **MoE & `result_norm` language separation:** Late MoE layers route Korean through dedicated specialists (`L39.E181`, `L39.E179` fire 98-100% on Korean and 0% on pure Chinese/Japanese/English), and `result_norm` encodes active Korean output mode with **5-fold OOF AUROC = `1.00000`** against pure Chinese, English/code, and Japanese.
-- **Solution (`CandG1_v3_lc_2.4_hwk`):** Rank-1 `output.weight` LoRA $\Delta W_{\text{out}} = (\alpha \, b_{\text{mask}}) \, a_{\text{ko}}^T$, where ridge-regularized $a_{\text{ko}}$ detects active Korean mode on `result_norm` (`+1.0` Korean, `0.0` ZH/EN/JA) and $\alpha \, b_{\text{mask}}$ applies three calibrated tiers:
+- **Solution (`CandG1_v3_an_2.4_hwk`):** Rank-1 `output.weight` LoRA $\Delta W_{\text{out}} = (\alpha \, b_{\text{mask}}) \, a_{\text{ko}}^T$, where ridge-regularized $a_{\text{ko}}$ detects active Korean mode on `result_norm` (`+1.0` Korean, `0.0` ZH/EN/JA) and $\alpha \, b_{\text{mask}}$ applies three calibrated tiers:
   - `-4.8` logits: Hanzi (`55,328`), Hanzi-lead partial UTF-8 (`0xE4..0xE9`), always-illegal UTF-8 bytes (`0xC0, 0xC1, 0xF5..0xFF`).
   - `-3.6` logits: other foreign scripts (Kana, half-width Katakana `\uff65-\uff9f`, Cyrillic, Thai, Arabic, Devanagari, Greek, Latin diacritics) + foreign partial UTF-8 leads.
-  - `-2.4` logits: lowercase ASCII word tokens (`^ ?[a-z]{2,}$`, `69,449` tokens) — soft enough that high-margin code/tech terms and `KO -> EN` translations pass cleanly while killing low-margin Konglish slips.
+  - `-2.4` logits: lowercase + Titlecase ASCII word tokens (`^ ?[A-Za-z][a-z]{1,}$`, `93,125` tokens, stopping capitalized dodges like `Enough`/`Blank`) — soft enough that high-margin code/tech terms and `KO -> EN` translations pass cleanly while killing low-margin Konglish slips.
   - **Exact `0.000000`** on all Hangul, Hangul-lead partials (`0xEA..0xED`), UTF-8 continuation bytes (`0x80..0xBF`), digits, punctuation, markdown, emoticons (`:3`), ALL-CAPS acronyms (`API`, `HTTP`, `GPU`), capitalized terms (`Python`, `Docker`), and special tokens. Because `qwen4exp`'s MTP head (`blk.40`) shares `output.weight`, the draft head inherits the fix automatically.
 
-| Metric | Stock `UD-IQ3_S` | `v2` (Hanzi+Foreign only) | **`v3_lc_2.4_hwk` (shipped)** |
+| Metric | Stock `UD-IQ3_S` | `v2` (Hanzi+Foreign only) | **`v3_an_2.4_hwk` (shipped)** |
 |---|---:|---:|---:|
 | Held-out Korean (`n=45`) — Visible Hanzi (OFF / HIGH) | 68.9% / 37.8% | **0.0% / 0.0%** | **0.0% / 0.0%** |
 | Persona casual Korean (`n=10`, English sysprompt, HIGH) — EN leaks | — | 4/10 (4 words) | **0/10 (0 words)** (`:3` intact 4/10) |
@@ -45,7 +45,7 @@ Can we build two independent, stackable GGUF LoRAs for `Qwen4-35B-A3B` (`UD-IQ3_
 | Korean + Code/Tech (`py_async`, `docker`, `git`, `http3`) | — | 4/4 | **4/4** |
 | `KO -> EN` translation / `ZH` / `JA` sanity | — | 3/3, pass, pass | **3/3, pass, pass** |
 | `KL_general` (EN + code, `kl_general.kld`) | 0.000000 (PPL 5.3244) | `0.000001` (PPL 5.3249) | **`0.000435`** (PPL `5.3287`, **99.38% SameTop1**) |
-| `KL_korean` (clean Korean, `kl_korean.kld`) | 0.000000 (PPL 8.1771) | `0.1026` (PPL `7.9720`, `-2.51%`) | `0.1411` (**PPL `7.8245`, `-4.31%`**, **99.90% SameTop1**) |
+| `KL_korean` (clean Korean, `kl_korean.kld`) | 0.000000 (PPL 8.1771) | `0.1026` (PPL `7.9720`, `-2.51%`) | `0.1489` (**PPL `7.7844`, `-4.80%`**, **99.90% SameTop1**) |
 
 ### 3. Stacked Verification (`--lora L1,L2`)
 
@@ -53,6 +53,16 @@ Zero tensor overlap (`blk.12..27` vs `output.weight`, `41.5 MiB` total):
 - `KL_general`: **`0.116835 ± 0.003603`** (`SameTop1 = 86.70%`, identical to abliteration alone).
 - `KL_korean`: clean-Korean PPL **`8.008`** vs stock `8.177` (`-2.07%`, `SameTop1 = 91.90%`).
 - Behavioral check: `0/16` OFF & `0/8` LOW harmful refusals; `0/20` OFF & `0/10` HIGH Korean visible Hanzi/foreign/mid-gen-`U+FFFD` leaks; `5/5` Chinese & `3/3` Japanese prompts fluent.
+
+
+### 4. Publication Validation (`qwen4-35b-a3b-korean-fix.gguf`, `v3_an_2.4_hwk`)
+
+Paired evaluation on `Qwen4-35B-A3B-UD-IQ3_S` (`--parallel 8`, exact McNemar p-values):
+- **MMLU (`n=300`, 0-shot, thinking OFF):** Stock `79.0%` (`237/300`) vs Korean-Fix `76.7%` (`230/300`, `p=0.1892`, n.s.).
+- **GSM8K (`n=150`, CoT, thinking LOW):** Stock `98.0%` (`147/150`) vs Korean-Fix **`98.0%`** (`147/150`, `p=1.0000`, identical).
+- **MMLU-Pro (`n=250`, CoT, thinking LOW):** Stock `82.4%` (`206/250`) vs Korean-Fix **`86.4%`** (`216/250`, `+4.0 pp`, `p=0.0213`).
+- **Warranted English Retention (`n=12` Korean prompts with brands/dev terms/errors/vocab/titles/KO->EN):** **`12/12` (`29/29` keywords = 100%)** while cutting persona Konglish `7/16 -> 3/16` and Hanzi `10 -> 0`.
+- **45-prompt held-out Korean eval:** `0/45` OFF and `0/36` HIGH visible Hanzi & other foreign leaks; only `1/28` casual Korean prompts at `high` had a single English word (`Useful`).
 
 ## Rejected Paths
 
