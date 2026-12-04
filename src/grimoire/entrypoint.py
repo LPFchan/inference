@@ -97,6 +97,7 @@ from grimoire.routes.attachments import router as attachments_router
 from grimoire.routes.chat_runs import router as chat_runs_router
 from grimoire.routes.memory import router as memory_router
 from grimoire.chat_runs import chat_run_manager
+from grimoire.attachments import attachment_gc_loop
 from grimoire.optmem import optmem_nap_coordinator, optmem_nap_loop
 from grimoire.proxy.sse import (
     _extract_assistant_text,
@@ -209,10 +210,11 @@ async def lifespan(_app):
     sampler_task = asyncio.create_task(telemetry_sampler())
     title_backfill_task = asyncio.create_task(title_backfill_loop())
     optmem_nap_task = asyncio.create_task(optmem_nap_loop())
+    attachment_gc_task = asyncio.create_task(attachment_gc_loop())
     try:
         yield
     finally:
-        for bg_task in (optmem_nap_task, title_backfill_task, sampler_task):
+        for bg_task in (attachment_gc_task, optmem_nap_task, title_backfill_task, sampler_task):
             bg_task.cancel()
             try:
                 await bg_task

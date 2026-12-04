@@ -318,3 +318,121 @@ def test_attachment_upload_and_download_routes(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(att_routes, "require_api", lambda req: ("sub_b", "user_other_87654321"))
     denied = client.get(f"/history/attachments/{data['fileId']}")
     assert denied.status_code == 404
+
+
+def test_attachment_prune_enforces_30_day_ttl_orphan_grace_and_stale_tmp(tmp_path: Path):
+    import os
+    import time
+
+    from grimoire.history import HistoryStore
+
+    store = AttachmentStore(tmp_path / "attachments")
+    history = HistoryStore(str(tmp_path / "history.sqlite3"))
+    user = "user_gc_12345678"
+
+    now = time.time()
+    kept_active = store.save_bytes(user, name="recent.txt", mime_type="text/plain", data=b"recent")
+    expired_active = store.save_bytes(user, name="old.txt", mime_type="text/plain", data=b"expired-data")
+    fresh_orphan = store.save_bytes(user, name="draft.txt", mime_type="text/plain", data=b"fresh-draft")
+    stale_orphan = store.save_bytes(user, name="deleted.txt", mime_type="text/plain", data=b"stale-orphan")
+
+    # Reference kept_active and expired_active in an active conversation.
+    conv = history.create_conversation(user, "Test", "m1")
+    history.create_message_branch(
+        user,
+        conv["id"],
+        {
+            "id": "m1",
+            "role": "user",
+            "type": "text",
+            "content": "hello",
+            "parent": None,
+            "timestamp": int(now * 1000),
+            "extra": [
+                {"type": "chat_attachment", "attachment": {"id": "a1", "kind": "file", "fileId": kept_active["fileId"]}},
+                {"type": "chat_attachment", "attachment": {"id": "a2", "kind": "file", "fileId": expired_active["fileId"]}},
+            ],
+        },
+    )
+    referenced = history.list_referenced_attachment_ids()
+    assert referenced == {kept_active["fileId"], expired_active["fileId"]}
+
+    # Backdate expired_active (31 days), stale_orphan (25 hours), and create a stale .tmp upload.
+    def _set_created(fid: str, ts_s: float) -> None:
+        _, meta_path = store._paths(user, fid)
+        meta = store.get_meta(user, fid)
+        assert meta is not None
+        meta["createdAt"] = int(ts_s * 1000)
+        meta_path.write_text(__import__("json").dumps(meta), encoding="utf-8")
+
+    _set_created(expired_active["fileId"], now - 31 * 86400)
+    _set_created(stale_orphan["fileId"], now - 25 * 3600)
+    _set_created(fresh_orphan["fileId"], now - 2 * 3600)
+
+    stale_tmp = store._user_dir(user) / "attf_deadbeef.bin.tmp"
+    stale_tmp.write_bytes(b"aborted")
+    os.utime(stale_tmp, (now - 7200, now - 7200))
+
+    stats = store.prune(referenced_ids=referenced, ttl_days=30, now_s=now)
+    assert stats["deletedExpired"] == 1
+    assert stats["deletedOrphans"] == 1
+    assert stats["deletedTmp"] == 1
+    assert stats["freedBytes"] > 0
+
+    assert store.get_meta(user, kept_active["fileId"]) is not None
+    assert store.get_meta(user, fresh_orphan["fileId"]) is not None
+    assert store.get_meta(user, expired_active["fileId"]) is None
+    assert store.get_meta(user, stale_orphan["fileId"]) is None
+    assert not stale_tmp.exists()
+
+    # Deleting the conversation stops referencing kept_active so it gets reclaimed after grace.
+    history.delete_conversation(user, conv["id"])
+    assert history.list_referenced_attachment_ids() == set()
+    stats2 = store.prune(referenced_ids=set(), ttl_days=30, now_s=now + 25 * 3600)
+    assert stats2["deletedOrphans"] == 2
+    assert store.get_meta(user, kept_active["fileId"]) is None
+    assert not (tmp_path / "attachments" / user).exists()
+
+
+def test_upload_enforces_size_limit_free_disk_space_and_returns_retention(monkeypatch, tmp_path: Path):
+    from collections import namedtuple
+    from grimoire import attachments as att_mod
+    from grimoire.routes import attachments as att_routes
+
+    test_store = AttachmentStore(tmp_path / "guard_attachments")
+    monkeypatch.setattr(att_routes, "attachment_store", test_store)
+    monkeypatch.setattr(att_routes, "require_api", lambda req: ("sub_a", "user_guard_12345678"))
+    monkeypatch.setenv("GRIMOIRE_ATTACHMENT_MAX_BYTES", "1024")
+    monkeypatch.setenv("GRIMOIRE_ATTACHMENT_TTL_DAYS", "30")
+
+    client = TestClient(app)
+
+    # Under size limit -> 201 with retentionDays & expiresAt
+    ok = client.post(
+        "/history/attachments",
+        content=b"hello world",
+        headers={"Content-Type": "text/plain", "X-Filename": "ok.txt"},
+    )
+    assert ok.status_code == 201
+    body = ok.json()
+    assert body["retentionDays"] == 30
+    assert body["expiresAt"] > body["createdAt"]
+
+    # Over size limit -> 413 Payload Too Large
+    too_big = client.post(
+        "/history/attachments",
+        content=b"x" * 2048,
+        headers={"Content-Type": "text/plain", "X-Filename": "big.txt"},
+    )
+    assert too_big.status_code == 413
+
+    # Insufficient free disk space -> 507 Insufficient Storage
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(att_mod.shutil, "disk_usage", lambda _p: Usage(10**9, 10**9 - 1000, 1000))
+    no_space = client.post(
+        "/history/attachments",
+        content=b"hello",
+        headers={"Content-Type": "text/plain", "X-Filename": "nospace.txt"},
+    )
+    assert no_space.status_code == 507
+    assert "free disk space" in no_space.json()["detail"].lower()

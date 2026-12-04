@@ -847,6 +847,33 @@ class HistoryStore:
             )
         return self.get_conversation_tree(user_hash, new_conv_id)
 
+    def list_referenced_attachment_ids(self) -> set[str]:
+        """Return every attachment fileId (`attf_*`) referenced in stored message metadata."""
+        referenced: set[str] = set()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT extra_json FROM messages WHERE extra_json LIKE '%attf_%'"
+            ).fetchall()
+        for row in rows:
+            raw = row["extra_json"]
+            if not isinstance(raw, str):
+                continue
+            try:
+                items = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if not isinstance(item, dict) or item.get("type") != "chat_attachment":
+                    continue
+                att = item.get("attachment")
+                if isinstance(att, dict):
+                    fid = att.get("fileId")
+                    if isinstance(fid, str) and fid.startswith("attf_"):
+                        referenced.add(fid)
+        return referenced
+
     def import_conversations_tree(self, user_hash, payload):
         """Bulk import in the webui's exported shape: [{conv, messages}, ...]."""
         imported = 0

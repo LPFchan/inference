@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import errno
 import hashlib
 import html.parser
 import io
@@ -25,8 +27,66 @@ DEFAULT_ATTACHMENTS_DIR = os.environ.get("GRIMOIRE_ATTACHMENTS_DIR", "/var/lib/g
 FALLBACK_ATTACHMENTS_DIR = os.path.expanduser("~/.local/share/grimoire/attachments")
 
 MAX_ATTACHMENT_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MiB
+DEFAULT_MIN_FREE_DISK_BYTES = 512 * 1024 * 1024  # 512 MiB reserve on state mount
 INLINE_ATTACHMENT_MAX_CHARS = 32_768
 MAX_XML_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+
+DEFAULT_ATTACHMENT_TTL_DAYS = 30.0
+ATTACHMENT_ORPHAN_GRACE_SECONDS = 24 * 3600
+ATTACHMENT_TMP_STALE_SECONDS = 3600
+ATTACHMENT_GC_INITIAL_DELAY_SECONDS = 30.0
+ATTACHMENT_GC_INTERVAL_SECONDS = 6 * 3600
+_DISK_CHECK_STRIDE_BYTES = 4 * 1024 * 1024
+
+
+class AttachmentStorageError(ValueError):
+    """Raised when an attachment upload violates size or disk-space limits."""
+
+    def __init__(self, message: str, *, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _format_size_limit(limit_bytes: int) -> str:
+    if limit_bytes >= 1024 * 1024 and limit_bytes % (1024 * 1024) == 0:
+        return f"{limit_bytes // (1024 * 1024)} MB"
+    if limit_bytes >= 1024 * 1024:
+        return f"{limit_bytes / (1024 * 1024):.1f} MB"
+    return f"{limit_bytes} bytes"
+
+
+def configured_max_upload_bytes() -> int:
+    raw = os.environ.get("GRIMOIRE_ATTACHMENT_MAX_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return MAX_ATTACHMENT_UPLOAD_BYTES
+
+
+def configured_min_free_disk_bytes() -> int:
+    raw = os.environ.get("GRIMOIRE_ATTACHMENT_MIN_FREE_BYTES", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_MIN_FREE_DISK_BYTES
+
+
+def configured_ttl_days() -> float:
+    raw = os.environ.get("GRIMOIRE_ATTACHMENT_TTL_DAYS", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_ATTACHMENT_TTL_DAYS
 
 ATTACHMENT_READ_TOOL_NAME = "attachment_read"
 ATTACHMENT_READ_DEFAULT_LIMIT = 20_000
@@ -637,6 +697,34 @@ class AttachmentStore:
         d = self._user_dir(user_hash)
         return d / f"{file_id}.bin", d / f"{file_id}.json"
 
+    def check_space_for(self, user_dir: Path, required_bytes: int) -> None:
+        min_free = configured_min_free_disk_bytes()
+        try:
+            free = shutil.disk_usage(user_dir).free
+        except OSError:
+            return
+        if required_bytes > free or (free - required_bytes) < min_free:
+            free_mib = free / (1024 * 1024)
+            raise AttachmentStorageError(
+                f"Not enough free disk space to store attachment ({free_mib:.0f} MiB free).",
+                status_code=507,
+            )
+
+    def _build_meta(self, file_id: str, name: str, mime_type: str, size_bytes: int) -> dict[str, Any]:
+        created_at = int(time.time() * 1000)
+        ttl_days = configured_ttl_days()
+        meta: dict[str, Any] = {
+            "fileId": file_id,
+            "name": sanitize_filename(name),
+            "mimeType": (mime_type or "application/octet-stream").strip() or "application/octet-stream",
+            "sizeBytes": size_bytes,
+            "createdAt": created_at,
+        }
+        if ttl_days > 0:
+            meta["retentionDays"] = int(ttl_days) if ttl_days.is_integer() else ttl_days
+            meta["expiresAt"] = created_at + int(ttl_days * 86400 * 1000)
+        return meta
+
     def save_bytes(
         self,
         user_hash: str,
@@ -645,19 +733,16 @@ class AttachmentStore:
         mime_type: str,
         data: bytes,
     ) -> dict[str, Any]:
-        if len(data) > MAX_ATTACHMENT_UPLOAD_BYTES:
-            raise ValueError(f"Attachment exceeds maximum size of {MAX_ATTACHMENT_UPLOAD_BYTES // (1024 * 1024)} MB")
+        max_bytes = configured_max_upload_bytes()
+        if len(data) > max_bytes:
+            raise AttachmentStorageError(
+                f"Attachment exceeds maximum size of {_format_size_limit(max_bytes)}",
+                status_code=413,
+            )
         file_id = f"attf_{uuid.uuid4().hex}"
         bin_path, meta_path = self._paths(user_hash, file_id)
-        safe_name = sanitize_filename(name)
-        safe_mime = (mime_type or "application/octet-stream").strip() or "application/octet-stream"
-        meta = {
-            "fileId": file_id,
-            "name": safe_name,
-            "mimeType": safe_mime,
-            "sizeBytes": len(data),
-            "createdAt": int(time.time() * 1000),
-        }
+        self.check_space_for(bin_path.parent, len(data))
+        meta = self._build_meta(file_id, name, mime_type, len(data))
         tmp_bin = bin_path.with_suffix(".bin.tmp")
         tmp_meta = meta_path.with_suffix(".json.tmp")
         try:
@@ -665,6 +750,15 @@ class AttachmentStore:
             tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
             os.replace(tmp_bin, bin_path)
             os.replace(tmp_meta, meta_path)
+        except OSError as exc:
+            tmp_bin.unlink(missing_ok=True)
+            tmp_meta.unlink(missing_ok=True)
+            if exc.errno == errno.ENOSPC:
+                raise AttachmentStorageError(
+                    "Not enough free disk space to store attachment.",
+                    status_code=507,
+                ) from exc
+            raise
         except Exception:
             tmp_bin.unlink(missing_ok=True)
             tmp_meta.unlink(missing_ok=True)
@@ -678,36 +772,51 @@ class AttachmentStore:
         name: str,
         mime_type: str,
         chunks: AsyncIterator[bytes],
+        expected_bytes: int | None = None,
     ) -> dict[str, Any]:
+        max_bytes = configured_max_upload_bytes()
+        if expected_bytes is not None and expected_bytes > max_bytes:
+            raise AttachmentStorageError(
+                f"Attachment exceeds maximum size of {_format_size_limit(max_bytes)}",
+                status_code=413,
+            )
         file_id = f"attf_{uuid.uuid4().hex}"
         bin_path, meta_path = self._paths(user_hash, file_id)
-        safe_name = sanitize_filename(name)
-        safe_mime = (mime_type or "application/octet-stream").strip() or "application/octet-stream"
+        self.check_space_for(bin_path.parent, max(0, expected_bytes or 0))
         tmp_bin = bin_path.with_suffix(".bin.tmp")
         tmp_meta = meta_path.with_suffix(".json.tmp")
         total = 0
+        next_disk_check = _DISK_CHECK_STRIDE_BYTES
         try:
             with tmp_bin.open("wb") as fh:
                 async for chunk in chunks:
                     if not chunk:
                         continue
                     total += len(chunk)
-                    if total > MAX_ATTACHMENT_UPLOAD_BYTES:
-                        raise ValueError(
-                            f"Attachment exceeds maximum size of {MAX_ATTACHMENT_UPLOAD_BYTES // (1024 * 1024)} MB"
+                    if total > max_bytes:
+                        raise AttachmentStorageError(
+                            f"Attachment exceeds maximum size of {_format_size_limit(max_bytes)}",
+                            status_code=413,
                         )
+                    if total >= next_disk_check:
+                        self.check_space_for(bin_path.parent, 0)
+                        next_disk_check = total + _DISK_CHECK_STRIDE_BYTES
                     fh.write(chunk)
-            meta = {
-                "fileId": file_id,
-                "name": safe_name,
-                "mimeType": safe_mime,
-                "sizeBytes": total,
-                "createdAt": int(time.time() * 1000),
-            }
+            self.check_space_for(bin_path.parent, 0)
+            meta = self._build_meta(file_id, name, mime_type, total)
             tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
             os.replace(tmp_bin, bin_path)
             os.replace(tmp_meta, meta_path)
             return meta
+        except OSError as exc:
+            tmp_bin.unlink(missing_ok=True)
+            tmp_meta.unlink(missing_ok=True)
+            if exc.errno == errno.ENOSPC:
+                raise AttachmentStorageError(
+                    "Not enough free disk space to store attachment.",
+                    status_code=507,
+                ) from exc
+            raise
         except Exception:
             tmp_bin.unlink(missing_ok=True)
             tmp_meta.unlink(missing_ok=True)
@@ -753,8 +862,163 @@ class AttachmentStore:
         bin_path, meta = found
         return meta, bin_path.read_bytes()
 
+    def _existing_base_dir(self) -> Path | None:
+        if self._resolved_dir is not None:
+            return self._resolved_dir if self._resolved_dir.is_dir() else None
+        if self._explicit_dir is not None:
+            return self._explicit_dir if self._explicit_dir.is_dir() else None
+        for candidate in (Path(DEFAULT_ATTACHMENTS_DIR), Path(FALLBACK_ATTACHMENTS_DIR)):
+            if candidate.is_dir():
+                return candidate
+        return None
+
+    def prune(
+        self,
+        *,
+        referenced_ids: set[str] | None = None,
+        ttl_days: float | None = None,
+        orphan_grace_seconds: float = ATTACHMENT_ORPHAN_GRACE_SECONDS,
+        now_s: float | None = None,
+    ) -> dict[str, int]:
+        """Reclaim expired attachments (TTL), unreferenced orphans, and stale temp uploads."""
+        stats = {
+            "deletedExpired": 0,
+            "deletedOrphans": 0,
+            "deletedTmp": 0,
+            "freedBytes": 0,
+        }
+        root = self._existing_base_dir()
+        if root is None:
+            return stats
+
+        now = time.time() if now_s is None else float(now_s)
+        if ttl_days is None:
+            ttl_days = configured_ttl_days()
+        ttl_seconds = max(0.0, float(ttl_days)) * 86400.0
+
+        def _unlink_with_size(p: Path) -> int:
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            try:
+                p.unlink(missing_ok=True)
+                return size
+            except OSError:
+                return 0
+
+        try:
+            user_dirs = [entry for entry in root.iterdir() if entry.is_dir()]
+        except OSError:
+            return stats
+
+        for user_dir in user_dirs:
+            file_ids: set[str] = set()
+            try:
+                entries = list(user_dir.iterdir())
+            except OSError:
+                continue
+
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                name = entry.name
+                if name.endswith(".tmp"):
+                    try:
+                        age = max(0.0, now - entry.stat().st_mtime)
+                    except OSError:
+                        continue
+                    if age >= ATTACHMENT_TMP_STALE_SECONDS:
+                        stats["freedBytes"] += _unlink_with_size(entry)
+                        stats["deletedTmp"] += 1
+                    continue
+                if name.endswith(".bin") or name.endswith(".json"):
+                    stem = name.rsplit(".", 1)[0]
+                    if _validate_file_id(stem):
+                        file_ids.add(stem)
+
+            for file_id in file_ids:
+                bin_path = user_dir / f"{file_id}.bin"
+                meta_path = user_dir / f"{file_id}.json"
+                has_bin = bin_path.is_file()
+                has_meta = meta_path.is_file()
+
+                created_s: float | None = None
+                if has_meta:
+                    try:
+                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                        raw_created = meta.get("createdAt")
+                        if isinstance(raw_created, (int, float)) and not isinstance(raw_created, bool):
+                            created_s = float(raw_created) / 1000.0
+                    except Exception:
+                        created_s = None
+                if created_s is None:
+                    ref_path = bin_path if has_bin else meta_path
+                    try:
+                        created_s = ref_path.stat().st_mtime
+                    except OSError:
+                        continue
+
+                age_s = max(0.0, now - created_s)
+                if not (has_bin and has_meta):
+                    if age_s >= ATTACHMENT_TMP_STALE_SECONDS:
+                        stats["freedBytes"] += _unlink_with_size(bin_path) + _unlink_with_size(meta_path)
+                        stats["deletedOrphans"] += 1
+                    continue
+
+                if ttl_seconds > 0.0 and age_s >= ttl_seconds:
+                    stats["freedBytes"] += _unlink_with_size(bin_path) + _unlink_with_size(meta_path)
+                    stats["deletedExpired"] += 1
+                elif (
+                    referenced_ids is not None
+                    and file_id not in referenced_ids
+                    and age_s >= orphan_grace_seconds
+                ):
+                    stats["freedBytes"] += _unlink_with_size(bin_path) + _unlink_with_size(meta_path)
+                    stats["deletedOrphans"] += 1
+
+            try:
+                if not any(user_dir.iterdir()):
+                    user_dir.rmdir()
+            except OSError:
+                pass
+
+        total_deleted = stats["deletedExpired"] + stats["deletedOrphans"] + stats["deletedTmp"]
+        if total_deleted > 0:
+            logger.info(
+                "Pruned %d attachment(s) (%d expired, %d orphan, %d stale tmp; freed %.2f MiB)",
+                total_deleted,
+                stats["deletedExpired"],
+                stats["deletedOrphans"],
+                stats["deletedTmp"],
+                stats["freedBytes"] / (1024 * 1024),
+            )
+        return stats
+
 
 attachment_store = AttachmentStore()
+
+
+async def attachment_gc_loop() -> None:
+    """Periodically prune expired (30-day TTL) and orphaned (>24h unreferenced) attachments."""
+    from grimoire.entrypoint import history_store
+
+    await asyncio.sleep(ATTACHMENT_GC_INITIAL_DELAY_SECONDS)
+    while True:
+        try:
+            referenced_ids: set[str] | None = None
+            try:
+                referenced_ids = await asyncio.to_thread(
+                    history_store.list_referenced_attachment_ids
+                )
+            except Exception as exc:
+                logger.warning("Failed listing referenced attachments; skipping orphan sweep: %s", exc)
+            await asyncio.to_thread(attachment_store.prune, referenced_ids=referenced_ids)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Attachment GC sweep failed: %s", exc)
+        await asyncio.sleep(ATTACHMENT_GC_INTERVAL_SECONDS)
 
 
 @dataclass
