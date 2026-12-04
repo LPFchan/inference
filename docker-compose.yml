@@ -30,7 +30,6 @@ services:
       # FIXME: restore when atomic/llama-server binary is available
       #- /home/yeowool/inference/atomic/llama-server:/opt/grimoire-llama-cpp/bin/llama-server:ro
       - /home/yeowool/inference/atomic:/opt/atomic:ro
-      - /sys/devices/virtual/powercap:/host-powercap:ro
       - type: tmpfs
         target: /dev/shm/grimoire-snapshots
         tmpfs:
@@ -42,13 +41,8 @@ services:
           mode: 1777
     environment:
       - GRIMOIRE_API_KEY=${GRIMOIRE_API_KEY}
-      # Browser origins allowed to call /stats cross-site (dash.lost.plus).
-      - GRIMOIRE_CORS_ORIGINS=${GRIMOIRE_CORS_ORIGINS:-}
       # Key for hosted remotes (registry `remote-api-key-env`).
       - OPENCODE_GO_API_KEY=${OPENCODE_GO_API_KEY:-}
-      # Prunes raw 5s samples only; the per-minute rollup is never pruned, so
-      # lifetime graphs survive. 0 keeps everything.
-      - GRIMOIRE_TELEMETRY_RETENTION_DAYS=${GRIMOIRE_TELEMETRY_RETENTION_DAYS:-0}
       - TURBO_AUTO_ASYMMETRIC=0
       - STRUCTURED_COT=0
       - STRUCTURED_TOOL=0
@@ -62,28 +56,6 @@ services:
     # x86 grimoire box and Jetson Thor (mangchi). The Jetson container toolkit
     # does not support `--gpus` / deploy device reservations, so we rely on the
     # runtime alone. See DEC-20260908-001.
-
-  # The dashboard, lifted out of the chat webui into its own site. Static files
-  # only — it reads everything from the gateway's /stats endpoints in the
-  # browser, so it holds no state and can restart freely. See dash/README.md.
-  dash:
-    build:
-      context: ./dash
-    image: grimoire-dash:local
-    container_name: grimoire-dash
-    restart: unless-stopped
-    mem_limit: 128m
-    ports:
-      - "9002:80"
-    environment:
-      # nginx attaches this to /stats on the way through, so the browser never
-      # holds a credential and there is no sign-in step. It also means anyone
-      # who can reach this site can read the figures — whatever guards the site
-      # is what guards the data.
-      - GRIMOIRE_API_KEY=${GRIMOIRE_API_KEY}
-      - GRIMOIRE_GATEWAY_URL=http://grimoire:9001
-    depends_on:
-      - grimoire
 
   # Dedicated Inkling-2-Mini engine (alesha-pro/maya-inkling-mini) pinned to GPU 1.
   # Kept behind a compose profile while qwen4-llama owns GPU 1.

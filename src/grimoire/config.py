@@ -71,18 +71,6 @@ def is_first_party_mcp_target(parsed_url) -> bool:
     return path == "/mcp" or path.startswith("/mcp/")
 
 
-def _env_origins(name):
-    """Parse a comma-separated browser-origin allowlist into a clean list."""
-    raw = os.environ.get(name, "")
-    return [origin.strip().rstrip("/") for origin in raw.split(",") if origin.strip()]
-
-
-# Browser origins permitted to call the gateway from a different site, e.g.
-# https://dash.lost.plus for the standalone dashboard. Empty (the default) means
-# same-origin only, so the chat webui is unaffected. Never set this to "*": the
-# gateway serves per-key usage and cost data. See DEC-20260830-001.
-CORS_ORIGINS = _env_origins("GRIMOIRE_CORS_ORIGINS")
-
 # Tuning
 DEFAULT_STARTUP_TIMEOUT = _env_int("GRIMOIRE_STARTUP_TIMEOUT", 600)
 DEFAULT_REMOTE_STOP_TIMEOUT = _env_int("GRIMOIRE_REMOTE_STOP_TIMEOUT", 65)
@@ -126,18 +114,6 @@ MODEL_STATUS_UNLOADED = "unloaded"
 MODEL_STATUS_LOADING = "loading"
 MODEL_STATUS_LOADED = "loaded"
 MODEL_STATUS_FAILED = "failed"
-
-# Dashboard
-DASHBOARD_WINDOWS_S = {
-    "5m": 5 * 60,
-    "15m": 15 * 60,
-    "1h": 60 * 60,
-    "6h": 6 * 60 * 60,
-    "24h": 24 * 60 * 60,
-    "7d": 7 * 24 * 60 * 60,
-    "30d": 30 * 24 * 60 * 60,
-}
-DASHBOARD_BINS = 60
 
 # Speculative decoding modes the launcher actually implements. Anything else is
 # rejected rather than quietly ignored: model_manager only emits --spec-type for

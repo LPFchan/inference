@@ -24,7 +24,6 @@ from pathlib import Path
 import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 
 from grimoire import config
@@ -50,22 +49,6 @@ ANTHROPIC_PING = b'event: ping\ndata: {"type": "ping"}\n\n'
 SSE_COMMENT_PING = b": ping\n\n"
 
 app = FastAPI(title="Grimoire Proxy", version="0.1.0")
-
-# The proxy workers own the public port, so cross-origin permission belongs here
-# rather than on the manager app. Only the read-only stats verbs the standalone
-# dashboard needs are opened up. Credentials stay off: dash.lost.plus
-# authenticates with a bearer token, never the gw_session cookie, so the browser
-# must not be told to attach cookies to these requests.
-if config.CORS_ORIGINS:
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=config.CORS_ORIGINS,
-        allow_credentials=False,
-        allow_methods=["GET", "PUT", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-API-Key"],
-        max_age=86400,
-    )
-    logger.info("CORS enabled for origins: %s", ", ".join(config.CORS_ORIGINS))
 
 _routes = RouteTableReader()
 _rr: dict[str, int] = {}
@@ -505,7 +488,7 @@ async def auth_token_delete(request: Request, token_id: str):
     )
 
 
-# Catch-all for non-/v1 routes (props, models management UI, dashboard, ...) ->
+# Catch-all for non-/v1 routes (props, models management UI, stats, ...) ->
 # manager. Registered last so /v1 and /health take precedence.
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
 async def proxy_rest(request: Request, path: str):

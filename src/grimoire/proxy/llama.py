@@ -144,12 +144,6 @@ def _apply_model_logit_bias(payload, model_cfg):
     return payload
 
 
-def _telemetry_gpu_index(active):
-    """Return a physical GPU only when one card owns all reported throughput."""
-    gpus = getattr(active, "gpus", [] if active.gpu is None else [active.gpu])
-    return active.gpu if len(gpus) == 1 else None
-
-
 def _normalize_response_payload(data, model_name, seen_tool_call_ids=None):
     """Rewrite echoed backend model ids and normalize vLLM response fields in place.
 
@@ -451,7 +445,6 @@ async def _forward_chat(
                 requested_name,
                 model_cfg,
                 payload,
-                gpu_index=_telemetry_gpu_index(active),
                 record_history=upstream.status_code < 400,
                 record_usage=record_usage,
             )
