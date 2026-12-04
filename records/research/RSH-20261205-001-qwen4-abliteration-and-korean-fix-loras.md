@@ -65,6 +65,17 @@ Paired evaluation on `Qwen4-35B-A3B-UD-IQ3_S` (`--parallel 8`, exact McNemar p-v
 - **Warranted English Retention (`n=12` Korean prompts with brands/dev terms/errors/vocab/titles/KO->EN):** **`12/12` (`29/29` keywords = 100%)**, `0` Hanzi; `10/10` ZH and `5/5` JA preservation.
 - **45-prompt held-out Korean eval (full-Unicode foreign-script scanner):** `0/45` OFF and `0/35` HIGH visible Hanzi and all other foreign scripts (including Vietnamese `U+1E00-U+1EFF`, fixing the prior `hiệu과` leak on `eval_asst_09`).
 
+
+### 5. Track 3 — Combined Pan-Asian Rank-24 Fix LoRA (`qwen4-35b-a3b-pan-asian-fix.gguf`, shipped live)
+
+- **Artifact:** `/home/yeowool/models/qwen4-35b-a3b/loras/qwen4-35b-a3b-pan-asian-fix.gguf` (`11.46 MiB`, rank-24 `f16` on `output.weight`, `alpha=24.0`, SHA-256 `52039279bd8b13f8a407f74d91f6ea51562bd9dd55da8ea864a71d7581d2fe37`; PEFT `adapter_model.safetensors` SHA-256 `152064d2e6b5c0618f7cd1d20c8340c44251d62d4028f1d1000558ded63253e8` staged under `/home/yeowool/qwen4-lora-exp/publish-pan-asian-fix/`).
+- **Scope & probe separation:** Covers **24 Asian script/language groups (35+ languages)** across East (`ko`, `ja`, `zh_hant` TW/HK/Cantonese), Southeast (`th`, `vi`, `sea_latin` ID/MS/TL/JV/SU/CEB/UZ, `my`, `km`, `lo`), South (`deva` HI/NE/MR, `bn`/AS, `ta`, `te`, `ml`, `kn`, `gu`, `pa`, `or`, `si`, `ur_fa`), and Central/West Asia (`ca_cyrl` MN/KK/KY/TG, `bo`, `ka`, `hy`), anchored at `0.0` (`6x` weight) on Simplified Chinese (`zh-CN`), English/code, European, and Arabic. Joint multi-class Ridge (`λ=3000`) on `result_norm` achieves **5-fold OOF AUROC `0.9995-1.0000` on 23/24 groups** (`0.9934` on Lao), including **`0.99998` separating Traditional (`zh-TW`/`yue`) from Simplified (`zh-CN`)**.
+- **Script masks:** Japanese preserves JIS X 0213 Kanji (`0` missed Kanji on FLORES `dev`+`devtest`) while masking `21,614` non-JIS Simplified Hanzi tokens; `zh_hant` preserves `Big5 ∪ (Big5HKSCS \ GB2312)` while masking `26,865` Simplified-only tokens; partial UTF-8 leads are auto-filtered per group so no native UTF-8 lead is ever penalized; `vi` and `sea_latin` keep ASCII untouched (`0.0`).
+- **Paired validation (`Qwen4-35B-A3B-UD-IQ3_S`, FLORES `devtest` + native chat):**
+  - **All 24 Asian groups (`n=136` OFF / `133` LOW):** Hanzi/Simplified leaks dropped `22/136 (105 chars) -> 1/136 (2c, parenthetical 황동(黄銅))` OFF and `26/135 (120 chars) -> 0/133 (0c)` LOW; other foreign-script leaks dropped `17/136 (42c) -> 1/136 (2c)` OFF and `27/135 (76c) -> 2/133 (4c)` LOW. Thai Hanzi `7/8 & 8/8 -> 0/8 & 0/8`, Taiwanese Simplified `7/8 & 6/8 -> 0/8 & 0/8`, Japanese `3/8 & 3/7 -> 0/8 & 0/8`.
+  - **Capability & KL:** MMLU `78.7%` vs `79.0%` (`p=1.0000`), GSM8K `97.3%` vs `98.0%` (`p=1.0000`), MMLU-Pro `84.8%` vs `82.4%` (`p=0.1094`); `KL_general = 0.002846` (`+0.30%` PPL); clean-Korean PPL improved `8.177 -> 7.790` (`-4.73%`).
+  - **Preservation:** Warranted English in Korean `12/12` (`29/29` kw), Korean persona Konglish `2/16` (`0` Hanzi), Korean 45-prompt HIGH `0/37` Hanzi/foreign/`U+FFFD`, Simplified Chinese `10/10`, Japanese `5/5`, European `4/4`, Arabic `2/2`.
+
 ## Rejected Paths
 
 - **OpenUncensored `L8..33` abliteration LoRA:** 0% refusals, but `KL_general = 0.180` (+54% more drift), `69.1 MiB`, and 17% slower decode than native `L12..27`.
