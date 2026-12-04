@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
@@ -98,7 +99,7 @@ async def get_memory_recall(request: Request):
     _, user_hash = require_api(request)
     pattern = request.query_params.get("q") or request.query_params.get("pattern") or ""
     try:
-        return optmem_store.recall(user_hash, pattern)
+        return await asyncio.to_thread(optmem_store.recall, user_hash, pattern)
     except OptMemError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

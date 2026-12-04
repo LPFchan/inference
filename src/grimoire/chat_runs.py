@@ -3173,16 +3173,22 @@ class ChatRunManager:
                         model_output = f"Error: {args_parse_error}"
                     else:
                         try:
-                            model_output = execute_memory_tool(
+                            model_output = await asyncio.to_thread(
+                                execute_memory_tool,
                                 optmem_store,
                                 run.user_hash,
                                 fn_name,
                                 parsed_args,
                                 local_date=run.local_date,
-                                schedule_nap_cb=lambda uh: optmem_nap_coordinator.schedule_nap(
-                                    uh, preferred_model=run.model
-                                ),
+                                schedule_nap_cb=None,
                             )
+                            if (
+                                fn_name in ("memory_note", "memory_forget")
+                                and optmem_store.pending_count(run.user_hash) > 0
+                            ):
+                                optmem_nap_coordinator.schedule_nap(
+                                    run.user_hash, preferred_model=run.model
+                                )
                             record["status"] = "completed"
                             record["output"] = model_output
                             record["finishedAt"] = _now_ms()

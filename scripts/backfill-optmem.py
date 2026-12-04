@@ -219,7 +219,7 @@ def _call_llm(
         payload["messages"].append({"role": "assistant", "content": ""})
         payload["add_generation_prompt"] = False
         payload["continue_final_message"] = True
-        payload["max_tokens"] = min(max_tokens, 192)
+        payload["max_tokens"] = max_tokens
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -245,7 +245,6 @@ def _call_llm(
             if (
                 (not isinstance(content, str) or not content.strip())
                 and payload.get("continue_final_message")
-                and choice.get("finish_reason") != "length"
                 and isinstance(reasoning, str)
                 and reasoning.strip()
             ):
@@ -416,9 +415,16 @@ def main() -> int:
                         api_key,
                         args.model,
                         prompt,
-                        fast_no_think=False,
-                        max_tokens=1536,
+                        fast_no_think=True,
+                        max_tokens=512,
                     )
+                    if raw is None:
+                        print(
+                            f"  [{idx}/{len(convs)}] {conv_date} {conv['title'][:45]!r} -> [ERROR] extraction failed; leaving uncheckpointed for retry",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        continue
                     notes = _parse_extracted_lines(raw)
                     user_ckpt[cid] = notes
                     _save_ckpt()

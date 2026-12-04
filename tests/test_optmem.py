@@ -86,6 +86,22 @@ def test_store_binary_layout_and_utf8(tmp_path):
     assert store.pending_count(u) == 1
 
 
+def test_recall_bounds_catastrophic_backtracking(tmp_path):
+    import time
+
+    store = OptMemStore(str(tmp_path))
+    u = _u("redos")
+    store.note(u, "a" * 80 + "!", date_str="2026-05-12")
+    for pat in (r"(a+)+$", r"(a|aa)+$"):
+        t0 = time.monotonic()
+        try:
+            res = store.recall(u, pat, timeout_s=0.1)
+            assert res["totalHits"] == 0
+        except OptMemError as exc:
+            assert "timed out" in str(exc).lower()
+        assert time.monotonic() - t0 < 0.5
+
+
 def test_store_validation_and_crash_repair(tmp_path):
     store = OptMemStore(str(tmp_path))
     u = _u("bob")

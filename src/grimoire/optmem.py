@@ -13,9 +13,15 @@ import fcntl
 import logging
 import os
 import re
+import time
 from collections import deque
 from threading import RLock
 from typing import Any, Iterator
+
+try:
+    import regex as _regex_mod
+except ImportError:
+    _regex_mod = None
 
 import httpx
 
@@ -72,6 +78,9 @@ _NAP_LOOP_INTERVAL_S = int(os.environ.get("GRIMOIRE_OPTMEM_NAP_INTERVAL_S", "300
 _NAP_LOOP_INITIAL_DELAY_S = int(os.environ.get("GRIMOIRE_OPTMEM_NAP_INITIAL_DELAY_S", "45"))
 _NAP_MAX_BLOCKS_PER_PASS = int(os.environ.get("GRIMOIRE_OPTMEM_NAP_MAX_BLOCKS", "64"))
 _NAP_STEP_PAUSE_S = 0.15
+_MAX_RECALL_PATTERN_CHARS = 512
+_RECALL_TIMEOUT_S = 1.0
+_RECALL_PER_LINE_TIMEOUT_S = 0.05
 
 
 class OptMemError(ValueError):
@@ -684,25 +693,46 @@ class OptMemStore:
             "pendingCompressions": self.pending_count(user_hash),
         }
 
-    def recall(self, user_hash: str, pattern: str) -> dict[str, Any]:
-        """Search every memory in LOG.txt with a case-insensitive regex."""
+    def recall(self, user_hash: str, pattern: str, *, timeout_s: float = _RECALL_TIMEOUT_S) -> dict[str, Any]:
+        """Search every memory in LOG.txt with a bounded-time case-insensitive regex."""
         if not isinstance(pattern, str) or not pattern.strip():
             raise OptMemError("Provide a regex pattern to search.")
-        try:
-            pat = re.compile(pattern, re.I)
-        except re.error as exc:
-            raise OptMemError(f"Bad regex: {exc}") from exc
+        if len(pattern) > _MAX_RECALL_PATTERN_CHARS:
+            raise OptMemError(
+                f"Regex too long ({len(pattern)} chars, limit {_MAX_RECALL_PATTERN_CHARS})."
+            )
+        if _regex_mod is not None:
+            try:
+                pat = _regex_mod.compile(pattern, _regex_mod.I)
+            except _regex_mod.error as exc:
+                raise OptMemError(f"Bad regex: {exc}") from exc
+        else:
+            try:
+                pat = re.compile(pattern, re.I)
+            except re.error as exc:
+                raise OptMemError(f"Bad regex: {exc}") from exc
         d = self.user_dir(user_hash, create=False)
         if not os.path.isdir(d):
             return {"matches": [], "totalHits": 0, "truncated": False, "text": "No match."}
         cfg = self.get_config(user_hash)
         part_chars = cfg["PART_CHARS"]
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
         hits = 0
         out: deque[str] = deque()
         size = 0
         for entry in self._log_scan_dir(d):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise OptMemError("Search timed out; simplify or narrow the regex.")
             line = f"#{entry[0]} {entry[1]} {entry[2]}"
-            if not pat.search(line):
+            if _regex_mod is not None:
+                try:
+                    matched = pat.search(line, timeout=min(_RECALL_PER_LINE_TIMEOUT_S, remaining))
+                except TimeoutError as exc:
+                    raise OptMemError("Search timed out; simplify or narrow the regex.") from exc
+            else:
+                matched = pat.search(line)
+            if not matched:
                 continue
             hits += 1
             out.append(line)
