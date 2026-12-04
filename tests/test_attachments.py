@@ -137,6 +137,22 @@ def test_attachment_store_and_conversation_file_registry(tmp_path: Path):
     assert "1 matching line(s)" in search_out
     assert "L2: Line 2: The rain stopped." in search_out
 
+    # Oversized single-line file (> 40k chars) returns a bounded excerpt around the match
+    minified = ("a" * 25_000) + "target_token_here" + ("b" * 25_000)
+    min_meta = store.save_text("user_a_12345678", name="huge.json", mime_type="application/json", text=minified)
+    min_uri = reg.register_stored(
+        user_hash="user_a_12345678",
+        file_id=min_meta["fileId"],
+        name=min_meta["name"],
+        mime_type=min_meta["mimeType"],
+        size_bytes=min_meta["sizeBytes"],
+    )
+    min_search = reg.read_attachment({"uri": min_uri, "mode": "search", "query": "target_token_here", "limit": 500})
+    assert "1 matching line(s)" in min_search
+    assert "(no matches)" not in min_search
+    assert "target_token_here" in min_search
+    assert len(min_search) < 1000
+
 
 def test_build_completion_context_links_local_uploaded_and_legacy_oversized_files(tmp_path: Path):
     store = AttachmentStore(tmp_path / "attachments")
@@ -202,6 +218,41 @@ def test_build_completion_context_links_local_uploaded_and_legacy_oversized_file
     assert len(reg) == 2
     assert "hello report" in reg.read_attachment({"uri": "attachment://file_1"})
     assert "chars 0..100" in reg.read_attachment({"uri": "attachment://file_2", "limit": 100})
+
+
+def test_compaction_rebuild_preserves_uploaded_files_and_numbering(tmp_path: Path):
+    from grimoire.chat_runs import build_completion_messages_from_index
+
+    store = AttachmentStore(tmp_path / "attachments")
+    first = store.save_text("user_a_12345678", name="early.txt", mime_type="text/plain", text="early doc")
+    second = store.save_text("user_a_12345678", name="kept.txt", mime_type="text/plain", text="kept doc")
+    path = [
+        {
+            "id": "u1",
+            "role": "user",
+            "content": "older turn",
+            "attachments": [
+                {"id": "a1", "kind": "file", "name": "early.txt", "mimeType": "text/plain", "fileId": first["fileId"]},
+            ],
+        },
+        {"id": "a1", "role": "assistant", "content": "ok"},
+        {
+            "id": "u2",
+            "role": "user",
+            "content": "retained turn",
+            "attachments": [
+                {"id": "a2", "kind": "file", "name": "kept.txt", "mimeType": "text/plain", "fileId": second["fileId"]},
+            ],
+        },
+    ]
+    reg = ConversationFileRegistry(store=store)
+    rebuilt, _ = build_completion_messages_from_index(
+        path, 2, file_registry=reg, user_hash="user_a_12345678", has_local_tools=False
+    )
+    assert len(rebuilt) == 1
+    assert "attachment://file_2" in rebuilt[0]["content"]
+    assert "early doc" in reg.read_attachment({"uri": "attachment://file_1"})
+    assert "kept doc" in reg.read_attachment({"uri": "attachment://file_2"})
 
 
 def test_spill_oversized_attachments_preserves_legacy_kind(tmp_path: Path):

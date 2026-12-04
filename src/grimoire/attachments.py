@@ -901,17 +901,46 @@ class ConversationFileRegistry:
             total_matches = 0
             chars = 0
             for idx, line in enumerate(lines, start=1):
-                if needle in line.lower():
-                    total_matches += 1
-                    formatted = f"L{idx}: {line}"
-                    if chars + len(formatted) + 1 <= limit:
-                        matches.append(formatted)
-                        chars += len(formatted) + 1
+                match_pos = line.lower().find(needle)
+                if match_pos < 0:
+                    continue
+                total_matches += 1
+                prefix = f"L{idx}: "
+                remaining = limit - chars - (1 if matches else 0)
+                if remaining <= len(prefix) + 8:
+                    continue
+                max_body = remaining - len(prefix)
+                if len(line) <= max_body:
+                    body = line
+                else:
+                    # Center a bounded excerpt around the first match on oversized lines.
+                    excerpt_len = max(len(needle), min(max_body, max(400, len(needle) + 200)))
+                    half = max(0, (excerpt_len - len(needle)) // 2)
+                    start = max(0, match_pos - half)
+                    end = min(len(line), start + excerpt_len)
+                    if end - start < excerpt_len:
+                        start = max(0, end - excerpt_len)
+                    lead = "..." if start > 0 else ""
+                    trail = "..." if end < len(line) else ""
+                    avail = max(1, max_body - len(lead) - len(trail))
+                    if end - start > avail:
+                        end = min(len(line), start + avail)
+                        if match_pos + len(needle) > end:
+                            end = min(len(line), match_pos + len(needle))
+                            start = max(0, end - avail)
+                            lead = "..." if start > 0 else ""
+                            trail = "..." if end < len(line) else ""
+                            avail = max(1, max_body - len(lead) - len(trail))
+                            end = min(len(line), start + avail)
+                    body = f"{lead}{line[start:end]}{trail}"
+                formatted = f"{prefix}{body}"
+                matches.append(formatted)
+                chars += len(formatted) + (1 if len(matches) > 1 else 0)
             header = (
                 f"[{entry.uri} | name={entry.name!r} | {note} | "
                 f"search={query!r}: {total_matches} matching line(s)]"
             )
-            if not matches:
+            if total_matches == 0:
                 return f"{header}\n(no matches)"
             suffix = ""
             if len(matches) < total_matches:

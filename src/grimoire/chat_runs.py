@@ -2718,7 +2718,15 @@ class ChatRunManager:
         artifact_store = ConversationArtifactStore.from_path(path)
 
         active_node_tokens = [
-            estimate_messages_tokens(build_completion_messages_from_index([node], 0)[0])
+            estimate_messages_tokens(
+                build_completion_messages_from_index(
+                    [node],
+                    0,
+                    file_registry=ConversationFileRegistry(),
+                    user_hash=run.user_hash,
+                    has_local_tools=has_local_tools,
+                )[0]
+            )
             for node in path[compaction_start_idx:]
         ]
 
@@ -2739,7 +2747,11 @@ class ChatRunManager:
                 run.apply_delta({"compacting": True})
                 try:
                     older_msgs, _ = build_completion_messages_from_index(
-                        path[: split["cutoffIdx"] + 1], compaction_start_idx
+                        path[: split["cutoffIdx"] + 1],
+                        compaction_start_idx,
+                        file_registry=file_registry,
+                        user_hash=run.user_hash,
+                        has_local_tools=has_local_tools,
                     )
                     summary_text = await _run_compaction_summary(
                         run,
@@ -2755,7 +2767,11 @@ class ChatRunManager:
                             "createdAt": _now_ms(),
                         }
                         messages, image_registry = build_completion_messages_from_index(
-                            path, split["keptStartIdx"]
+                            path,
+                            split["keptStartIdx"],
+                            file_registry=file_registry,
+                            user_hash=run.user_hash,
+                            has_local_tools=has_local_tools,
                         )
                         active_compaction = info
                         persisted_compaction = info
@@ -2999,7 +3015,11 @@ class ChatRunManager:
                                 summary_text = FALLBACK_TRUNCATION_SUMMARY
                                 try:
                                     older_msgs, _ = build_completion_messages_from_index(
-                                        path[: split["cutoffIdx"] + 1], compaction_start_idx
+                                        path[: split["cutoffIdx"] + 1],
+                                        compaction_start_idx,
+                                        file_registry=file_registry,
+                                        user_hash=run.user_hash,
+                                        has_local_tools=has_local_tools,
                                     )
                                     generated = await _run_compaction_summary(
                                         run,
@@ -3023,7 +3043,11 @@ class ChatRunManager:
                                     "createdAt": _now_ms(),
                                 }
                                 messages, image_registry = build_completion_messages_from_index(
-                                    path, split["keptStartIdx"]
+                                    path,
+                                    split["keptStartIdx"],
+                                    file_registry=file_registry,
+                                    user_hash=run.user_hash,
+                                    has_local_tools=has_local_tools,
                                 )
                                 _apply_system_prompt(messages, base_system_prompt, info)
                                 active_compaction = info
