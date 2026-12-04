@@ -2,18 +2,17 @@
 set -euo pipefail
 
 MODEL_PATH="${QWEN4_MODEL_PATH:-/models/qwen4-35b-a3b/UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf}"
-MMPROJ_PATH="${QWEN4_MMPROJ_PATH:-/models/qwen4-35b-a3b/mmproj-BF16.gguf}"
+MMPROJ_PATH="${QWEN4_MMPROJ_PATH:-/models/qwen4-35b-a3b/mmproj-Q8_0.gguf}"
 ALIAS="${QWEN4_ALIAS:-qwen4-35b-a3b}"
 PORT="${QWEN4_PORT:-18001}"
-CTX_SIZE="${QWEN4_CTX_SIZE:-327680}"
+CTX_SIZE="${QWEN4_CTX_SIZE:-409600}"
 UBATCH_SIZE="${QWEN4_UBATCH_SIZE:-512}"
 BATCH_SIZE="${QWEN4_BATCH_SIZE:-2048}"
 KV_K="${QWEN4_KV_K:-q4_0}"
 KV_V="${QWEN4_KV_V:-q4_0}"
-# Keep MTP draft KV in f16: quantized draft indexer K triggers an extra ~808 MiB
-# dequantization compute buffer, making f16 smaller overall (~1,809 vs ~1,898 MiB).
-DRAFT_KV_K="${QWEN4_DRAFT_KV_K:-f16}"
-DRAFT_KV_V="${QWEN4_DRAFT_KV_V:-f16}"
+DRAFT_KV_K="${QWEN4_DRAFT_KV_K:-q4_0}"
+DRAFT_KV_V="${QWEN4_DRAFT_KV_V:-q4_0}"
+DRAFT_UBATCH="${QWEN4_DRAFT_UBATCH:-32}"
 CACHE_RAM="${QWEN4_CACHE_RAM:-2048}"
 DRAFT_N_MAX="${QWEN4_DRAFT_N_MAX:-2}"
 
@@ -36,6 +35,7 @@ ARGS=(
   -ctvd "${DRAFT_KV_V}"
   --spec-type draft-mtp
   --spec-draft-n-max "${DRAFT_N_MAX}"
+  --spec-draft-n-ubatch "${DRAFT_UBATCH}"
   --load-mode mmap
   --lazy-mode on
   -ot per_layer_token_embd=CPU
