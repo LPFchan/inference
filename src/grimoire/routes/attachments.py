@@ -9,8 +9,9 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 
 from grimoire.attachments import (
-    MAX_ATTACHMENT_UPLOAD_BYTES,
+    AttachmentStorageError,
     attachment_store,
+    configured_max_upload_bytes,
     sanitize_filename,
 )
 from grimoire.auth import require_api
@@ -34,13 +35,20 @@ async def upload_attachment(request: Request):
     _, user_hash = require_api(request)
     content_type = (request.headers.get("content-type") or "").lower()
     raw_len = request.headers.get("content-length")
+    max_bytes = configured_max_upload_bytes()
+    expected_bytes: int | None = None
+    is_multipart = content_type.startswith("multipart/form-data")
     if raw_len:
         try:
-            if int(raw_len) > MAX_ATTACHMENT_UPLOAD_BYTES + 1024 * 1024:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"Attachment exceeds maximum size of {MAX_ATTACHMENT_UPLOAD_BYTES // (1024 * 1024)} MB",
-                )
+            parsed_len = int(raw_len)
+            if parsed_len >= 0:
+                expected_bytes = parsed_len
+                limit = max_bytes + (1024 * 1024 if is_multipart else 0)
+                if parsed_len > limit:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Attachment exceeds maximum size of {max_bytes // (1024 * 1024) if max_bytes >= 1024 * 1024 else max_bytes} {'MB' if max_bytes >= 1024 * 1024 else 'bytes'}",
+                    )
         except ValueError:
             pass
 
@@ -52,11 +60,13 @@ async def upload_attachment(request: Request):
                 raise HTTPException(status_code=400, detail="Missing 'file' upload field")
             name = sanitize_filename(getattr(upload, "filename", None))
             mime = getattr(upload, "content_type", None) or "application/octet-stream"
+            upload_size = getattr(upload, "size", None)
             meta = await attachment_store.save_async_stream(
                 user_hash,
                 name=name,
                 mime_type=mime,
                 chunks=_iter_upload_file(upload),
+                expected_bytes=upload_size if isinstance(upload_size, int) else None,
             )
             return meta
 
@@ -68,10 +78,13 @@ async def upload_attachment(request: Request):
             name=name,
             mime_type=mime,
             chunks=request.stream(),
+            expected_bytes=expected_bytes,
         )
         return meta
     except HTTPException:
         raise
+    except AttachmentStorageError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     except ValueError as exc:
         msg = str(exc)
         status = 413 if "maximum size" in msg.lower() else 400

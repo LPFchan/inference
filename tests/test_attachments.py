@@ -392,3 +392,47 @@ def test_attachment_prune_enforces_30_day_ttl_orphan_grace_and_stale_tmp(tmp_pat
     assert stats2["deletedOrphans"] == 2
     assert store.get_meta(user, kept_active["fileId"]) is None
     assert not (tmp_path / "attachments" / user).exists()
+
+
+def test_upload_enforces_size_limit_free_disk_space_and_returns_retention(monkeypatch, tmp_path: Path):
+    from collections import namedtuple
+    from grimoire import attachments as att_mod
+    from grimoire.routes import attachments as att_routes
+
+    test_store = AttachmentStore(tmp_path / "guard_attachments")
+    monkeypatch.setattr(att_routes, "attachment_store", test_store)
+    monkeypatch.setattr(att_routes, "require_api", lambda req: ("sub_a", "user_guard_12345678"))
+    monkeypatch.setenv("GRIMOIRE_ATTACHMENT_MAX_BYTES", "1024")
+    monkeypatch.setenv("GRIMOIRE_ATTACHMENT_TTL_DAYS", "30")
+
+    client = TestClient(app)
+
+    # Under size limit -> 201 with retentionDays & expiresAt
+    ok = client.post(
+        "/history/attachments",
+        content=b"hello world",
+        headers={"Content-Type": "text/plain", "X-Filename": "ok.txt"},
+    )
+    assert ok.status_code == 201
+    body = ok.json()
+    assert body["retentionDays"] == 30
+    assert body["expiresAt"] > body["createdAt"]
+
+    # Over size limit -> 413 Payload Too Large
+    too_big = client.post(
+        "/history/attachments",
+        content=b"x" * 2048,
+        headers={"Content-Type": "text/plain", "X-Filename": "big.txt"},
+    )
+    assert too_big.status_code == 413
+
+    # Insufficient free disk space -> 507 Insufficient Storage
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    monkeypatch.setattr(att_mod.shutil, "disk_usage", lambda _p: Usage(10**9, 10**9 - 1000, 1000))
+    no_space = client.post(
+        "/history/attachments",
+        content=b"hello",
+        headers={"Content-Type": "text/plain", "X-Filename": "nospace.txt"},
+    )
+    assert no_space.status_code == 507
+    assert "free disk space" in no_space.json()["detail"].lower()
