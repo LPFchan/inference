@@ -12,7 +12,7 @@ MTP k=2.
 | File | What it is |
 | --- | --- |
 | `launch2.sh` | The checkpoint's `serve/launch2.sh` with two hooks: `HOST` (bind address) and `DOCK_EXTRA` (extra `docker run` args on both ranks), plus `OMP_NUM_THREADS` defaulting to 2. |
-| `serve.sh` | Sets the paths, the patch mounts, `KV_BYTES=11000000000`, `--kv-cache-dtype nvfp4`, runtime abliteration (`ABLIT=1` default, `ABLIT=0` for stock, `ABLIT_LAMBDA` to override), and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
+| `serve.sh` | Sets the paths, the patch mounts, `KV_BYTES=11000000000`, `MAX_LEN=409600`, `--kv-cache-dtype nvfp4`, runtime abliteration (`ABLIT=1` default, `ABLIT=0` for stock, `ABLIT_LAMBDA` to override), and the patch env (`ST_EXL3_TF=1` etc.), then runs `launch2.sh`. |
 | `fabric.env` | Both Sparks' fabric address, interface and both RoCE HCAs. |
 | `step5-ablit.patch` | Adds static runtime directional ablation (`y -= (y @ u) @ v`) on `attn_out` and `ffn_out` of layers listed in `STEP5_ABLIT_FILE` inside `step5.py` (CUDA-graph / `torch.compile` safe; zero ops on inactive layers or when unset). |
 | `ablit_L36_47.safetensors` | Per-layer biprojected refusal directions for causal layers 36–47 (`[12, 4096]` fp32, 197 KB, default `lambda=2.8`). See [`RSH-20261203-001`](../../../records/research/RSH-20261203-001-step5-runtime-abliteration.md). |
@@ -47,7 +47,7 @@ MTP k=2.
 ## Measured here (2026-12-02, NVFP4 KV + hybrid FA2 prefill)
 
 - Boot: 11-14 minutes with compile cache warm (15.5 minutes cold). About 5.0-6.0 GiB stays free idle on each Spark (dips to 3.6-4.4 GiB mid-35k prefill).
-- KV cache: 874,386 tokens in 11 GB/rank (up from 178,852 at FP16 / 635,924 at 8 GB NVFP4; 4.89x capacity, 6.67x concurrency at 128k).
+- KV cache: 1,020,195 tokens in 11 GB/rank at `MAX_LEN=409600` (2.49x concurrency at 400K; 874,386 at 128k, up from 178,852 at FP16).
 - Decode, greedy, single stream (MTP k=2; k=3 ablated slower because verifying 4 tokens adds +15% MoE step time for +8-11% acceptance): short context 34-42 tok/s (63.3-63.6 ms/step); 35k context 32.4-36.6 tok/s
   (71.4-75.6 ms/step, down from 101.3 ms/step / 25.5 tok/s at FP16).
 - Prompt: 25,526 tokens in 26.6 s (`smoke.py --long 20000`, vs 27 s at FP16); 35k multi-turn prefix-cached follow-up

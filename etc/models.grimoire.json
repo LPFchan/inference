@@ -944,7 +944,7 @@
       "capabilities": [
         "completion"
       ],
-      "ctx-size": 131072,
+      "ctx-size": 409600,
       "added": "2026-11-17T20:36:43.644416+00:00",
       "family": "step"
     },
@@ -967,7 +967,7 @@
       "capabilities": [
         "completion"
       ],
-      "ctx-size": 131072,
+      "ctx-size": 409600,
       "family": "step",
       "added": "2026-12-01T09:12:33.597334+00:00"
     },
