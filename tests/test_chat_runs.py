@@ -1905,3 +1905,194 @@ def test_select_tools_for_turn_keeps_web_search_and_tweet_fetch_eager():
     assert [m["definition"]["function"]["name"] for m in exa_search["matches"]] == [
         "mcp__exa__web_fetch_exa",
     ]
+
+
+def test_build_completion_messages_preserves_prior_turn_reasoning():
+    from grimoire.chat_compaction import estimate_completion_message_tokens, estimate_text_tokens
+    from grimoire.chat_runs import build_completion_messages_from_index
+
+    path = [
+        {"id": "u1", "role": "user", "content": "DIY estrogen?"},
+        {
+            "id": "a1",
+            "role": "assistant",
+            "content": "From soy or yam phytosterols.",
+            "reasoningContent": "Usually extraction from wild yams (diosgenin).",
+        },
+        {"id": "u2", "role": "user", "content": "And without reasoning?"},
+        {
+            "id": "a2",
+            "role": "assistant",
+            "content": "No thoughts here.",
+            "reasoningContent": "   \n  ",
+        },
+        {"id": "u3", "role": "user", "content": "Use a tool"},
+        {
+            "id": "a3",
+            "role": "assistant",
+            "content": "Final tool answer.",
+            "reasoningContent": "Round 1 thought.\n\nRound 2 thought.",
+            "segments": [
+                {
+                    "kind": "activity",
+                    "reasoning": "Round 1 thought.",
+                    "toolCalls": [
+                        {
+                            "id": "call_1",
+                            "name": "web_fetch",
+                            "args": {"url": "https://example.com"},
+                            "result": "ok",
+                        }
+                    ],
+                },
+                {
+                    "kind": "activity",
+                    "reasoning": "Round 2 thought.",
+                    "toolCalls": [],
+                },
+                {"kind": "text", "text": "Final tool answer."},
+            ],
+        },
+        {"id": "u4", "role": "user", "content": "Flat tool call"},
+        {
+            "id": "a4",
+            "role": "assistant",
+            "content": "Flat answer.",
+            "reasoningContent": "Flat tool thought.",
+            "toolCalls": [
+                {
+                    "id": "call_2",
+                    "name": "web_fetch",
+                    "args": {"url": "https://example.org"},
+                    "result": "ok2",
+                }
+            ],
+        },
+        {"id": "u5", "role": "user", "content": "Follow-up"},
+    ]
+
+    msgs, _ = build_completion_messages_from_index(path, 0)
+
+    # Non-tool assistant turn preserves reasoning_content; whitespace-only omits it.
+    assert msgs[1] == {
+        "role": "assistant",
+        "content": "From soy or yam phytosterols.",
+        "reasoning_content": "Usually extraction from wild yams (diosgenin).",
+    }
+    assert msgs[3] == {"role": "assistant", "content": "No thoughts here."}
+    assert "reasoning_content" not in msgs[3]
+
+    # Multi-round tool node preserves per-round reasoning on both tool-call and final messages.
+    assert msgs[5]["role"] == "assistant"
+    assert msgs[5]["reasoning_content"] == "Round 1 thought."
+    assert msgs[5]["tool_calls"][0]["id"] == "call_1"
+    assert msgs[6]["role"] == "tool"
+    assert msgs[7] == {
+        "role": "assistant",
+        "content": "Final tool answer.",
+        "reasoning_content": "Round 2 thought.",
+    }
+
+    # Flat toolCalls node attaches reasoning to the tool-call round without duplicating on final text.
+    assert msgs[9]["role"] == "assistant"
+    assert msgs[9]["reasoning_content"] == "Flat tool thought."
+    assert msgs[10]["role"] == "tool"
+    assert msgs[11] == {"role": "assistant", "content": "Flat answer."}
+    assert "reasoning_content" not in msgs[11]
+
+    # Token estimator accounts for reasoning_content.
+    without_rc = {"role": "assistant", "content": "From soy or yam phytosterols."}
+    with_rc = dict(msgs[1])
+    assert estimate_completion_message_tokens(with_rc) == (
+        estimate_completion_message_tokens(without_rc)
+        + estimate_text_tokens(with_rc["reasoning_content"])
+    )
+
+
+def test_tool_loop_and_followup_turn_preserve_reasoning_end_to_end(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = "u_preserve_think"
+        conv = store.create_conversation(user_hash, title="Preserve Thinking")
+
+        async def fake_fetch_public_url(url, _session, _max_chars=None):
+            return ("Fetched body text.", "Example", url, None, False)
+
+        monkeypatch.setattr("grimoire.chat_runs._fetch_public_url", fake_fetch_public_url)
+
+        def make_stream(idx, _payload, _kwargs):
+            async def gen():
+                if idx == 0:
+                    yield _sse_chunk({"reasoning_content": "R0: need to fetch link."})
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_pt_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "web_fetch",
+                                        "arguments": json.dumps({"url": "https://example.com"}),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                elif idx == 1:
+                    yield _sse_chunk({"reasoning_content": "R1: got the page."})
+                    yield _sse_chunk({"content": "Turn 1 answer."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+                else:
+                    yield _sse_chunk({"reasoning_content": "R2: checking prior thoughts."})
+                    yield _sse_chunk({"content": "Turn 2 answer."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        calls = _patch_model_streams(monkeypatch, make_stream)
+
+        # Turn 1 (with tool call)
+        run1, _u1, _a1 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Fetch example.com",
+            model="test-model",
+        )
+        await asyncio.wait_for(run1.task, timeout=3.0)
+        assert run1.status == "completed"
+        assert len(calls) == 2
+
+        # In-turn round 1 received round 0's reasoning_content on the assistant tool_calls message.
+        round1_asst = [m for m in calls[1]["payload"]["messages"] if m.get("role") == "assistant"]
+        assert len(round1_asst) == 1
+        assert round1_asst[0]["reasoning_content"] == "R0: need to fetch link."
+
+        # Turn 2 follows up on Turn 1's leaf node.
+        saved = store.get_conversation_tree(user_hash, conv["id"])
+        run2, _u2, _a2 = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=saved["currNode"],
+            content="What did you think before?",
+            model="test-model",
+        )
+        await asyncio.wait_for(run2.task, timeout=3.0)
+        assert run2.status == "completed"
+        assert len(calls) == 3
+
+        # Turn 2 received BOTH rounds of Turn 1's reasoning_content.
+        turn2_asst = [m for m in calls[2]["payload"]["messages"] if m.get("role") == "assistant"]
+        assert len(turn2_asst) == 2
+        assert turn2_asst[0]["reasoning_content"] == "R0: need to fetch link."
+        assert turn2_asst[1]["reasoning_content"] == "R1: got the page."
+        assert turn2_asst[1]["content"] == "Turn 1 answer."
+
+    asyncio.run(scenario())

@@ -983,6 +983,7 @@ def _push_assistant_with_tools(
 
     emitted_any = False
     pending_text: str | None = None
+    pending_reasoning: str | None = None
     call_seq = 0
     for seg in segments:
         if not isinstance(seg, dict):
@@ -991,48 +992,63 @@ def _push_assistant_with_tools(
             txt = str(seg.get("text") or "")
             if txt:
                 pending_text = f"{pending_text}\n\n{txt}" if pending_text is not None else txt
-        elif seg.get("toolCalls"):
-            openai_calls = []
-            for rec in seg["toolCalls"]:
-                cid = str(rec.get("id") or "").strip() or f"call_{call_seq}"
-                call_seq += 1
-                openai_calls.append({
-                    "id": cid,
-                    "type": "function",
-                    "function": {
-                        "name": rec["name"],
-                        "arguments": json.dumps(rec.get("args") or {}),
-                    },
-                })
-            out.append({
-                "role": "assistant",
-                "content": pending_text if pending_text else None,
-                "tool_calls": openai_calls,
-            })
-            pending_text = None
-            multimodal_parts: list[dict[str, Any]] = []
-            for rec, tc in zip(seg["toolCalls"], openai_calls):
-                out.append({
-                    "role": "tool",
-                    "tool_call_id": tc["id"],
-                    "content": format_tool_result_for_storage(rec),
-                })
-                for data_url in _tool_record_image_urls(rec):
-                    ref = image_registry.register(data_url)
-                    multimodal_parts.append({
-                        "type": "text",
-                        "text": format_tool_visual_output_prompt(rec["name"], ref),
+        elif seg.get("kind") == "activity" or seg.get("toolCalls"):
+            raw_reasoning = seg.get("reasoning")
+            if isinstance(raw_reasoning, str) and raw_reasoning.strip():
+                pending_reasoning = (
+                    f"{pending_reasoning}\n\n{raw_reasoning}"
+                    if pending_reasoning is not None
+                    else raw_reasoning
+                )
+            if seg.get("toolCalls"):
+                openai_calls = []
+                for rec in seg["toolCalls"]:
+                    cid = str(rec.get("id") or "").strip() or f"call_{call_seq}"
+                    call_seq += 1
+                    openai_calls.append({
+                        "id": cid,
+                        "type": "function",
+                        "function": {
+                            "name": rec["name"],
+                            "arguments": json.dumps(rec.get("args") or {}),
+                        },
                     })
-                    multimodal_parts.append({
-                        "type": "image_url",
-                        "image_url": {"url": data_url},
+                asst_msg: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": pending_text if pending_text else None,
+                    "tool_calls": openai_calls,
+                }
+                if pending_reasoning is not None:
+                    asst_msg["reasoning_content"] = pending_reasoning
+                out.append(asst_msg)
+                pending_text = None
+                pending_reasoning = None
+                multimodal_parts: list[dict[str, Any]] = []
+                for rec, tc in zip(seg["toolCalls"], openai_calls):
+                    out.append({
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": format_tool_result_for_storage(rec),
                     })
-            if multimodal_parts:
-                out.append({"role": "user", "content": multimodal_parts})
-            emitted_any = True
+                    for data_url in _tool_record_image_urls(rec):
+                        ref = image_registry.register(data_url)
+                        multimodal_parts.append({
+                            "type": "text",
+                            "text": format_tool_visual_output_prompt(rec["name"], ref),
+                        })
+                        multimodal_parts.append({
+                            "type": "image_url",
+                            "image_url": {"url": data_url},
+                        })
+                if multimodal_parts:
+                    out.append({"role": "user", "content": multimodal_parts})
+                emitted_any = True
 
     if pending_text is not None:
-        out.append({"role": "assistant", "content": pending_text})
+        final_msg: dict[str, Any] = {"role": "assistant", "content": pending_text}
+        if pending_reasoning is not None:
+            final_msg["reasoning_content"] = pending_reasoning
+        out.append(final_msg)
         emitted_any = True
     return emitted_any
 
@@ -1190,14 +1206,23 @@ def append_node_to_completion_messages(
             last["content"] = merged_parts
         return
 
+    raw_reasoning = node.get("reasoningContent") if node.get("role") == "assistant" else None
+    reasoning = raw_reasoning if isinstance(raw_reasoning, str) and raw_reasoning.strip() else None
+
     if not parts:
-        out.append({"role": node["role"], "content": combined})
+        msg: dict[str, Any] = {"role": node["role"], "content": combined}
+        if reasoning is not None:
+            msg["reasoning_content"] = reasoning
+        out.append(msg)
     else:
         full_parts: list[dict[str, Any]] = []
         if combined:
             full_parts.append({"type": "text", "text": combined})
         full_parts.extend(parts)
-        out.append({"role": node["role"], "content": full_parts})
+        msg = {"role": node["role"], "content": full_parts}
+        if reasoning is not None:
+            msg["reasoning_content"] = reasoning
+        out.append(msg)
 
 
 def build_completion_messages_from_index(
@@ -3162,16 +3187,24 @@ class ChatRunManager:
 
                 pending_steers = run.drain_pending_steers(close_if_empty=True)
                 if pending_steers:
-                    messages.append({"role": "assistant", "content": summary["content"]})
+                    steer_asst_msg: dict[str, Any] = {"role": "assistant", "content": summary["content"]}
+                    steer_reasoning = summary.get("reasoning_content")
+                    if isinstance(steer_reasoning, str) and steer_reasoning.strip():
+                        steer_asst_msg["reasoning_content"] = steer_reasoning
+                    messages.append(steer_asst_msg)
                     _transition_with_steers(pending_steers)
                     continue
                 break
 
-            messages.append({
+            tool_asst_msg: dict[str, Any] = {
                 "role": "assistant",
                 "content": summary["content"] if summary["content"] else None,
                 "tool_calls": tool_calls,
-            })
+            }
+            tool_reasoning = summary.get("reasoning_content")
+            if isinstance(tool_reasoning, str) and tool_reasoning.strip():
+                tool_asst_msg["reasoning_content"] = tool_reasoning
+            messages.append(tool_asst_msg)
 
             round_tool_records: list[dict[str, Any]] = []
             multimodal_followups: list[tuple[str, str]] = []

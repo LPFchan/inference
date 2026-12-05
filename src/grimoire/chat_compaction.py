@@ -54,6 +54,9 @@ def estimate_text_tokens(text: str) -> int:
 
 def estimate_completion_message_tokens(msg: dict[str, Any]) -> int:
     tokens = MESSAGE_OVERHEAD_TOKENS
+    reasoning = msg.get("reasoning_content")
+    if isinstance(reasoning, str) and reasoning:
+        tokens += estimate_text_tokens(reasoning)
     content = msg.get("content")
     if isinstance(content, str):
         tokens += estimate_text_tokens(content)
