@@ -499,6 +499,9 @@ def _build_title_payload(
         payload["add_generation_prompt"] = False
         payload["continue_final_message"] = True
         payload["max_tokens"] = 64
+    elif "off" in efforts:
+        payload["reasoning_effort"] = "off"
+        payload["max_tokens"] = 64
     elif "none" in efforts or family == "inkling":
         payload["reasoning_effort"] = "none"
         payload["max_tokens"] = 256

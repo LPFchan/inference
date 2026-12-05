@@ -980,7 +980,7 @@
         "completion",
         "multimodal"
       ],
-      "ctx-size": 409600,
+      "ctx-size": 360448,
       "family": "qwen4",
       "added": "2026-12-04T04:26:48.491600+00:00"
     }

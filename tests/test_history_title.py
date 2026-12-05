@@ -407,6 +407,22 @@ def test_hosted_model_without_none_uses_low_effort_and_higher_max_tokens(title_e
     assert "chat_template_kwargs" not in seen["json"]
 
 
+def test_qwen4_remote_title_uses_off_reasoning_effort():
+    payload = history_route._build_title_payload(
+        backend_model_id="qwen4-35b-a3b",
+        prompt_text="Write a title",
+        cfg={"backend": "vllm-remote", "family": "qwen4"},
+        family_defaults={
+            "vllm-reasoning-efforts": ["off", "low", "high", "xhigh"],
+            "vllm-default-effort": "high",
+        },
+        is_hosted=False,
+    )
+    assert payload["reasoning_effort"] == "off"
+    assert payload["max_tokens"] == 64
+    assert "chat_template_kwargs" not in payload
+
+
 def test_local_llama_backend_sets_enable_thinking_false(title_env, monkeypatch):
     store, reg, mgr, client, headers = title_env
     user_hash = auth.account_hash("user-1")
