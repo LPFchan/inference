@@ -939,14 +939,15 @@
     },
     "Inkling-2-Small": {
       "backend": "vllm-remote",
-      "remote-url": "http://spark2.tail.lost.plus:8890",
-      "backend-model-id": "Step-5-Preview",
+      "remote-url": "http://spark2.tail.lost.plus:8889",
+      "backend-model-id": "Inkling-2-Small",
       "capabilities": [
-        "completion"
+        "completion",
+        "multimodal"
       ],
-      "ctx-size": 409600,
+      "ctx-size": 524288,
       "added": "2026-11-17T20:36:43.644416+00:00",
-      "family": "step"
+      "family": "inkling"
     },
     "Inkling-2-Mini": {
       "backend": "vllm-remote",
