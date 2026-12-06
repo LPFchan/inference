@@ -1,15 +1,17 @@
-"""Built-in artifact (`artifact_create`, `artifact_edit`) and clarifying `question` tools
-for Grimoire's durable server-side chat runs.
+"""Built-in artifact (`artifact_create`, `artifact_edit`), inline HTML visual
+(`html_render`), and clarifying `question` tools for Grimoire's durable server-side
+chat runs.
 
 Matches the exact schemas, normalization, and `message.extra` persistence format used by
 desktop `Chat.app` (`crates/chat-runtime/src/{artifacts,question}.rs`) and web fallback
-(`src/lib/{artifacts,question}.ts`).
+(`src/lib/{artifacts,htmlRender,question}.ts`).
 """
 
 from __future__ import annotations
 
 import base64
 import copy
+import math
 import re
 import time
 import uuid
@@ -17,11 +19,23 @@ from typing import Any
 
 ARTIFACT_CREATE_TOOL_NAME = "artifact_create"
 ARTIFACT_EDIT_TOOL_NAME = "artifact_edit"
+HTML_RENDER_TOOL_NAME = "html_render"
 QUESTION_TOOL_NAME = "question"
+
+HTML_RENDER_MIN_HEIGHT = 80
+HTML_RENDER_MAX_HEIGHT = 2000
+HTML_RENDER_DEFAULT_HEIGHT = 360
+HTML_RENDER_MAX_FIT_HEIGHT = 20_000
+HTML_RENDER_MAX_TITLE_LENGTH = 200
+HTML_RENDER_MAX_HTML_LENGTH = 512_000
 
 
 def is_artifact_tool(name: str) -> bool:
     return name in (ARTIFACT_CREATE_TOOL_NAME, ARTIFACT_EDIT_TOOL_NAME)
+
+
+def is_html_render_tool(name: str) -> bool:
+    return name == HTML_RENDER_TOOL_NAME
 
 
 def is_question_tool(name: str) -> bool:
@@ -99,6 +113,60 @@ ARTIFACT_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
 ]
+
+HTML_RENDER_TOOL_DEFINITION: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": HTML_RENDER_TOOL_NAME,
+        "description": (
+            "Show an interactive HTML visual (chart, diagram, comparison, simulator, mockup, or widget) "
+            "inline in this chat thread right where you call it — either above your reply or interleaved "
+            "between text sections (you can call html_render multiple times in one turn for "
+            "text-visual-text-visual layouts). Do not announce or restate what the visual already shows. "
+            "Frame width matches the reply column (720px desktop, ~360px phones) "
+            "on the thread background and auto-fits height up to 20000px. Leave html, body, and the "
+            "outer element with no background color, outer card, border, banner title, or side padding; "
+            "an overridable 8px html gutter is added for focus rings and shadows. Use fluid widths within "
+            "it; a box that needs its own background gets 16px padding and var(--radius) corners; give "
+            "charts fixed pixel heights. Let content set height — never use vh/svh/lvh/dvh/vb/vmax units "
+            "or height:100% on html or body (rejected or loops). Use theme CSS variables on :root instead "
+            "of fixed colors: --background, --foreground, --muted, --muted-foreground, --card, "
+            "--card-foreground, --popover, --popover-foreground, --secondary, --secondary-foreground, "
+            "--border, --input, --ring, --primary, --primary-foreground, --accent, --accent-foreground, "
+            "--accent-surface, --accent-surface-foreground, --destructive, --destructive-foreground, "
+            "--destructive-surface, --warning, --warning-foreground, --warning-surface, --success, "
+            "--success-foreground, --info, --info-foreground, --code-background, --code-foreground, "
+            "--chart-1 to --chart-6, --radius, --font-sans, --font-mono. The base sheet sets background, "
+            "text, and font. Public HTTPS CDN libraries (e.g. Chart.js, D3, Mermaid) are allowed; "
+            "fetch/XHR is blocked."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "html": {
+                    "type": "string",
+                    "description": (
+                        "Self-contained HTML document or fragment with inline <style> and <script> "
+                        "(or public HTTPS CDN assets), up to 512000 characters."
+                    ),
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Concise title for the visual (1 to 200 characters).",
+                },
+                "height": {
+                    "type": "integer",
+                    "description": (
+                        f"Initial frame height in CSS pixels ({HTML_RENDER_MIN_HEIGHT} to "
+                        f"{HTML_RENDER_MAX_HEIGHT}, default {HTML_RENDER_DEFAULT_HEIGHT}). "
+                        "The live frame auto-resizes to fit content."
+                    ),
+                },
+            },
+            "required": ["html", "title"],
+        },
+    },
+}
 
 QUESTION_TOOL_DEFINITION: dict[str, Any] = {
     "type": "function",
@@ -432,6 +500,109 @@ class ConversationArtifactStore:
         item = _build_artifact_item(artifact_id, name, mime_type, content, raw_b64)
         self._artifacts[artifact_id] = copy.deepcopy(item)
         return item
+
+
+_HTML_CSS_SOURCE_RE = re.compile(
+    r'<!--(?:-?>|[\s\S]*?(?:--!?>|$))'
+    r'|<script(?=[\s/>])((?:=\s*(?:"[^"]*(?:"|$)|\'[^\']*(?:\'|$)|[^\s>]*)|[^>])*)(?:>|$)([\s\S]*?)(?:</script\s*>|$)'
+    r'|<style(?=[\s/>])[^>]*(?:>|$)([\s\S]*?)(?:</style\s*>|$)'
+    r'|<[a-z]((?:=\s*(?:"[^"]*(?:"|$)|\'[^\']*(?:\'|$)|[^\s>]*)|[^>])*)',
+    re.IGNORECASE,
+)
+_TAG_STYLE_RE = re.compile(
+    r'\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|\'([^\']*)(?:\'|$)|([^\s>]+))'
+    r'|=\s*(?:"[^"]*(?:"|$)|\'[^\']*(?:\'|$)|[^\s>]*)',
+    re.IGNORECASE,
+)
+_SCRIPT_STYLE_RE = re.compile(
+    r'<!--[\s\S]*?(?:-->|$)'
+    r'|<style(?=[\s/>])[^>]*(?:>|$)([\s\S]*?)(?:</style\s*>|$)'
+    r'|\sstyle\s*=\s*(?:"([^"]*)(?:"|$)|\'([^\']*)(?:\'|$)|([^\s>]+))',
+    re.IGNORECASE,
+)
+_VIEWPORT_HEIGHT_UNIT_SRC = (
+    r"(?<![\w.+/\\-])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?[sld]?v(?:h|b|max)(?![\w-])"
+)
+_VIEWPORT_HEIGHT_UNIT_RE = re.compile(_VIEWPORT_HEIGHT_UNIT_SRC, re.IGNORECASE)
+_CSS_VIEWPORT_HEIGHT_UNIT_RE = re.compile(
+    r'\\[\s\S]'
+    r'|url\((?!\s*["\'])[^)]*\)?'
+    r'|/\*[\s\S]*?(?:\*/|$)'
+    r'|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n\f])*"?'
+    r"|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n\f])*'?"
+    rf"|({_VIEWPORT_HEIGHT_UNIT_SRC})",
+    re.IGNORECASE,
+)
+
+
+def find_html_viewport_height_unit(html: str) -> str | None:
+    """Detect viewport-height CSS units (`vh`, `svh`, `lvh`, `dvh`, `vb`, `vmax`)
+    in `<style>`, `style=...`, and `<script>` blocks while ignoring comments,
+    CSS strings, and base64 runs."""
+    for match in _HTML_CSS_SOURCE_RE.finditer(html):
+        script_tag, script, sheet, tag = match.group(1), match.group(2), match.group(3), match.group(4)
+        if script is not None:
+            for source, pattern in ((script_tag or "", _TAG_STYLE_RE), (script, _SCRIPT_STYLE_RE)):
+                for sub in pattern.finditer(source):
+                    for group in sub.groups():
+                        if group:
+                            found = _VIEWPORT_HEIGHT_UNIT_RE.search(group)
+                            if found:
+                                return found.group(0)
+        elif tag is not None:
+            for sub in _TAG_STYLE_RE.finditer(tag):
+                for group in sub.groups():
+                    if group:
+                        found = _VIEWPORT_HEIGHT_UNIT_RE.search(group)
+                        if found:
+                            return found.group(0)
+        elif sheet is not None:
+            for sub in _CSS_VIEWPORT_HEIGHT_UNIT_RE.finditer(sheet):
+                if sub.group(1):
+                    return sub.group(1)
+    return None
+
+
+def clamp_html_render_height(raw_height: Any) -> int:
+    if isinstance(raw_height, bool) or not isinstance(raw_height, (int, float)):
+        return HTML_RENDER_DEFAULT_HEIGHT
+    if not math.isfinite(raw_height):
+        return HTML_RENDER_DEFAULT_HEIGHT
+    return min(HTML_RENDER_MAX_HEIGHT, max(HTML_RENDER_MIN_HEIGHT, round(raw_height)))
+
+
+def validate_html_render_arguments(args: dict[str, Any]) -> dict[str, Any]:
+    html = args.get("html") if isinstance(args.get("html"), str) else ""
+    if not html.strip():
+        raise ValueError("html_render requires a non-empty html string.")
+    if len(html) > HTML_RENDER_MAX_HTML_LENGTH:
+        raise ValueError(
+            f"html_render html is too large ({len(html)} chars; max {HTML_RENDER_MAX_HTML_LENGTH})."
+        )
+    raw_title = args.get("title") if isinstance(args.get("title"), str) else ""
+    title = raw_title.strip()[:HTML_RENDER_MAX_TITLE_LENGTH].strip()
+    if not title:
+        raise ValueError("html_render requires a non-empty title.")
+    bad_unit = find_html_viewport_height_unit(html)
+    if bad_unit is not None:
+        raise ValueError(
+            f"The page uses a viewport height unit ({bad_unit}). The frame grows to fit the page, "
+            "so a size that follows the viewport makes it grow again and again. Let content set "
+            "the height, or use fixed pixel heights."
+        )
+    height = clamp_html_render_height(args.get("height"))
+    return {
+        "html": html,
+        "title": title,
+        "height": height,
+    }
+
+
+def format_html_render_tool_result(title: str) -> str:
+    return (
+        f'Rendered inline HTML visual "{title}" at this point in your reply. '
+        "Don't mention or describe the page; continue naturally with any follow-up explanation or additional visuals."
+    )
 
 
 def _normalize_question_type(raw: Any) -> str | None:
