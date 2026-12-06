@@ -2096,3 +2096,222 @@ def test_tool_loop_and_followup_turn_preserve_reasoning_end_to_end(isolated_env,
         assert turn2_asst[1]["content"] == "Turn 1 answer."
 
     asyncio.run(scenario())
+
+
+def test_html_render_tool_validates_rejects_vh_and_persists(isolated_env, monkeypatch):
+    from grimoire.chat_tools_builtin import (
+        find_html_viewport_height_unit,
+        validate_html_render_arguments,
+    )
+
+    assert find_html_viewport_height_unit("<style>.x { min-height: 100vh; }</style>") == "100vh"
+    assert find_html_viewport_height_unit('<div style="height: 50dvh"></div>') == "50dvh"
+    assert find_html_viewport_height_unit("<!-- <div style='height:100vh'></div> -->") is None
+    assert (
+        find_html_viewport_height_unit('<style>.a::after { content: "100vh"; width: 50vmin; }</style>')
+        is None
+    )
+    assert find_html_viewport_height_unit('<img src="data:image/png;base64,abc100vhXYZ">') is None
+
+    validated = validate_html_render_arguments({
+        "title": "  Latency chart  ",
+        "html": "<div>Chart</div>",
+        "height": 9999,
+    })
+    assert validated == {"title": "Latency chart", "html": "<div>Chart</div>", "height": 2000}
+
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-html", "name": "HTML"})
+
+        def make_stream(idx, payload, _kwargs):
+            async def gen():
+                if idx == 0:
+                    tool_names = [t["function"]["name"] for t in (payload.get("tools") or [])]
+                    assert "html_render" in tool_names
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_html_bad",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "html_render",
+                                        "arguments": json.dumps({
+                                            "title": "Bad",
+                                            "html": "<style>body{height:100vh}</style><div>oops</div>",
+                                            "height": 320,
+                                        }),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                elif idx == 1:
+                    tool_msg = next(
+                        m for m in reversed(payload["messages"]) if m.get("role") == "tool"
+                    )
+                    assert "viewport height unit (100vh)" in tool_msg["content"]
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_html_ok",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "html_render",
+                                        "arguments": json.dumps({
+                                            "title": "Throughput comparison",
+                                            "html": "<div id='chart'>SVG chart</div>",
+                                            "height": 280,
+                                        }),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                else:
+                    tool_msg = next(
+                        m for m in reversed(payload["messages"]) if m.get("role") == "tool"
+                    )
+                    assert 'Rendered inline HTML visual "Throughput comparison"' in tool_msg["content"]
+                    yield _sse_chunk({"content": "GPU 1 leads on prefill."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Compare throughput visually",
+            model="test-model",
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+        assert run.status == "completed"
+        assert run.final_node is not None
+        tcs = run.final_node["toolCalls"]
+        assert len(tcs) == 2
+        assert tcs[0]["status"] == "error"
+        assert tcs[1]["status"] == "completed"
+        assert tcs[1]["source"] == "local"
+        assert tcs[1]["args"] == {
+            "title": "Throughput comparison",
+            "html": "<div id='chart'>SVG chart</div>",
+            "height": 280,
+        }
+
+        # Rehydrate from persisted tree and verify tool call survives reload cleanly.
+        from grimoire.chat_runs import fold_conversation_tree
+
+        raw = store.get_conversation_tree(user_hash, conv["id"])
+        nodes, _tails, curr_node, _remap = fold_conversation_tree(raw)
+        assert curr_node is not None
+        leaf = nodes[curr_node]
+        assert leaf["toolCalls"][1]["name"] == "html_render"
+        assert leaf["toolCalls"][1]["source"] == "local"
+        assert leaf["toolCalls"][1]["status"] == "completed"
+        assert leaf["toolCalls"][1]["args"]["title"] == "Throughput comparison"
+
+    asyncio.run(scenario())
+
+
+def test_html_render_interleaved_text_and_visuals_preserve_segment_order(isolated_env, monkeypatch):
+    async def scenario():
+        store, mgr = isolated_env
+        user_hash = account_hash("test-user")
+        conv = store.upsert_conversation_tree(user_hash, {"id": "conv-html-seq", "name": "Interleaved"})
+
+        def make_stream(idx, payload, _kwargs):
+            async def gen():
+                if idx == 0:
+                    yield _sse_chunk({"content": "First, decode speed:"})
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_seq_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "html_render",
+                                        "arguments": json.dumps({
+                                            "title": "Decode speed",
+                                            "html": "<div>Chart 1</div>",
+                                            "height": 200,
+                                        }),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                elif idx == 1:
+                    yield _sse_chunk({"content": "Next, KV memory:"})
+                    yield _sse_chunk(
+                        {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_seq_2",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "html_render",
+                                        "arguments": json.dumps({
+                                            "title": "KV memory",
+                                            "html": "<div>Chart 2</div>",
+                                            "height": 180,
+                                        }),
+                                    },
+                                }
+                            ]
+                        },
+                        finish_reason="tool_calls",
+                    )
+                    yield b"data: [DONE]\n\n"
+                else:
+                    yield _sse_chunk({"content": "Summary complete."}, finish_reason="stop")
+                    yield b"data: [DONE]\n\n"
+
+            return 200, gen()
+
+        _patch_model_streams(monkeypatch, make_stream)
+
+        run, _u, _a = await mgr.start_run(
+            user_hash=user_hash,
+            user_sub="test-user",
+            is_admin_caller=False,
+            conversation_id=conv["id"],
+            parent_id=None,
+            content="Explain with interleaved visuals",
+            model="test-model",
+        )
+        await asyncio.wait_for(run.task, timeout=3.0)
+        assert run.status == "completed"
+
+        from grimoire.chat_runs import fold_conversation_tree
+
+        raw = store.get_conversation_tree(user_hash, conv["id"])
+        nodes, _tails, curr_node, _remap = fold_conversation_tree(raw)
+        assert curr_node is not None
+        segs = nodes[curr_node]["segments"]
+        assert [s["kind"] for s in segs] == ["text", "activity", "text", "activity", "text"]
+        assert segs[0]["text"] == "First, decode speed:"
+        assert segs[1]["toolCalls"][0]["args"]["title"] == "Decode speed"
+        assert segs[2]["text"] == "Next, KV memory:"
+        assert segs[3]["toolCalls"][0]["args"]["title"] == "KV memory"
+        assert segs[4]["text"] == "Summary complete."
+
+    asyncio.run(scenario())

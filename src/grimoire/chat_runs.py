@@ -79,15 +79,20 @@ from grimoire.chat_tools_builtin import (
     ARTIFACT_EDIT_TOOL_NAME,
     ARTIFACT_TOOL_DEFINITIONS,
     ConversationArtifactStore,
+    HTML_RENDER_TOOL_DEFINITION,
+    HTML_RENDER_TOOL_NAME,
     QUESTION_TOOL_DEFINITION,
     QUESTION_TOOL_NAME,
     encode_artifact_extra,
+    format_html_render_tool_result,
     format_question_tool_result,
     is_artifact_tool,
+    is_html_render_tool,
     is_question_tool,
     parse_artifact_extra,
     parse_question_tool_arguments,
     upsert_artifact,
+    validate_html_render_arguments,
 )
 from grimoire.optmem import (
     MEMORY_TOOL_NAMES,
@@ -132,6 +137,7 @@ _RESERVED_SERVER_TOOL_NAMES = frozenset({
     ATTACHMENT_READ_TOOL_NAME,
     ARTIFACT_CREATE_TOOL_NAME,
     ARTIFACT_EDIT_TOOL_NAME,
+    HTML_RENDER_TOOL_NAME,
     QUESTION_TOOL_NAME,
     *MEMORY_TOOL_NAMES,
 })
@@ -400,6 +406,7 @@ def _infer_tool_source(name: str) -> str:
             ATTACHMENT_READ_TOOL_NAME,
             ARTIFACT_CREATE_TOOL_NAME,
             ARTIFACT_EDIT_TOOL_NAME,
+            HTML_RENDER_TOOL_NAME,
             QUESTION_TOOL_NAME,
             *MEMORY_TOOL_NAMES,
         )
@@ -2588,6 +2595,7 @@ class ChatRunManager:
             FLEET_READ_SKILL_TOOL_NAME,
             ARTIFACT_CREATE_TOOL_NAME,
             ARTIFACT_EDIT_TOOL_NAME,
+            HTML_RENDER_TOOL_NAME,
             QUESTION_TOOL_NAME,
             *MEMORY_TOOL_NAMES,
         }
@@ -2725,6 +2733,7 @@ class ChatRunManager:
         if not image_gen:
             direct_tools.append(WEB_FETCH_TOOL_DEFINITION)
             direct_tools.extend(ARTIFACT_TOOL_DEFINITIONS)
+            direct_tools.append(HTML_RENDER_TOOL_DEFINITION)
             direct_tools.append(QUESTION_TOOL_DEFINITION)
             if memory_enabled:
                 direct_tools.extend(OPTMEM_TOOL_DEFINITIONS)
@@ -3253,6 +3262,7 @@ class ChatRunManager:
                     client_tool is None and fn_name == FLEET_READ_SKILL_TOOL_NAME
                 )
                 is_artifact = is_artifact_tool(fn_name)
+                is_html_render = is_html_render_tool(fn_name)
                 is_question = is_question_tool(fn_name)
                 is_memory = memory_enabled and is_memory_tool(fn_name)
                 is_attachment_read = is_attachment_read_tool(fn_name) and len(file_registry) > 0
@@ -3261,6 +3271,7 @@ class ChatRunManager:
                     or is_web_fetch
                     or is_fleet_read_skill
                     or is_artifact
+                    or is_html_render
                     or is_question
                     or is_memory
                     or is_attachment_read
@@ -3319,6 +3330,22 @@ class ChatRunManager:
                         upsert_artifact(emitted_artifacts, artifact)
                         run.apply_tool_call(record)
                         run.apply_delta({"artifact": copy.deepcopy(artifact)})
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        record["status"] = "error"
+                        record["error"] = err_msg
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"Error: {err_msg}"
+                elif is_html_render:
+                    try:
+                        validated = validate_html_render_arguments(parsed_args)
+                        record["args"] = validated
+                        model_output = format_html_render_tool_result(validated["title"])
+                        record["status"] = "completed"
+                        record["output"] = model_output
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
                     except Exception as exc:
                         err_msg = str(exc)
                         record["status"] = "error"
