@@ -18,6 +18,7 @@ CACHE_RAM="${QWEN4_CACHE_RAM:-8192}"
 CTX_CHECKPOINTS="${QWEN4_CTX_CHECKPOINTS:-12}"
 CHECKPOINT_MIN_STEP="${QWEN4_CHECKPOINT_MIN_STEP:-16384}"
 DRAFT_N_MAX="${QWEN4_DRAFT_N_MAX:-2}"
+IMAGE_MAX_TOKENS="${QWEN4_IMAGE_MAX_TOKENS:-2048}"
 
 ARGS=(
   -m "${MODEL_PATH}"
@@ -55,6 +56,9 @@ ARGS=(
 
 if [[ -n "${MMPROJ_PATH}" && "${MMPROJ_PATH}" != "none" ]]; then
   ARGS+=(--mmproj "${MMPROJ_PATH}")
+  if [[ -n "${IMAGE_MAX_TOKENS}" && "${IMAGE_MAX_TOKENS}" != "0" ]]; then
+    ARGS+=(--image-max-tokens "${IMAGE_MAX_TOKENS}")
+  fi
 fi
 
 if [[ -n "${QWEN4_EXTRA_ARGS:-}" ]]; then
