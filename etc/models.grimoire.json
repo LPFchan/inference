@@ -924,18 +924,19 @@
         "backend-model-id": "deepseek-v4.1-flash"
       }
     },
-    "GLM-5.3": {
+    "GLM-5.4": {
       "backend": "vllm-remote",
       "remote-url": "https://opencode.ai/zen/go",
       "remote-api-key-env": "OPENCODE_GO_API_KEY",
       "remote-session-header": "x-opencode-session",
-      "backend-model-id": "glm-5.3",
+      "backend-model-id": "glm-5.4",
       "capabilities": [
-        "completion"
+        "completion",
+        "multimodal"
       ],
       "ctx-size": 1000000,
-      "added": "2026-11-17T19:28:44.431240+00:00",
-      "family": "glm"
+      "family": "glm",
+      "added": "2026-12-06T11:04:07.756734+00:00"
     },
     "Inkling-2-Small": {
       "backend": "vllm-remote",
