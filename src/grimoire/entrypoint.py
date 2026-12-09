@@ -94,6 +94,7 @@ from grimoire.routes.web_fetch import router as web_fetch_router
 from grimoire.routes.attachments import router as attachments_router
 from grimoire.routes.chat_runs import router as chat_runs_router
 from grimoire.routes.memory import router as memory_router
+from grimoire.routes.mcp_server import router as mcp_server_router
 from grimoire.chat_runs import chat_run_manager
 from grimoire.attachments import attachment_gc_loop
 from grimoire.optmem import optmem_nap_coordinator, optmem_nap_loop
@@ -234,6 +235,7 @@ app.include_router(web_fetch_router)
 app.include_router(attachments_router)
 app.include_router(chat_runs_router)
 app.include_router(memory_router)
+app.include_router(mcp_server_router)
 
 
 @app.get("/health")

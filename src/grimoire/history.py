@@ -8,9 +8,11 @@ Tree fields are stored alongside the flat columns; older rows simply have
 NULL parent_id / empty children_json and behave as a single linear path.
 """
 
+import base64
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -21,6 +23,204 @@ from threading import RLock
 
 DEFAULT_HISTORY_PATH = os.environ.get("GRIMOIRE_HISTORY_PATH", "/var/lib/grimoire/history.sqlite3")
 FALLBACK_HISTORY_PATH = os.path.expanduser("~/.local/share/grimoire/history.sqlite3")
+
+_SEARCH_MAX_DOC_CHARS = 200_000
+_SEARCH_SNIPPET_CHARS = 160
+_DATA_URL_RE = re.compile(r"data:[a-zA-Z0-9.+/-]+;base64,[A-Za-z0-9+/=\s]+")
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+_UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
+_WHITESPACE_RE = re.compile(r"\s+")
+_FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+_TEXTUAL_MIME_PREFIXES = ("text/",)
+_TEXTUAL_MIMES = frozenset({
+    "application/json",
+    "application/javascript",
+    "application/typescript",
+    "application/xml",
+    "application/xhtml+xml",
+    "application/yaml",
+    "application/x-yaml",
+    "application/toml",
+    "image/svg+xml",
+})
+
+
+def _strip_noise_text(raw: str) -> str:
+    if not raw:
+        return ""
+    cleaned = _DATA_URL_RE.sub(" ", raw)
+    if "<think>" in cleaned.lower():
+        cleaned = _THINK_BLOCK_RE.sub(" ", cleaned)
+        cleaned = _UNCLOSED_THINK_RE.sub(" ", cleaned)
+    cleaned = _WHITESPACE_RE.sub(" ", cleaned).strip()
+    if len(cleaned) > _SEARCH_MAX_DOC_CHARS:
+        cleaned = cleaned[:_SEARCH_MAX_DOC_CHARS]
+    return cleaned
+
+
+def _extract_text_from_content_value(val) -> str:
+    if isinstance(val, str):
+        stripped = val.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                parsed = json.loads(stripped)
+                if isinstance(parsed, list):
+                    return _extract_text_from_content_value(parsed)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        return _strip_noise_text(val)
+    if isinstance(val, list):
+        parts: list[str] = []
+        for item in val:
+            if isinstance(item, str):
+                text = _strip_noise_text(item)
+                if text:
+                    parts.append(text)
+            elif isinstance(item, dict):
+                kind = str(item.get("type") or "").lower()
+                if kind in ("image", "image_url", "input_image", "audio", "video"):
+                    continue
+                text = item.get("text")
+                if isinstance(text, str):
+                    cleaned = _strip_noise_text(text)
+                    if cleaned:
+                        parts.append(cleaned)
+        return _WHITESPACE_RE.sub(" ", " ".join(parts)).strip()[:_SEARCH_MAX_DOC_CHARS]
+    if isinstance(val, dict):
+        text = val.get("text")
+        if isinstance(text, str):
+            return _strip_noise_text(text)
+    return ""
+
+
+def extract_searchable_message_text(content_json) -> str:
+    """Extract clean plain text from a stored message's content_json (skipping base64/images)."""
+    if content_json is None:
+        return ""
+    if isinstance(content_json, str):
+        try:
+            decoded = json.loads(content_json)
+        except (json.JSONDecodeError, TypeError):
+            decoded = content_json
+    else:
+        decoded = content_json
+    return _extract_text_from_content_value(decoded)
+
+
+def _is_textual_mime(mime: str) -> bool:
+    low = (mime or "").split(";", 1)[0].strip().lower()
+    if not low:
+        return True
+    return low.startswith(_TEXTUAL_MIME_PREFIXES) or low in _TEXTUAL_MIMES
+
+
+def extract_searchable_extra(extra_json) -> tuple[str, str]:
+    """Return (titles, body) extracted from stored artifacts and attachment names."""
+    if not extra_json:
+        return "", ""
+    if isinstance(extra_json, str):
+        try:
+            items = json.loads(extra_json)
+        except (json.JSONDecodeError, TypeError):
+            return "", ""
+    else:
+        items = extra_json
+    if not isinstance(items, list):
+        return "", ""
+
+    titles: list[str] = []
+    bodies: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        item_type = str(item.get("type") or "").lower()
+        presentation = str(item.get("presentation") or "").lower()
+        if presentation == "artifact" or item_type in ("artifact", "textfile", "context"):
+            name = str(item.get("name") or item.get("title") or "").strip()
+            if name:
+                titles.append(name)
+            mime = str(item.get("mimeType") or item.get("mime_type") or "")
+            raw_content = item.get("content")
+            if isinstance(raw_content, str) and raw_content and _is_textual_mime(mime):
+                if not raw_content.lstrip().startswith("data:"):
+                    cleaned = _strip_noise_text(raw_content)
+                    if cleaned:
+                        bodies.append(cleaned)
+        elif item_type == "chat_attachment":
+            att = item.get("attachment")
+            if isinstance(att, dict):
+                name = str(att.get("name") or "").strip()
+                if name:
+                    titles.append(name)
+                text_content = att.get("textContent")
+                if isinstance(text_content, str) and text_content:
+                    cleaned = _strip_noise_text(text_content)
+                    if cleaned:
+                        bodies.append(cleaned)
+
+    title_str = _WHITESPACE_RE.sub(" ", " ".join(titles)).strip()[:4096]
+    body_str = _WHITESPACE_RE.sub(" ", " ".join(bodies)).strip()[:_SEARCH_MAX_DOC_CHARS]
+    return title_str, body_str
+
+
+def _parse_iso_to_ms(value) -> int:
+    if not isinstance(value, str) or not value:
+        return 0
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return 0
+
+
+def _effective_updated_ms(last_modified_ms, updated_at) -> int:
+    if isinstance(last_modified_ms, (int, float)) and last_modified_ms > 0:
+        return int(last_modified_ms)
+    return _parse_iso_to_ms(updated_at)
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def make_search_snippet(text: str, terms: list[str], max_chars: int = _SEARCH_SNIPPET_CHARS) -> str:
+    """Return a concise excerpt centered around the first matching query term."""
+    clean = _WHITESPACE_RE.sub(" ", (text or "")).strip()
+    if not clean:
+        return ""
+    if len(clean) <= max_chars:
+        return clean
+    lower = clean.lower()
+    best_pos = -1
+    for term in terms:
+        t = term.lower()
+        if not t:
+            continue
+        pos = lower.find(t)
+        if pos != -1 and (best_pos == -1 or pos < best_pos):
+            best_pos = pos
+    if best_pos == -1:
+        return clean[: max_chars - 1].rstrip() + "…"
+    lead = max(24, max_chars // 3)
+    start = max(0, best_pos - lead)
+    end = min(len(clean), start + max_chars)
+    if end == len(clean):
+        start = max(0, end - max_chars)
+    # Snap start/end gently to nearby word boundaries when possible.
+    if start > 0:
+        space = clean.find(" ", start, min(len(clean), start + 18))
+        if space != -1 and space < best_pos:
+            start = space + 1
+    if end < len(clean):
+        space = clean.rfind(" ", max(start, end - 18), end)
+        if space != -1 and space > best_pos:
+            end = space
+    excerpt = clean[start:end].strip()
+    if start > 0:
+        excerpt = "…" + excerpt
+    if end < len(clean):
+        excerpt = excerpt + "…"
+    return excerpt
 
 
 def utcnow():
@@ -105,6 +305,191 @@ class HistoryStore:
                 """
             )
             self._migrate_tree_columns(conn)
+            self._init_search_index(conn)
+
+    def _init_search_index(self, conn):
+        """Idempotently create the external-content FTS5 search index and backfill if empty."""
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS history_fts_docs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_hash TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                message_id TEXT NOT NULL DEFAULT '',
+                kind TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                body TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_fts_docs_user_conv
+                ON history_fts_docs(user_hash, conversation_id);
+            CREATE INDEX IF NOT EXISTS idx_history_fts_docs_conv_msg
+                ON history_fts_docs(conversation_id, message_id, kind);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(
+                title,
+                body,
+                content='history_fts_docs',
+                content_rowid='id',
+                tokenize='unicode61 remove_diacritics 2'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS history_fts_ai AFTER INSERT ON history_fts_docs BEGIN
+                INSERT INTO history_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_fts_ad AFTER DELETE ON history_fts_docs BEGIN
+                INSERT INTO history_fts(history_fts, rowid, title, body)
+                VALUES('delete', old.id, old.title, old.body);
+            END;
+            CREATE TRIGGER IF NOT EXISTS history_fts_au AFTER UPDATE ON history_fts_docs BEGIN
+                INSERT INTO history_fts(history_fts, rowid, title, body)
+                VALUES('delete', old.id, old.title, old.body);
+                INSERT INTO history_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+            END;
+            """
+        )
+        has_convs = conn.execute("SELECT 1 FROM conversations LIMIT 1").fetchone()
+        has_docs = conn.execute("SELECT 1 FROM history_fts_docs LIMIT 1").fetchone()
+        if has_convs and not has_docs:
+            self._rebuild_search_index_conn(conn)
+
+    def _rebuild_search_index_conn(self, conn):
+        conn.execute("DELETE FROM history_fts_docs")
+        conn.execute("INSERT INTO history_fts(history_fts) VALUES('rebuild')")
+        conv_rows = conn.execute(
+            "SELECT id, user_hash, title FROM conversations"
+        ).fetchall()
+        user_by_conv: dict[str, str] = {}
+        for crow in conv_rows:
+            cid = crow["id"]
+            uh = crow["user_hash"]
+            user_by_conv[cid] = uh
+            title = _WHITESPACE_RE.sub(" ", str(crow["title"] or "")).strip()
+            if title:
+                conn.execute(
+                    """
+                    INSERT INTO history_fts_docs (user_hash, conversation_id, message_id, kind, role, title, body)
+                    VALUES (?, ?, '', 'title', '', ?, '')
+                    """,
+                    (uh, cid, title),
+                )
+        msg_rows = conn.execute(
+            "SELECT id, conversation_id, role, type, content_json, extra_json FROM messages"
+        ).fetchall()
+        for mrow in msg_rows:
+            cid = mrow["conversation_id"]
+            uh = user_by_conv.get(cid)
+            if not uh:
+                continue
+            self._insert_message_search_docs(
+                conn,
+                uh,
+                cid,
+                mrow["id"],
+                mrow["role"],
+                mrow["type"],
+                mrow["content_json"],
+                mrow["extra_json"],
+            )
+
+    def rebuild_search_index(self):
+        """Force a full rebuild of the FTS5 search index."""
+        with self._lock, self._connect() as conn:
+            self._rebuild_search_index_conn(conn)
+
+    @staticmethod
+    def _sync_title_search_doc(conn, user_hash: str, conversation_id: str, title: str):
+        conn.execute(
+            "DELETE FROM history_fts_docs WHERE conversation_id = ? AND kind = 'title'",
+            (conversation_id,),
+        )
+        clean_title = _WHITESPACE_RE.sub(" ", str(title or "")).strip()
+        if clean_title:
+            conn.execute(
+                """
+                INSERT INTO history_fts_docs (user_hash, conversation_id, message_id, kind, role, title, body)
+                VALUES (?, ?, '', 'title', '', ?, '')
+                """,
+                (user_hash, conversation_id, clean_title),
+            )
+
+    @staticmethod
+    def _insert_message_search_docs(
+        conn,
+        user_hash: str,
+        conversation_id: str,
+        message_id: str,
+        role,
+        msg_type,
+        content_json,
+        extra_json,
+    ):
+        role_low = str(role or "").strip().lower()
+        type_low = str(msg_type or role or "").strip().lower()
+        if role_low in ("root", "tool") or type_low == "root":
+            return
+        body = extract_searchable_message_text(content_json)
+        if body:
+            conn.execute(
+                """
+                INSERT INTO history_fts_docs (user_hash, conversation_id, message_id, kind, role, title, body)
+                VALUES (?, ?, ?, 'message', ?, '', ?)
+                """,
+                (user_hash, conversation_id, message_id, role_low or "user", body),
+            )
+        extra_title, extra_body = extract_searchable_extra(extra_json)
+        if extra_title or extra_body:
+            conn.execute(
+                """
+                INSERT INTO history_fts_docs (user_hash, conversation_id, message_id, kind, role, title, body)
+                VALUES (?, ?, ?, 'artifact', ?, ?, ?)
+                """,
+                (user_hash, conversation_id, message_id, role_low or "assistant", extra_title, extra_body),
+            )
+
+    def _sync_message_search_docs(self, conn, user_hash: str, conversation_id: str, message_id: str):
+        conn.execute(
+            "DELETE FROM history_fts_docs WHERE conversation_id = ? AND message_id = ?",
+            (conversation_id, message_id),
+        )
+        row = conn.execute(
+            "SELECT role, type, content_json, extra_json FROM messages WHERE id = ? AND conversation_id = ?",
+            (message_id, conversation_id),
+        ).fetchone()
+        if not row:
+            return
+        self._insert_message_search_docs(
+            conn,
+            user_hash,
+            conversation_id,
+            message_id,
+            row["role"],
+            row["type"],
+            row["content_json"],
+            row["extra_json"],
+        )
+
+    @staticmethod
+    def _delete_conversation_search_docs(conn, conversation_ids):
+        ids = [cid for cid in conversation_ids if cid]
+        if not ids:
+            return
+        placeholders = ",".join("?" * len(ids))
+        conn.execute(
+            f"DELETE FROM history_fts_docs WHERE conversation_id IN ({placeholders})",
+            ids,
+        )
+
+    @staticmethod
+    def _delete_message_search_docs(conn, conversation_id: str, message_ids):
+        ids = [mid for mid in message_ids if mid]
+        if not ids:
+            return
+        placeholders = ",".join("?" * len(ids))
+        conn.execute(
+            f"DELETE FROM history_fts_docs WHERE conversation_id = ? AND message_id IN ({placeholders})",
+            [conversation_id, *ids],
+        )
 
     def _migrate_tree_columns(self, conn):
         """Idempotently add tree-aware columns. SQLite's ADD COLUMN has no
@@ -161,8 +546,15 @@ class HistoryStore:
                 """,
                 (conversation_id, user_hash, title or "New chat", model, now, now),
             )
+            self._sync_title_search_doc(conn, user_hash, conversation_id, title or "New chat")
             for message in messages or []:
-                self._insert_message(conn, conversation_id, message.get("role", "user"), message.get("content"))
+                self._insert_message(
+                    conn,
+                    user_hash,
+                    conversation_id,
+                    message.get("role", "user"),
+                    message.get("content"),
+                )
         return self.get_conversation(user_hash, conversation_id)
 
     def get_conversation(self, user_hash, conversation_id):
@@ -221,23 +613,36 @@ class HistoryStore:
                 values.append(model)
             values.append(conversation_id)
             conn.execute(f"UPDATE conversations SET {', '.join(updates)} WHERE id = ?", values)
+            if title is not None:
+                self._sync_title_search_doc(conn, user_hash, conversation_id, title or "New chat")
 
             if messages is not None:
                 conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
+                conn.execute(
+                    "DELETE FROM history_fts_docs WHERE conversation_id = ? AND kind != 'title'",
+                    (conversation_id,),
+                )
                 for message in messages:
-                    self._insert_message(conn, conversation_id, message.get("role", "user"), message.get("content"))
+                    self._insert_message(
+                        conn,
+                        user_hash,
+                        conversation_id,
+                        message.get("role", "user"),
+                        message.get("content"),
+                    )
         return self.get_conversation(user_hash, conversation_id)
 
     def delete_conversation(self, user_hash, conversation_id):
         with self._lock, self._connect() as conn:
             self._ensure_owner(conn, user_hash, conversation_id)
+            self._delete_conversation_search_docs(conn, [conversation_id])
             conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
 
     def append_message(self, user_hash, conversation_id, role, content, model=None):
         now = utcnow()
         with self._lock, self._connect() as conn:
             self._ensure_owner(conn, user_hash, conversation_id)
-            self._insert_message(conn, conversation_id, role, content)
+            self._insert_message(conn, user_hash, conversation_id, role, content)
             if model is not None:
                 conn.execute(
                     "UPDATE conversations SET model = ?, updated_at = ? WHERE id = ?",
@@ -249,14 +654,20 @@ class HistoryStore:
                     (now, conversation_id),
                 )
 
-    def _insert_message(self, conn, conversation_id, role, content):
+    def _insert_message(self, conn, user_hash, conversation_id, role, content):
+        msg_id = str(uuid.uuid4())
+        content_json = json.dumps(content)
         conn.execute(
             """
             INSERT INTO messages (id, conversation_id, role, content_json, created_at, timestamp_ms, children_json)
             VALUES (?, ?, ?, ?, ?, ?, '[]')
             """,
-            (str(uuid.uuid4()), conversation_id, role, json.dumps(content), utcnow(), now_ms()),
+            (msg_id, conversation_id, role, content_json, utcnow(), now_ms()),
         )
+        self._insert_message_search_docs(
+            conn, user_hash, conversation_id, msg_id, role, role, content_json, None
+        )
+        return msg_id
 
     # =====================================================================
     # Tree-aware API used by the stock llama.cpp webui via DatabaseService.
@@ -436,6 +847,7 @@ class HistoryStore:
                     (conv_id, user_hash, name, model, now, now,
                      last_modified, curr_node, forked_from, mcp_json),
                 )
+            self._sync_title_search_doc(conn, user_hash, conv_id, name)
         return self.get_conversation_tree(user_hash, conv_id)
 
     def patch_conversation_tree(self, user_hash, conversation_id, updates):
@@ -482,6 +894,9 @@ class HistoryStore:
                 values.append(now_ms())
             values.append(conversation_id)
             conn.execute(f"UPDATE conversations SET {', '.join(sets)} WHERE id = ?", values)
+            if "name" in updates or "title" in updates:
+                new_title = updates.get("name") if "name" in updates else updates.get("title")
+                self._sync_title_search_doc(conn, user_hash, conversation_id, new_title or "")
         return self.get_conversation_tree(user_hash, conversation_id)
 
     def get_conversation_memory_snapshot(self, user_hash, conversation_id):
@@ -524,6 +939,7 @@ class HistoryStore:
                         to_delete.append(child["id"])
                         queue.append(child["id"])
                 placeholders = ",".join("?" * len(to_delete))
+                self._delete_conversation_search_docs(conn, to_delete)
                 conn.execute(
                     f"DELETE FROM conversations WHERE id IN ({placeholders})",
                     to_delete,
@@ -538,6 +954,7 @@ class HistoryStore:
                     "UPDATE conversations SET forked_from_id = ? WHERE forked_from_id = ? AND user_hash = ?",
                     (new_parent, conversation_id, user_hash),
                 )
+                self._delete_conversation_search_docs(conn, [conversation_id])
                 conn.execute("DELETE FROM conversations WHERE id = ?", (conversation_id,))
 
     def create_message_branch(self, user_hash, conversation_id, payload):
@@ -585,6 +1002,7 @@ class HistoryStore:
                 "UPDATE conversations SET curr_node_id = ?, last_modified_ms = ?, updated_at = ? WHERE id = ?",
                 (msg_id, now_ms(), utcnow(), conversation_id),
             )
+            self._sync_message_search_docs(conn, user_hash, conversation_id, msg_id)
             row = conn.execute(
                 """
                 SELECT id, conversation_id, role, content_json, created_at,
@@ -697,6 +1115,8 @@ class HistoryStore:
                 "UPDATE conversations SET last_modified_ms = ?, updated_at = ? WHERE id = ?",
                 (now_ms(), utcnow(), conversation_id),
             )
+            if any(k in updates for k in ("content", "extra", "role", "type")):
+                self._sync_message_search_docs(conn, user_hash, conversation_id, message_id)
 
     def delete_message_tree(self, user_hash, conversation_id, message_id, cascade=False):
         """Delete a single message (unlinking from parent) or the whole subtree."""
@@ -730,6 +1150,7 @@ class HistoryStore:
                     ).fetchall()
                     queue.extend(child["id"] for child in child_rows)
                 placeholders = ",".join("?" * len(deleted))
+                self._delete_message_search_docs(conn, conversation_id, deleted)
                 conn.execute(
                     f"DELETE FROM messages WHERE id IN ({placeholders})",
                     deleted,
@@ -751,6 +1172,7 @@ class HistoryStore:
                     "UPDATE messages SET parent_id = ? WHERE parent_id = ? AND conversation_id = ?",
                     (parent_id, message_id, conversation_id),
                 )
+            self._delete_message_search_docs(conn, conversation_id, [message_id])
             conn.execute("DELETE FROM messages WHERE id = ?", (message_id,))
             if parent_id:
                 self._remove_child(conn, conversation_id, parent_id, message_id)
@@ -814,6 +1236,7 @@ class HistoryStore:
                 """,
                 (new_conv_id, user_hash, name or "Forked chat", now, now, now_ms_value, source_conversation_id),
             )
+            self._sync_title_search_doc(conn, user_hash, new_conv_id, name or "Forked chat")
 
             id_map = {old_id: str(uuid.uuid4()) for old_id in path_ids}
             previous_new_id = None
@@ -839,6 +1262,16 @@ class HistoryStore:
                 )
                 if previous_new_id:
                     self._append_child(conn, new_conv_id, previous_new_id, new_id)
+                self._insert_message_search_docs(
+                    conn,
+                    user_hash,
+                    new_conv_id,
+                    new_id,
+                    row["role"],
+                    row["type"],
+                    row["content_json"],
+                    extra,
+                )
                 previous_new_id = new_id
 
             conn.execute(
@@ -1043,6 +1476,7 @@ class HistoryStore:
                         json.dumps(conv["mcpServerOverrides"]) if conv.get("mcpServerOverrides") is not None else None,
                     ),
                 )
+                self._sync_title_search_doc(conn, user_hash, conv_id, conv.get("name") or "New chat")
                 for index, msg in enumerate(messages):
                     source_id = msg.get("id") or f"__missing_{index}"
                     children = [id_map[child] for child in (msg.get("children") or [])]
@@ -1078,6 +1512,16 @@ class HistoryStore:
                             msg.get("model"),
                         ),
                     )
+                    self._insert_message_search_docs(
+                        conn,
+                        user_hash,
+                        conv_id,
+                        id_map[source_id],
+                        msg.get("role") or "user",
+                        msg.get("type") or msg.get("role") or "user",
+                        json.dumps(content),
+                        json.dumps(extra) if extra is not None else None,
+                    )
                 imported += 1
         return {"imported": imported, "skipped": skipped}
 
@@ -1093,6 +1537,369 @@ class HistoryStore:
                 (message_id, user_hash),
             ).fetchone()
             return row["conversation_id"] if row else None
+
+    @staticmethod
+    def _encode_list_cursor(ms: int, updated_at: str, conv_id: str) -> str:
+        raw = json.dumps({"ms": ms, "u": updated_at, "id": conv_id}, separators=(",", ":")).encode("utf-8")
+        return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+    @staticmethod
+    def _decode_list_cursor(cursor: str | None) -> tuple[int, str, str] | None:
+        if not isinstance(cursor, str) or not cursor.strip():
+            return None
+        padded = cursor.strip() + "=" * (-len(cursor.strip()) % 4)
+        try:
+            data = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        except Exception:
+            raise ValueError("Invalid pagination cursor")
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("ms"), int)
+            or not isinstance(data.get("u"), str)
+            or not isinstance(data.get("id"), str)
+        ):
+            raise ValueError("Invalid pagination cursor")
+        return data["ms"], data["u"], data["id"]
+
+    _EFFECTIVE_UPDATED_MS_SQL = (
+        "COALESCE(NULLIF(c.last_modified_ms, 0), "
+        "CAST(unixepoch(c.updated_at) * 1000 AS INTEGER), 0)"
+    )
+
+    def list_conversations_paged(
+        self,
+        user_hash: str,
+        *,
+        limit: int = 20,
+        cursor: str | None = None,
+        model: str | None = None,
+    ) -> dict:
+        """List conversations newest-first with deterministic cursor pagination."""
+        clamped = max(1, min(50, int(limit)))
+        decoded = self._decode_list_cursor(cursor)
+        eff_sql = self._EFFECTIVE_UPDATED_MS_SQL
+        where = ["c.user_hash = ?"]
+        params: list = [user_hash]
+        if isinstance(model, str) and model.strip():
+            where.append("LOWER(COALESCE(c.model, '')) LIKE ? ESCAPE '\\'")
+            params.append(f"%{_escape_like(model.strip().lower())}%")
+        if decoded is not None:
+            c_ms, c_u, c_id = decoded
+            where.append(
+                f"""(
+                    {eff_sql} < ?
+                    OR ({eff_sql} = ? AND c.updated_at < ?)
+                    OR ({eff_sql} = ? AND c.updated_at = ? AND c.id < ?)
+                )"""
+            )
+            params.extend([c_ms, c_ms, c_u, c_ms, c_u, c_id])
+        params.append(clamped + 1)
+
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT
+                    c.id, c.title, c.model, c.created_at, c.updated_at, c.last_modified_ms,
+                    {eff_sql} AS eff_ms,
+                    (
+                        SELECT COUNT(*) FROM messages m
+                        WHERE m.conversation_id = c.id
+                          AND COALESCE(m.type, m.role) != 'root'
+                          AND LOWER(COALESCE(m.role, '')) != 'tool'
+                    ) AS message_count
+                FROM conversations c
+                WHERE {' AND '.join(where)}
+                ORDER BY eff_ms DESC, c.updated_at DESC, c.id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+
+        has_more = len(rows) > clamped
+        page_rows = rows[:clamped]
+        items = []
+        for row in page_rows:
+            updated_ms = int(row["eff_ms"] or 0) or _effective_updated_ms(
+                row["last_modified_ms"], row["updated_at"]
+            )
+            items.append(
+                {
+                    "conversationId": row["id"],
+                    "title": row["title"],
+                    "model": row["model"],
+                    "createdAt": row["created_at"],
+                    "updatedAt": row["updated_at"],
+                    "updatedAtMs": updated_ms,
+                    "messageCount": int(row["message_count"] or 0),
+                }
+            )
+        next_cursor = None
+        if has_more and page_rows:
+            last = page_rows[-1]
+            next_cursor = self._encode_list_cursor(
+                int(last["eff_ms"] or 0),
+                str(last["updated_at"] or ""),
+                str(last["id"]),
+            )
+        return {
+            "conversations": items,
+            "nextCursor": next_cursor,
+            "hasMore": has_more,
+        }
+
+    def search_conversations(
+        self,
+        user_hash: str,
+        query: str,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        model: str | None = None,
+        after_ms: int | None = None,
+        before_ms: int | None = None,
+        exclude_conversation_id: str | None = None,
+    ) -> dict:
+        """Full-text search across titles, message text, and artifacts for one account."""
+        clean_query = _WHITESPACE_RE.sub(" ", str(query or "")).strip()
+        if not clean_query:
+            return {"query": "", "results": [], "total": 0, "hasMore": False}
+
+        clamped_limit = max(1, min(50, int(limit)))
+        clamped_offset = max(0, int(offset))
+        raw_terms = [t for t in clean_query.split(" ") if t]
+        fts_tokens = _FTS_TOKEN_RE.findall(clean_query)
+        snippet_terms = raw_terms or fts_tokens
+
+        effective_ms_sql = self._EFFECTIVE_UPDATED_MS_SQL
+        conv_filters: list[str] = ["d.user_hash = ?"]
+        conv_params: list = [user_hash]
+        if isinstance(model, str) and model.strip():
+            conv_filters.append("LOWER(COALESCE(c.model, '')) LIKE ? ESCAPE '\\'")
+            conv_params.append(f"%{_escape_like(model.strip().lower())}%")
+        if isinstance(exclude_conversation_id, str) and exclude_conversation_id.strip():
+            conv_filters.append("c.id != ?")
+            conv_params.append(exclude_conversation_id.strip())
+        if after_ms is not None:
+            conv_filters.append(f"{effective_ms_sql} >= ?")
+            conv_params.append(int(after_ms))
+        if before_ms is not None:
+            conv_filters.append(f"{effective_ms_sql} <= ?")
+            conv_params.append(int(before_ms))
+        filter_sql = " AND ".join(conv_filters)
+
+        # Accumulate grouped matches by conversation_id.
+        grouped: dict[str, dict] = {}
+
+        def _record_row(row, rank_score: float, *, kind_count: int = 1):
+            cid = row["conversation_id"]
+            updated_ms = _effective_updated_ms(row["last_modified_ms"], row["updated_at"])
+            if after_ms is not None and updated_ms < after_ms:
+                return
+            if before_ms is not None and updated_ms > before_ms:
+                return
+            kind = str(row["kind"] or "message")
+            doc_score = rank_score + (6.0 if kind == "title" else (1.5 if kind == "artifact" else 0.0))
+            entry = grouped.get(cid)
+            if entry is None:
+                entry = {
+                    "conversationId": cid,
+                    "title": row["conv_title"],
+                    "model": row["model"],
+                    "createdAt": row["created_at"],
+                    "updatedAt": row["updated_at"],
+                    "updatedAtMs": updated_ms,
+                    "matchedIn": [],
+                    "messageId": None,
+                    "role": None,
+                    "snippet": "",
+                    "matchCount": 0,
+                    "_bestScore": doc_score,
+                    "_bestSnippetScore": -1e9,
+                    "_kindCounts": {},
+                }
+                grouped[cid] = entry
+            prev_kind_count = entry["_kindCounts"].get(kind, 0)
+            new_kind_count = max(prev_kind_count, max(1, int(kind_count)))
+            entry["_kindCounts"][kind] = new_kind_count
+            entry["matchCount"] = sum(entry["_kindCounts"].values())
+            if kind not in entry["matchedIn"]:
+                entry["matchedIn"].append(kind)
+            if doc_score > entry["_bestScore"]:
+                entry["_bestScore"] = doc_score
+            if kind != "title":
+                snippet_source = row["body"] or row["doc_title"] or ""
+                if kind == "artifact" and row["doc_title"] and row["body"]:
+                    # Prefer snippet from whichever field actually matched.
+                    low_terms = [t.lower() for t in snippet_terms]
+                    body_low = row["body"].lower()
+                    if any(t in body_low for t in low_terms):
+                        snippet_source = f"{row['doc_title']}: {make_search_snippet(row['body'], snippet_terms, 128)}"
+                    else:
+                        snippet_source = f"{row['doc_title']} — {row['body']}"
+                cand_score = rank_score + (0.5 if kind == "message" else 0.25)
+                if cand_score > entry["_bestSnippetScore"] and snippet_source:
+                    entry["_bestSnippetScore"] = cand_score
+                    entry["messageId"] = row["message_id"] or None
+                    entry["role"] = row["role"] or None
+                    entry["snippet"] = make_search_snippet(snippet_source, snippet_terms)
+
+        with self._lock, self._connect() as conn:
+            # 1. Fast FTS5 search with prefix matching.
+            # Deduplicate to the top-ranked row per (conversation_id, kind) in SQL after all
+            # filters so one long conversation with hundreds of matching turns cannot crowd out
+            # other matching conversations.
+            if fts_tokens:
+                fts_expr = " ".join(f'"{tok.replace(chr(34), "")}"*' for tok in fts_tokens if tok)
+                if fts_expr:
+                    try:
+                        fts_rows = conn.execute(
+                            f"""
+                            WITH fts_hits AS MATERIALIZED (
+                                SELECT
+                                    d.id AS doc_id,
+                                    d.conversation_id,
+                                    d.message_id,
+                                    d.kind,
+                                    d.role,
+                                    d.title AS doc_title,
+                                    d.body,
+                                    c.title AS conv_title,
+                                    c.model,
+                                    c.created_at,
+                                    c.updated_at,
+                                    c.last_modified_ms,
+                                    bm25(history_fts, 4.0, 1.0) AS rank
+                                FROM history_fts
+                                JOIN history_fts_docs d ON d.id = history_fts.rowid
+                                JOIN conversations c ON c.id = d.conversation_id
+                                WHERE history_fts MATCH ? AND {filter_sql}
+                            ),
+                            ranked AS (
+                                SELECT
+                                    conversation_id,
+                                    message_id,
+                                    kind,
+                                    role,
+                                    doc_title,
+                                    body,
+                                    conv_title,
+                                    model,
+                                    created_at,
+                                    updated_at,
+                                    last_modified_ms,
+                                    rank,
+                                    ROW_NUMBER() OVER (
+                                        PARTITION BY conversation_id, kind
+                                        ORDER BY rank ASC, doc_id DESC
+                                    ) AS rn,
+                                    COUNT(*) OVER (
+                                        PARTITION BY conversation_id, kind
+                                    ) AS kind_count
+                                FROM fts_hits
+                            )
+                            SELECT
+                                conversation_id, message_id, kind, role, doc_title, body,
+                                conv_title, model, created_at, updated_at, last_modified_ms,
+                                rank, kind_count
+                            FROM ranked
+                            WHERE rn = 1
+                            """,
+                            [fts_expr, *conv_params],
+                        ).fetchall()
+                        for r in fts_rows:
+                            rank_val = float(r["rank"]) if r["rank"] is not None else 0.0
+                            _record_row(r, max(0.5, -rank_val), kind_count=r["kind_count"])
+                    except sqlite3.OperationalError:
+                        pass
+
+            # 2. Substring pass on clean `history_fts_docs` text (independent of `limit`/`offset`)
+            # so CJK/Korean inflections, mid-word snake_case substrings (e.g. `render` in
+            # `html_render`), and punctuation (e.g. `v1.8.1`, `chat.lost.plus`) always match
+            # consistently across pages without scanning base64 blobs.
+            unique_terms = list(dict.fromkeys(t.lower() for t in raw_terms if t))
+            if unique_terms:
+                like_clauses = []
+                like_params: list = []
+                doc_any_clauses = []
+                doc_any_params: list = []
+                for term in unique_terms:
+                    pat = f"%{_escape_like(term)}%"
+                    like_clauses.append(
+                        "(LOWER(d.title) LIKE ? ESCAPE '\\' OR LOWER(d.body) LIKE ? ESCAPE '\\' OR LOWER(c.title) LIKE ? ESCAPE '\\')"
+                    )
+                    like_params.extend([pat, pat, pat])
+                    doc_any_clauses.append(
+                        "(LOWER(d.title) LIKE ? ESCAPE '\\' OR LOWER(d.body) LIKE ? ESCAPE '\\')"
+                    )
+                    doc_any_params.extend([pat, pat])
+                like_sql = " AND ".join(like_clauses)
+                doc_attr_sql = f"(d.kind = 'title' OR {' OR '.join(doc_any_clauses)})"
+                sub_rows = conn.execute(
+                    f"""
+                    WITH ranked AS (
+                        SELECT
+                            d.conversation_id,
+                            d.message_id,
+                            d.kind,
+                            d.role,
+                            d.title AS doc_title,
+                            d.body,
+                            c.title AS conv_title,
+                            c.model,
+                            c.created_at,
+                            c.updated_at,
+                            c.last_modified_ms,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY d.conversation_id, d.kind
+                                ORDER BY d.id DESC
+                            ) AS rn,
+                            COUNT(*) OVER (
+                                PARTITION BY d.conversation_id, d.kind
+                            ) AS kind_count
+                        FROM history_fts_docs d
+                        JOIN conversations c ON c.id = d.conversation_id
+                        WHERE {filter_sql} AND {like_sql} AND {doc_attr_sql}
+                    )
+                    SELECT
+                        conversation_id, message_id, kind, role, doc_title, body,
+                        conv_title, model, created_at, updated_at, last_modified_ms,
+                        kind_count
+                    FROM ranked
+                    WHERE rn = 1
+                    """,
+                    [*conv_params, *like_params, *doc_any_params],
+                ).fetchall()
+                for r in sub_rows:
+                    _record_row(r, 0.05, kind_count=r["kind_count"])
+
+        ordered = sorted(
+            grouped.values(),
+            key=lambda item: (-item["_bestScore"], -item["updatedAtMs"], item["conversationId"]),
+        )
+        total = len(ordered)
+        page = ordered[clamped_offset : clamped_offset + clamped_limit]
+        results = [
+            {
+                "conversationId": item["conversationId"],
+                "title": item["title"],
+                "model": item["model"],
+                "createdAt": item["createdAt"],
+                "updatedAt": item["updatedAt"],
+                "updatedAtMs": item["updatedAtMs"],
+                "matchedIn": item["matchedIn"],
+                "messageId": item["messageId"],
+                "role": item["role"],
+                "snippet": item["snippet"],
+                "matchCount": item["matchCount"],
+            }
+            for item in page
+        ]
+        return {
+            "query": clean_query,
+            "results": results,
+            "total": total,
+            "hasMore": clamped_offset + len(results) < total,
+        }
 
     @staticmethod
     def _validate_fork_parent(conn, user_hash, conversation_id, parent_id):
