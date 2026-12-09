@@ -526,3 +526,40 @@ def test_long_conversation_does_not_crowd_out_older_matches_or_date_bounds(tmp_p
     assert sub_bounded["results"][0]["conversationId"] == "conv-older"
 
 
+def test_fts_diacritics_and_mixed_legacy_tree_paging(tmp_path):
+    store = HistoryStore(path=str(tmp_path / "mixed.sqlite3"))
+    u = account_hash("mixed-user")
+
+    # Diacritics normalization proves the FTS5 path (not just LIKE fallback) executed cleanly.
+    _make_tree_conv(
+        store,
+        u,
+        "conv-old-tree",
+        "Café Recipes",
+        [{"id": "cafe-1", "role": "user", "content": "crème brûlée tips"}],
+        last_modified=1_700_000_000_000,  # Nov 2023
+    )
+    cafe_res = store.search_conversations(u, "cafe")
+    assert cafe_res["total"] == 1
+    assert cafe_res["results"][0]["conversationId"] == "conv-old-tree"
+    brulee_res = store.search_conversations(u, "brulee")
+    assert brulee_res["total"] == 1
+    assert brulee_res["results"][0]["conversationId"] == "conv-old-tree"
+
+    # Legacy create_conversation() leaves last_modified_ms NULL; it must still sort above Nov 2023.
+    legacy = store.create_conversation(
+        u,
+        title="Brand New Legacy Chat",
+        messages=[{"role": "user", "content": "hello from legacy API"}],
+    )
+    page1 = store.list_conversations_paged(u, limit=1)
+    assert [c["conversationId"] for c in page1["conversations"]] == [legacy["id"]]
+    assert page1["hasMore"] is True
+    assert page1["nextCursor"]
+
+    page2 = store.list_conversations_paged(u, limit=1, cursor=page1["nextCursor"])
+    assert [c["conversationId"] for c in page2["conversations"]] == ["conv-old-tree"]
+    assert page2["hasMore"] is False
+
+
+

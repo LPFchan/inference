@@ -1562,6 +1562,11 @@ class HistoryStore:
             raise ValueError("Invalid pagination cursor")
         return data["ms"], data["u"], data["id"]
 
+    _EFFECTIVE_UPDATED_MS_SQL = (
+        "COALESCE(NULLIF(c.last_modified_ms, 0), "
+        "CAST(unixepoch(c.updated_at) * 1000 AS INTEGER), 0)"
+    )
+
     def list_conversations_paged(
         self,
         user_hash: str,
@@ -1573,6 +1578,7 @@ class HistoryStore:
         """List conversations newest-first with deterministic cursor pagination."""
         clamped = max(1, min(50, int(limit)))
         decoded = self._decode_list_cursor(cursor)
+        eff_sql = self._EFFECTIVE_UPDATED_MS_SQL
         where = ["c.user_hash = ?"]
         params: list = [user_hash]
         if isinstance(model, str) and model.strip():
@@ -1581,10 +1587,10 @@ class HistoryStore:
         if decoded is not None:
             c_ms, c_u, c_id = decoded
             where.append(
-                """(
-                    COALESCE(c.last_modified_ms, 0) < ?
-                    OR (COALESCE(c.last_modified_ms, 0) = ? AND c.updated_at < ?)
-                    OR (COALESCE(c.last_modified_ms, 0) = ? AND c.updated_at = ? AND c.id < ?)
+                f"""(
+                    {eff_sql} < ?
+                    OR ({eff_sql} = ? AND c.updated_at < ?)
+                    OR ({eff_sql} = ? AND c.updated_at = ? AND c.id < ?)
                 )"""
             )
             params.extend([c_ms, c_ms, c_u, c_ms, c_u, c_id])
@@ -1595,6 +1601,7 @@ class HistoryStore:
                 f"""
                 SELECT
                     c.id, c.title, c.model, c.created_at, c.updated_at, c.last_modified_ms,
+                    {eff_sql} AS eff_ms,
                     (
                         SELECT COUNT(*) FROM messages m
                         WHERE m.conversation_id = c.id
@@ -1603,7 +1610,7 @@ class HistoryStore:
                     ) AS message_count
                 FROM conversations c
                 WHERE {' AND '.join(where)}
-                ORDER BY COALESCE(c.last_modified_ms, 0) DESC, c.updated_at DESC, c.id DESC
+                ORDER BY eff_ms DESC, c.updated_at DESC, c.id DESC
                 LIMIT ?
                 """,
                 params,
@@ -1613,7 +1620,9 @@ class HistoryStore:
         page_rows = rows[:clamped]
         items = []
         for row in page_rows:
-            updated_ms = _effective_updated_ms(row["last_modified_ms"], row["updated_at"])
+            updated_ms = int(row["eff_ms"] or 0) or _effective_updated_ms(
+                row["last_modified_ms"], row["updated_at"]
+            )
             items.append(
                 {
                     "conversationId": row["id"],
@@ -1629,7 +1638,7 @@ class HistoryStore:
         if has_more and page_rows:
             last = page_rows[-1]
             next_cursor = self._encode_list_cursor(
-                int(last["last_modified_ms"] or 0),
+                int(last["eff_ms"] or 0),
                 str(last["updated_at"] or ""),
                 str(last["id"]),
             )
@@ -1662,10 +1671,7 @@ class HistoryStore:
         fts_tokens = _FTS_TOKEN_RE.findall(clean_query)
         snippet_terms = raw_terms or fts_tokens
 
-        effective_ms_sql = (
-            "COALESCE(NULLIF(c.last_modified_ms, 0), "
-            "CAST(unixepoch(c.updated_at) * 1000 AS INTEGER), 0)"
-        )
+        effective_ms_sql = self._EFFECTIVE_UPDATED_MS_SQL
         conv_filters: list[str] = ["d.user_hash = ?"]
         conv_params: list = [user_hash]
         if isinstance(model, str) and model.strip():
@@ -1749,8 +1755,9 @@ class HistoryStore:
                     try:
                         fts_rows = conn.execute(
                             f"""
-                            WITH ranked AS (
+                            WITH fts_hits AS MATERIALIZED (
                                 SELECT
+                                    d.id AS doc_id,
                                     d.conversation_id,
                                     d.message_id,
                                     d.kind,
@@ -1762,18 +1769,34 @@ class HistoryStore:
                                     c.created_at,
                                     c.updated_at,
                                     c.last_modified_ms,
-                                    bm25(history_fts, 4.0, 1.0) AS rank,
-                                    ROW_NUMBER() OVER (
-                                        PARTITION BY d.conversation_id, d.kind
-                                        ORDER BY bm25(history_fts, 4.0, 1.0) ASC, d.id DESC
-                                    ) AS rn,
-                                    COUNT(*) OVER (
-                                        PARTITION BY d.conversation_id, d.kind
-                                    ) AS kind_count
+                                    bm25(history_fts, 4.0, 1.0) AS rank
                                 FROM history_fts
                                 JOIN history_fts_docs d ON d.id = history_fts.rowid
                                 JOIN conversations c ON c.id = d.conversation_id
                                 WHERE history_fts MATCH ? AND {filter_sql}
+                            ),
+                            ranked AS (
+                                SELECT
+                                    conversation_id,
+                                    message_id,
+                                    kind,
+                                    role,
+                                    doc_title,
+                                    body,
+                                    conv_title,
+                                    model,
+                                    created_at,
+                                    updated_at,
+                                    last_modified_ms,
+                                    rank,
+                                    ROW_NUMBER() OVER (
+                                        PARTITION BY conversation_id, kind
+                                        ORDER BY rank ASC, doc_id DESC
+                                    ) AS rn,
+                                    COUNT(*) OVER (
+                                        PARTITION BY conversation_id, kind
+                                    ) AS kind_count
+                                FROM fts_hits
                             )
                             SELECT
                                 conversation_id, message_id, kind, role, doc_title, body,
