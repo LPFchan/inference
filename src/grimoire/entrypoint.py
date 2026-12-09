@@ -243,16 +243,24 @@ async def _record_response_stream(
     record_usage=True,
 ):
     del conversation_id, payload, record_history
+    usage_head = bytearray()
     usage_tail = bytearray()
+    head_limit = min(MAX_USAGE_CAPTURE_BYTES, 64 * 1024) if MAX_USAGE_CAPTURE_BYTES > 0 else 0
+    truncated = False
     try:
         async for chunk in stream:
             if MAX_USAGE_CAPTURE_BYTES > 0:
+                if len(usage_head) < head_limit:
+                    usage_head.extend(chunk[: head_limit - len(usage_head)])
                 usage_tail.extend(chunk)
                 if len(usage_tail) > MAX_USAGE_CAPTURE_BYTES:
                     del usage_tail[:len(usage_tail) - MAX_USAGE_CAPTURE_BYTES]
+                    truncated = True
             yield chunk
     finally:
         usage = _extract_usage(bytes(usage_tail))
+        if not usage and truncated and usage_head:
+            usage = _extract_usage(bytes(usage_head))
         if usage and record_usage:
             usage_store.record(
                 user_hash,

@@ -215,18 +215,33 @@ def test_internal_secret_auth_valid_invalid_missing_and_mcp_rejection(monkeypatc
     client = httpx.AsyncClient(transport=httpx.MockTransport(fail_hub))
     monkeypatch.setattr(auth, "get_proxy_client", lambda: client)
 
-    # 1. Valid secret + sub + role succeeds without hitting auth hub
+    # 1. Valid secret + sub on allowed route succeeds without hitting auth hub,
+    #    and ALWAYS downgrades caller-supplied administrator role to "user".
     ident = asyncio.run(
         auth.authenticate_public(
             _raw_request({
                 config.INTERNAL_SECRET_HEADER: "s3cr3t-val",
                 config.INTERNAL_AUTH_SUB_HEADER: "svc-user",
                 config.INTERNAL_AUTH_ROLE_HEADER: "administrator",
-            })
+            }),
+            allow_internal_secret=True,
         )
     )
     assert ident.sub == "svc-user"
-    assert ident.role == "administrator"
+    assert ident.role == "user"
+
+    # 1b. Valid secret on a non-allowed endpoint (default allow_internal_secret=False) -> 403
+    with pytest.raises(HTTPException) as exc_disallowed:
+        asyncio.run(
+            auth.authenticate_public(
+                _raw_request({
+                    config.INTERNAL_SECRET_HEADER: "s3cr3t-val",
+                    config.INTERNAL_AUTH_SUB_HEADER: "svc-user",
+                    config.INTERNAL_AUTH_ROLE_HEADER: "administrator",
+                })
+            )
+        )
+    assert exc_disallowed.value.status_code == 403
 
     # 2. Invalid secret -> 401 (never falls back to cookie)
     with pytest.raises(HTTPException) as exc_bad:
@@ -236,7 +251,8 @@ def test_internal_secret_auth_valid_invalid_missing_and_mcp_rejection(monkeypatc
                     config.INTERNAL_SECRET_HEADER: "wrong-secret",
                     config.INTERNAL_AUTH_SUB_HEADER: "svc-user",
                     "Cookie": f"{config.AUTH_COOKIE_NAME}=valid-cookie",
-                })
+                }),
+                allow_internal_secret=True,
             )
         )
     assert exc_bad.value.status_code == 401
@@ -245,7 +261,8 @@ def test_internal_secret_auth_valid_invalid_missing_and_mcp_rejection(monkeypatc
     with pytest.raises(HTTPException) as exc_nosub:
         asyncio.run(
             auth.authenticate_public(
-                _raw_request({config.INTERNAL_SECRET_HEADER: "s3cr3t-val"})
+                _raw_request({config.INTERNAL_SECRET_HEADER: "s3cr3t-val"}),
+                allow_internal_secret=True,
             )
         )
     assert exc_nosub.value.status_code == 401
@@ -258,7 +275,8 @@ def test_internal_secret_auth_valid_invalid_missing_and_mcp_rejection(monkeypatc
                 _raw_request({
                     config.INTERNAL_SECRET_HEADER: "anything",
                     config.INTERNAL_AUTH_SUB_HEADER: "svc-user",
-                })
+                }),
+                allow_internal_secret=True,
             )
         )
     assert exc_unconf.value.status_code == 401
@@ -277,6 +295,51 @@ def test_internal_secret_auth_valid_invalid_missing_and_mcp_rejection(monkeypatc
     assert exc_mcp.value.status_code == 401
 
     asyncio.run(client.aclose())
+
+
+def test_internal_secret_allowed_only_on_inference_routes_and_downgrades_admin_role(monkeypatch):
+    captured = _install_fake_upstream(monkeypatch)
+    monkeypatch.setattr(config, "INTERNAL_SECRET", "s3cr3t-val")
+    monkeypatch.setattr(config, "CHAT_SERVER_URL", "http://chat-server.internal:9002")
+
+    internal_admin_headers = {
+        config.INTERNAL_SECRET_HEADER: "s3cr3t-val",
+        config.INTERNAL_AUTH_SUB_HEADER: "chat-svc",
+        config.INTERNAL_AUTH_ROLE_HEADER: "administrator",
+    }
+
+    client = TestClient(proxy_app.app)
+
+    # Allowed inference-consumption routes succeed with role pinned to "user".
+    for method, path, kwargs in (
+        ("POST", "/v1/chat/completions", {"json": {"model": "m1", "messages": []}}),
+        ("GET", "/v1/models", {}),
+        ("GET", "/models", {}),
+    ):
+        resp = client.request(method, path, headers=internal_admin_headers, **kwargs)
+        assert resp.status_code == 200, f"{method} {path}"
+        assert captured[-1]["headers"][config.INTERNAL_AUTH_SUB_HEADER] == "chat-svc"
+        assert captured[-1]["headers"][config.INTERNAL_AUTH_ROLE_HEADER] == "user"
+        assert config.INTERNAL_SECRET_HEADER not in captured[-1]["headers"]
+
+    # Admin, control-plane, auth, and Chat endpoints reject internal-secret auth with 403.
+    for method, path in (
+        ("POST", "/restart"),
+        ("GET", "/presets"),
+        ("PUT", "/presets/p1"),
+        ("GET", "/registry"),
+        ("GET", "/plugins"),
+        ("GET", "/stats/plugins"),
+        ("POST", "/models/load"),
+        ("POST", "/switch/m1"),
+        ("POST", "/stop/m1"),
+        ("GET", "/alpha"),
+        ("POST", "/ingest"),
+        ("GET", "/auth/me"),
+        ("GET", "/history"),
+    ):
+        resp = client.request(method, path, headers=internal_admin_headers)
+        assert resp.status_code == 403, f"{method} {path} should reject internal secret with 403"
 
 
 def test_external_requests_cannot_spoof_internal_headers():

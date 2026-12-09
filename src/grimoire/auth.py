@@ -49,7 +49,11 @@ def _explicit_credentials(headers: Mapping[str, str]) -> dict[str, str] | None:
     return None
 
 
-async def authenticate_public(request: Request) -> AuthIdentity:
+async def authenticate_public(
+    request: Request,
+    *,
+    allow_internal_secret: bool = False,
+) -> AuthIdentity:
     """Validate a public request with common auth, failing closed."""
     internal_secret = request.headers.get(config.INTERNAL_SECRET_HEADER)
     if internal_secret is not None:
@@ -58,12 +62,16 @@ async def authenticate_public(request: Request) -> AuthIdentity:
         sub = request.headers.get(config.INTERNAL_AUTH_SUB_HEADER, "")
         if not sub:
             raise HTTPException(status_code=401, detail="Missing internal identity")
-        role = request.headers.get(config.INTERNAL_AUTH_ROLE_HEADER, "") or "user"
+        if not allow_internal_secret:
+            raise HTTPException(
+                status_code=403,
+                detail="Internal credentials are not permitted on this endpoint",
+            )
         return AuthIdentity(
             sub=sub,
             email="",
             name="",
-            role=role,
+            role="user",
             services=(config.AUTH_VISIBILITY_KEY,),
         )
 

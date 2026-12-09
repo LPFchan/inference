@@ -162,6 +162,11 @@ def _is_inference_path(path: str) -> bool:
     return first in _INFERENCE_FIRST_SEGMENTS
 
 
+def _allows_internal_secret(method: str, path: str) -> bool:
+    """Return True only for non-/v1 inference-consumption routes permitted to use internal secret."""
+    return method == "GET" and path.strip("/") == "models"
+
+
 async def _forward_to_upstream(
     request: Request,
     path: str,
@@ -289,7 +294,7 @@ async def _forward_public_to_chat_server(request: Request, path: str) -> Streami
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
 async def proxy_v1(request: Request, path: str):
-    identity = await authenticate_public(request)
+    identity = await authenticate_public(request, allow_internal_secret=True)
     _enforce_expected_identity(request, identity)
     body = await request.body()
 
@@ -556,8 +561,10 @@ def _login_url(request: Request, return_to: str | None = None) -> str:
     return f"{config.AUTH_ORIGIN}/login?to={urllib.parse.quote(target, safe='')}"
 
 
-async def _browser_identity(request: Request):
+async def _browser_identity(request: Request, *, allow_internal_secret: bool = False):
     try:
+        if allow_internal_secret:
+            return await authenticate_public(request, allow_internal_secret=True)
         return await authenticate_public(request)
     except HTTPException as exc:
         accepts_html = "text/html" in request.headers.get("accept", "")
@@ -691,7 +698,10 @@ async def proxy_rest(request: Request, path: str):
         if config.CHAT_SERVER_URL:
             return await _forward_public_to_chat_server(request, path)
         return _serve_public_webui_file("apple-touch-icon.png", "image/png", "public, max-age=3600")
-    identity = await _browser_identity(request)
+    identity = await _browser_identity(
+        request,
+        allow_internal_secret=_allows_internal_secret(request.method, path),
+    )
     if isinstance(identity, Response):
         return identity
     _enforce_expected_identity(request, identity)
