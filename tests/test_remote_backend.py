@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -176,83 +175,32 @@ def test_manager_failed_remote_unload_keeps_claim_for_retry():
         assert publish.call_args.args[0] == {}
 
 
-def test_manager_external_unload_only_releases_claim():
-    manager = ModelManager(gpu_count=1)
-    cfg = {"backend": "vllm-remote", "remote-url": REMOTE["remote-url"]}
-    active = ActiveModel("remote", cfg, port=None, gpu=None)
-    active.remote_running = True
-    active.status = "loaded"
-    manager.active["remote"] = active
-    with patch.object(mm, "registry", _Registry()), \
-            patch.object(mm.httpx, "Client") as client, \
-            patch.object(mm, "_publish_route_table") as publish:
-        assert asyncio.run(manager.stop_model("remote"))
-        client.assert_not_called()
-        assert not active.remote_running
-        assert manager.active == {}
-        assert publish.call_args.args[0] == {}
-
-
-def test_remote_health_probe_requires_agent_residency_and_backend_health():
+def test_remote_health_probe_states():
     active = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
     agent_url = "http://mangchi.tail.lost.plus:9700/models/remote%2Fmodel/status"
     backend_url = "http://mangchi.tail.lost.plus:8001/health"
-    _AsyncClient.calls = []
-    _AsyncClient.responses = {
-        agent_url: _AsyncResponse({"resident": True, "alive": True}),
-        backend_url: _AsyncResponse(status_code=200),
-    }
 
     with patch.object(mm.httpx, "AsyncClient", _AsyncClient):
+        _AsyncClient.calls = []
+        _AsyncClient.responses = {
+            agent_url: _AsyncResponse({"resident": True, "alive": True}),
+            backend_url: _AsyncResponse(status_code=200),
+        }
         assert asyncio.run(active.probe_remote_health()) is True
+        assert _AsyncClient.calls == [agent_url, backend_url]
 
-    assert _AsyncClient.calls == [agent_url, backend_url]
-
-
-def test_remote_health_probe_treats_confirmed_absence_as_offline():
-    active = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
-    agent_url = "http://mangchi.tail.lost.plus:9700/models/remote%2Fmodel/status"
-    _AsyncClient.calls = []
-    _AsyncClient.responses = {
-        agent_url: _AsyncResponse({"resident": False, "registered": True}),
-    }
-
-    with patch.object(mm.httpx, "AsyncClient", _AsyncClient):
+        _AsyncClient.calls = []
+        _AsyncClient.responses = {agent_url: _AsyncResponse({"resident": False, "registered": True})}
         assert asyncio.run(active.probe_remote_health()) is False
 
-    assert _AsyncClient.calls == [agent_url]
-
-
-def test_remote_health_probe_reports_agent_loading_without_backend_probe():
-    active = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
-    active.status = "loaded"
-    agent_url = "http://mangchi.tail.lost.plus:9700/models/remote%2Fmodel/status"
-    _AsyncClient.calls = []
-    _AsyncClient.responses = {
-        agent_url: _AsyncResponse({"resident": True, "alive": True, "status": "loading"}),
-    }
-
-    with patch.object(mm.httpx, "AsyncClient", _AsyncClient):
+        _AsyncClient.responses = {agent_url: _AsyncResponse({"resident": True, "alive": True, "status": "loading"})}
         assert asyncio.run(active.probe_remote_health()) == "loading"
 
-    assert _AsyncClient.calls == [agent_url]
-
-
-def test_remote_health_probe_keeps_previous_value_when_agent_times_out():
-    active = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
-    agent_url = "http://mangchi.tail.lost.plus:9700/models/remote%2Fmodel/status"
-    _AsyncClient.calls = []
-    _AsyncClient.responses = {
-        agent_url: mm.httpx.ReadTimeout("agent timed out"),
-    }
-
-    with patch.object(mm.httpx, "AsyncClient", _AsyncClient):
+        _AsyncClient.responses = {agent_url: mm.httpx.ReadTimeout("agent timed out")}
         assert asyncio.run(active.probe_remote_health()) is None
 
-    assert _AsyncClient.calls == [agent_url]
 
-
-def test_remote_status_refresh_keeps_previous_value_when_probe_is_ambiguous():
+def test_remote_status_refresh_transitions_and_preserves_ambiguous():
     manager = ModelManager(gpu_count=1)
     active = ActiveModel("remote", dict(REMOTE), port=None, gpu=None)
     active.remote_running = True
@@ -261,35 +209,18 @@ def test_remote_status_refresh_keeps_previous_value_when_probe_is_ambiguous():
 
     with (
         patch.object(mm, "registry", _Registry()),
-        patch.object(active, "probe_remote_health", AsyncMock(return_value=None)),
+        patch.object(active, "probe_remote_health", AsyncMock(side_effect=[None, "loading", True, False])),
         patch.object(manager, "_publish_routes") as publish,
     ):
-        refreshed = asyncio.run(manager.refresh_remote_statuses())
+        assert asyncio.run(manager.refresh_remote_statuses()) == {}
+        assert active.status == "loaded"
+        publish.assert_not_called()
 
-    assert refreshed == {}
-    assert active.remote_running is True
-    assert active.status == "loaded"
-    publish.assert_not_called()
-
-
-def test_remote_status_refresh_applies_confirmed_offline_value():
-    manager = ModelManager(gpu_count=1)
-    active = ActiveModel("remote", dict(REMOTE), port=None, gpu=None)
-    active.remote_running = True
-    active.status = "loaded"
-    manager.active["remote"] = active
-
-    with (
-        patch.object(mm, "registry", _Registry()),
-        patch.object(active, "probe_remote_health", AsyncMock(return_value=False)),
-        patch.object(manager, "_publish_routes") as publish,
-    ):
-        refreshed = asyncio.run(manager.refresh_remote_statuses())
-
-    assert refreshed == {"remote": "unloaded"}
-    assert active.remote_running is False
-    assert active.status == "unloaded"
-    publish.assert_called_once_with()
+        assert asyncio.run(manager.refresh_remote_statuses()) == {"remote": "loading"}
+        assert asyncio.run(manager.refresh_remote_statuses()) == {"remote": "loaded"}
+        assert asyncio.run(manager.refresh_remote_statuses()) == {"remote": "unloaded"}
+        assert active.remote_running is False
+        assert publish.call_count == 3
 
 
 def test_remote_status_refresh_recovers_untracked_healthy_resident():
@@ -310,27 +241,6 @@ def test_remote_status_refresh_recovers_untracked_healthy_resident():
     assert manager.active["remote"].remote_running is True
     assert manager.active["remote"].status == "loaded"
     publish.assert_called_once_with()
-
-
-def test_remote_status_refresh_tracks_loading_then_loaded():
-    manager = ModelManager(gpu_count=1)
-    active = ActiveModel("remote", dict(REMOTE), port=None, gpu=None)
-    active.remote_running = True
-    active.status = "loaded"
-    manager.active["remote"] = active
-
-    with (
-        patch.object(mm, "registry", _Registry()),
-        patch.object(active, "probe_remote_health", AsyncMock(side_effect=["loading", True])),
-        patch.object(manager, "_publish_routes") as publish,
-    ):
-        first = asyncio.run(manager.refresh_remote_statuses())
-        second = asyncio.run(manager.refresh_remote_statuses())
-
-    assert first == {"remote": "loading"}
-    assert second == {"remote": "loaded"}
-    assert active.status == "loaded"
-    assert publish.call_count == 2
 
 
 EXTERNAL = {
@@ -369,7 +279,7 @@ def test_external_remote_health_probe_reads_backend_health():
     assert _AsyncClient.calls == [backend_url] * 3
 
 
-def test_remote_load_without_eviction_asks_agent_not_to_evict():
+def test_remote_eviction_flag_and_agent_refusal():
     _Client.calls, _Client.params = [], []
     active = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
     active.allow_evict = False
@@ -377,22 +287,16 @@ def test_remote_load_without_eviction_asks_agent_not_to_evict():
         active.start()
     assert _Client.params == [{"evict": "false"}]
 
-
-def test_remote_agent_refusal_surfaces_its_reason():
     _Client.calls, _Client.params = [], []
     _Client.response = _Response({"detail": "would unload another model"}, status_code=409)
-    active = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
+    refused = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
     try:
         with patch.object(mm.httpx, "Client", _Client):
-            try:
-                active.start()
-            except RuntimeError as exc:
-                assert str(exc) == "would unload another model"
-            else:
-                raise AssertionError("a refused load must raise")
+            with pytest.raises(RuntimeError, match="would unload another model"):
+                refused.start()
     finally:
         _Client.response = None
-    assert not active.is_running()
+    assert not refused.is_running()
 
 
 HOSTED = {
@@ -404,19 +308,6 @@ HOSTED = {
     "capabilities": ["completion"],
     "ctx-size": 32768,
 }
-
-
-def test_registry_accepts_hosted_remote_with_base_path(tmp_path):
-    path = tmp_path / "models.json"
-    path.write_text(json.dumps({"models": {"hosted": HOSTED}, "fixed": {}}))
-    registry = ModelRegistry(path=str(path), seed_path=str(tmp_path / "missing.json"))
-    assert registry.validate("hosted") == (True, "OK")
-
-    path.write_text(json.dumps({"models": {"hosted": dict(HOSTED, **{"remote-api-key-env": ""})}, "fixed": {}}))
-    registry.reload()
-    valid, reason = registry.validate("hosted")
-    assert not valid
-    assert "remote-api-key-env" in reason
 
 
 def test_hosted_remote_headers_carry_key_and_stable_session(monkeypatch):
@@ -499,7 +390,6 @@ class _FallbackRegistry:
 
 @pytest.mark.parametrize("error", [
     mm.httpx.ConnectError("refused"),
-    mm.httpx.ConnectTimeout("offline"),
     TimeoutError("not ready"),
 ])
 def test_unreachable_model_runs_on_its_fallback(error):

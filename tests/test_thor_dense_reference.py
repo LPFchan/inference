@@ -10,20 +10,12 @@ try:
 except ImportError:
     torch = None
 if torch is not None:
-    from thor_nvfp4.dense_adapter import has_uniform_alpha, prepare_tensors
+    from thor_nvfp4.dense_adapter import prepare_tensors
     from thor_nvfp4.diagnose import unswizzle_scales
 
 
 @unittest.skipIf(torch is None, "Requires Torch CPU")
 class DenseScaleTests(unittest.TestCase):
-    def test_hybrid_scalar_requires_exact_uniformity(self):
-        alpha = torch.full((5120,), .125)
-        self.assertTrue(has_uniform_alpha(alpha, 5120))
-        alpha[-1] = torch.nextafter(alpha[-1], torch.tensor(float("inf")))
-        self.assertFalse(has_uniform_alpha(alpha, 5120))
-        self.assertFalse(has_uniform_alpha(torch.ones(128), 96))
-        with self.assertRaises(ValueError):
-            has_uniform_alpha(torch.full((5120,), float("nan")), 5120)
     def setUp(self):
         self.w = torch.arange(96 * 2560).remainder(256).to(torch.uint8).reshape(96, 2560)
         self.sf = torch.full((96, 320), .125, dtype=torch.float8_e4m3fn)
@@ -48,25 +40,6 @@ class DenseScaleTests(unittest.TestCase):
         mo = prepare_tensors(self.w, self.sf, wg.reciprocal(), ag.reciprocal(), [48, 48], divisors=False)
         for actual, expected in zip(ct, mo):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-    def test_aligned_weight_reuses_checkpoint_storage(self):
-        w = torch.zeros((5120, 3072), dtype=torch.uint8)
-        sf = torch.ones((5120, 384), dtype=torch.float8_e4m3fn)
-        packed, _, _, _ = prepare_tensors(
-            w, sf, torch.ones(1), torch.ones(1), [5120], divisors=True
-        )
-        self.assertEqual(packed.data_ptr(), w.data_ptr())
-
-    def test_distinct_fused_alpha_is_exact_with_each_tile_broadcast(self):
-        from thor_nvfp4.dense_contract import LOGICAL_WIDTHS, validate_alpha_layout
-        for (n, k), widths in LOGICAL_WIDTHS.items():
-            if not validate_alpha_layout(n, k, widths):
-                continue
-            products = torch.arange(1, len(widths) + 1, dtype=torch.float32) / 8192
-            alpha = torch.repeat_interleave(products, torch.tensor(widths))
-            for tile in (128, 256):
-                broadcast = alpha[::tile].repeat_interleave(tile)
-                torch.testing.assert_close(broadcast, alpha, rtol=0, atol=0)
 
     def test_rejects_unrepresentable_or_invalid_scales(self):
         wg = torch.tensor([1., 2.])

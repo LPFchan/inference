@@ -28,20 +28,13 @@ class RegistryResolveTests(unittest.TestCase):
             json.dump({"models": models}, f)
         return registry_mod.ModelRegistry(path=path, seed_path=None)
 
-    def test_resolve_exact_normalized_name(self):
-        reg = self._registry({"My-Model": {"file": "m.gguf"}})
+    def test_resolve_by_normalized_name_basename_alias_and_unknown(self):
+        reg = self._registry({
+            "My-Model": {"file": "gguf/My-Model-Q4_K_M.gguf", "aliases": ["nickname"]},
+        })
         self.assertEqual(reg.resolve("my-model"), "My-Model")
-
-    def test_resolve_by_file_basename(self):
-        reg = self._registry({"m": {"file": "gguf/My-Model-Q4_K_M.gguf"}})
-        self.assertEqual(reg.resolve("My-Model-Q4_K_M.gguf"), "m")
-
-    def test_resolve_by_alias(self):
-        reg = self._registry({"m": {"file": "m.gguf", "aliases": ["nickname"]}})
-        self.assertEqual(reg.resolve("nickname"), "m")
-
-    def test_resolve_returns_none_for_unknown(self):
-        reg = self._registry({"m": {"file": "m.gguf"}})
+        self.assertEqual(reg.resolve("My-Model-Q4_K_M.gguf"), "My-Model")
+        self.assertEqual(reg.resolve("nickname"), "My-Model")
         self.assertIsNone(reg.resolve("nobody"))
 
     def test_resolve_no_false_positive_substring(self):

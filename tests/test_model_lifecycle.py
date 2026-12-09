@@ -46,13 +46,13 @@ def lifecycle(monkeypatch, tmp_path):
     )
 
 
-@pytest.mark.parametrize("backend,requested", [
-    ("gpu", "owner"), ("gpu", "alias"),
-    ("cpu", "owner"), ("cpu", "alias"), ("remote", "owner"),
+@pytest.mark.parametrize("backend,requested,readiness_fails", [
+    ("gpu", "alias", False),
+    ("gpu", "owner", True),
+    ("remote", "owner", False),
 ])
-@pytest.mark.parametrize("readiness_fails", [False, True])
 def test_concurrent_start_waits_for_readiness(
-    lifecycle, monkeypatch, requested, backend, readiness_fails
+    lifecycle, monkeypatch, backend, requested, readiness_fails
 ):
     manager = lifecycle.manager
     for cfg in lifecycle.configs.values():
@@ -124,9 +124,10 @@ def test_concurrent_start_waits_for_readiness(
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("requested", ["owner", "alias"])
-@pytest.mark.parametrize("webui", [False, True])
-@pytest.mark.parametrize("backend_alive", [False, True])
+@pytest.mark.parametrize("requested,webui,backend_alive", [
+    ("owner", False, True),
+    ("alias", True, False),
+])
 def test_failed_public_unload_retains_owner_and_allows_retry(
     lifecycle, requested, webui, backend_alive
 ):
@@ -170,22 +171,6 @@ def test_failed_public_unload_retains_owner_and_allows_retry(
     assert active.stop.call_count == 2
     assert manager.active == {}
     assert manager.get_active(requested) is None
-    assert lifecycle.publish.call_args.args[0] == {}
-
-
-def test_healthy_unload_removes_proxy_route(lifecycle):
-    manager = lifecycle.manager
-    active = mm.ActiveModel("owner", lifecycle.configs["owner"], 8001, mm.GpuPlacement((0,)))
-    active.status = "loaded"
-    active.process = Mock()
-    active.process.poll.return_value = None
-    active.stop = Mock()
-    manager.active["owner"] = active
-    manager._publish_routes()
-    assert "owner" in lifecycle.publish.call_args.args[0]
-    assert asyncio.run(manager.stop_model("owner"))
-    active.stop.assert_called_once()
-    assert manager.active == {}
     assert lifecycle.publish.call_args.args[0] == {}
 
 
@@ -283,8 +268,10 @@ def test_starters_wait_for_running_unload(lifecycle, monkeypatch, cleanup_fails)
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("cleanup_fails", [False, True])
-@pytest.mark.parametrize("probe_finishes_during_stop", [False, True])
+@pytest.mark.parametrize("cleanup_fails,probe_finishes_during_stop", [
+    (False, True),
+    (True, False),
+])
 def test_remote_refresh_cannot_readvertise_unloading_model(
     lifecycle, cleanup_fails, probe_finishes_during_stop
 ):

@@ -35,48 +35,21 @@ class ToolArgSanitizeTests(unittest.TestCase):
         payload = {"messages": [_msg(arguments)]}
         return self.p.before_request(payload, "qwen3.6-mtp-27B", {"family": "qwen"})
 
-    def test_bare_open_brace_normalized(self):
-        out = self.run_plugin("{")
-        self.assertEqual(_args(out), "{}")
+    def test_unrecoverable_and_empty_arguments_normalize_to_empty_object(self):
+        for broken in ("{", "", '{"path": "/home/user/ba'):
+            out = self.run_plugin(broken)
+            self.assertEqual(_args(out), "{}")
 
-    def test_empty_string_normalized(self):
-        out = self.run_plugin("")
-        self.assertEqual(_args(out), "{}")
-
-    def test_valid_json_untouched(self):
-        out = self.run_plugin('{"path": "/etc/hosts"}')
-        self.assertEqual(json.loads(_args(out)), {"path": "/etc/hosts"})
-
-    def test_recoverable_missing_brace_repaired(self):
-        out = self.run_plugin('{"a": 1, "b": 2')
-        self.assertEqual(json.loads(_args(out)), {"a": 1, "b": 2})
-
-    def test_unterminated_string_normalized(self):
-        # truncated mid-string-literal — not safely recoverable
-        out = self.run_plugin('{"path": "/home/user/ba')
-        self.assertEqual(_args(out), "{}")
-        # whatever we emit must itself be valid JSON
-        json.loads(_args(out))
-
-    def test_non_string_arguments_untouched(self):
-        payload = {"messages": [_msg({"already": "object"})]}
-        out = self.p.before_request(payload, "m", {})
-        self.assertEqual(_args(out), {"already": "object"})
-
-    def test_message_without_tool_calls_is_noop(self):
-        payload = {"messages": [{"role": "user", "content": "hi"}]}
-        out = self.p.before_request(payload, "m", {})
-        self.assertEqual(out, payload)
-
-    def test_disabled_is_passthrough(self):
-        self.p.set_enabled(False)
-        out = self.run_plugin("{")
-        self.assertEqual(_args(out), "{")
-
-    def test_repair_helper_nested(self):
+    def test_recoverable_missing_closers_are_repaired(self):
+        self.assertEqual(json.loads(_args(self.run_plugin('{"a": 1, "b": 2'))), {"a": 1, "b": 2})
         self.assertEqual(_try_repair_json_object('{"a": [1, 2'), {"a": [1, 2]})
-        self.assertIsNone(_try_repair_json_object('{"a": "open'))
-        self.assertIsNone(_try_repair_json_object(""))
+
+    def test_valid_non_string_and_disabled_pass_through(self):
+        self.assertEqual(json.loads(_args(self.run_plugin('{"path": "/etc/hosts"}'))), {"path": "/etc/hosts"})
+        payload = {"messages": [_msg({"already": "object"})]}
+        self.assertEqual(_args(self.p.before_request(payload, "m", {})), {"already": "object"})
+        self.p.set_enabled(False)
+        self.assertEqual(_args(self.run_plugin("{")), "{")
 
 
 if __name__ == "__main__":

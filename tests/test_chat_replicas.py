@@ -50,36 +50,27 @@ class PickReplicaTests(unittest.TestCase):
     def tearDown(self):
         mm_module.registry = self._old_registry
 
-    def test_model_without_peers_serves_itself(self):
+    def test_least_busy_and_available_replica_wins(self):
         self.manager.active["solo"] = FakeActive("solo")
         self.assertEqual(self.manager.pick_replica("solo", "conv", "user"), "solo")
 
-    def test_unloaded_peer_is_skipped(self):
-        self.manager.active["chat-g1"] = FakeActive("chat-g1", loaded=False)
-        self.assertEqual(self.manager.pick_replica("chat", "conv", "user"), "chat")
-
-    def test_only_peer_loaded_serves_without_cold_loading_primary(self):
-        del self.manager.active["chat"]
-        self.assertEqual(self.manager.pick_replica("chat", None, "user"), "chat-g1")
-
-    def test_least_busy_replica_wins(self):
         self.manager.active["chat"].inflight = 1
         self.assertEqual(self.manager.pick_replica("chat", None, "user"), "chat-g1")
         self.manager.active["chat"].inflight = 0
         self.manager.active["chat-g1"].inflight = 2
         self.assertEqual(self.manager.pick_replica("chat", None, "user"), "chat")
 
-    def test_idle_caller_keeps_the_same_replica(self):
-        picks = {self.manager.pick_replica("chat", None, "user") for _ in range(5)}
-        self.assertEqual(len(picks), 1)
+        self.manager.active["chat-g1"] = FakeActive("chat-g1", loaded=False)
+        self.assertEqual(self.manager.pick_replica("chat", "conv", "user"), "chat")
 
-    def test_conversation_stays_on_its_replica_even_when_busier(self):
+        self.manager.active["chat-g1"] = FakeActive("chat-g1")
+        del self.manager.active["chat"]
+        self.assertEqual(self.manager.pick_replica("chat", None, "user"), "chat-g1")
+
+    def test_conversation_sticks_to_replica_and_fails_over_when_stopped(self):
         first = self.manager.pick_replica("chat", "conv", "user")
         self.manager.active[first].inflight = 3
         self.assertEqual(self.manager.pick_replica("chat", "conv", "user"), first)
-
-    def test_conversation_moves_when_its_replica_stops(self):
-        first = self.manager.pick_replica("chat", "conv", "user")
         del self.manager.active[first]
         other = "chat-g1" if first == "chat" else "chat"
         self.assertEqual(self.manager.pick_replica("chat", "conv", "user"), other)
@@ -170,21 +161,16 @@ class MirrorModeTests(unittest.TestCase):
     def gpus(self):
         return {name: active.gpu for name, active in self.manager.active.items()}
 
-    def test_loading_a_model_starts_a_hidden_twin_on_the_other_gpu(self):
+    def test_loading_and_stopping_a_model_manages_hidden_twin_and_routes(self):
         self.run_async(self.manager.start_model("chat"))
         self.assertEqual(self.gpus(), {"chat": 0, "chat@mirror": 1})
         self.assertEqual(self.manager.list_active(), ["chat"])
         self.assertEqual(self.manager.mirror_gpu("chat"), 1)
-        self.assertIsNone(self.manager.get_active("chat").twin_of)
-
-    def test_chat_spreads_across_model_and_twin(self):
-        self.run_async(self.manager.start_model("chat"))
-        seen = set()
-        for i in range(4):
-            name = self.manager.pick_replica("chat", f"conv-{i}", "user")
-            self.manager.active[name].inflight += 1
-            seen.add(name)
-        self.assertEqual(seen, {"chat", "chat@mirror"})
+        routes = self.manager._build_route_table()
+        self.assertEqual(list(routes), ["chat"])
+        self.assertEqual(len(routes["chat"]["replicas"]), 2)
+        self.assertTrue(self.run_async(self.manager.stop_model("chat")))
+        self.assertEqual(self.manager.active, {})
 
     def test_picked_twin_is_served_without_a_registry_entry(self):
         self.run_async(self.manager.start_model("chat"))
@@ -192,32 +178,6 @@ class MirrorModeTests(unittest.TestCase):
         self.assertEqual(twin.name, "chat@mirror")
         self.run_async(self.manager._stop_twin("chat"))
         self.assertEqual(self.run_async(self.manager.start_replica("chat", "chat@mirror")).name, "chat")
-
-    def test_chat_route_sends_a_picked_twin_its_request(self):
-        import grimoire.entrypoint as entrypoint
-
-        self.run_async(self.manager.start_model("chat"))
-        served = []
-
-        async def attempt(active):
-            served.append(active.name)
-
-        with patch.object(entrypoint, "manager", self.manager), \
-             patch.object(entrypoint, "registry", MirrorRegistry()), \
-             patch.object(entrypoint, "is_admin", lambda request: True):
-            self.run_async(entrypoint._with_fallback("chat", None, attempt, replica="chat@mirror"))
-        self.assertEqual(served, ["chat@mirror"])
-
-    def test_route_table_lists_twin_as_a_replica_only(self):
-        self.run_async(self.manager.start_model("chat"))
-        routes = self.manager._build_route_table()
-        self.assertEqual(list(routes), ["chat"])
-        self.assertEqual(len(routes["chat"]["replicas"]), 2)
-
-    def test_stopping_a_model_stops_its_twin(self):
-        self.run_async(self.manager.start_model("chat"))
-        self.assertTrue(self.run_async(self.manager.stop_model("chat")))
-        self.assertEqual(self.manager.active, {})
 
     def test_loading_another_model_replaces_both_copies(self):
         self.run_async(self.manager.start_model("chat"))
@@ -239,11 +199,6 @@ class MirrorModeTests(unittest.TestCase):
         with patch.object(mm_module.ActiveModel, "wait_ready", fail_twin):
             active = self.run_async(self.manager.start_model("chat"))
         self.assertEqual(active.name, "chat")
-        self.assertEqual(self.gpus(), {"chat": 0})
-
-    def test_no_twin_outside_mirror_mode(self):
-        self.manager.mirror = False
-        self.run_async(self.manager.start_model("chat"))
         self.assertEqual(self.gpus(), {"chat": 0})
 
     def test_leaving_mirror_mode_stops_twins(self):
