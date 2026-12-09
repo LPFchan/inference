@@ -62,6 +62,22 @@ async def authenticate_public(request: Request) -> AuthIdentity:
         params = None
         visibility = config.AUTH_VISIBILITY_KEY
 
+    return await _authenticate_with_hub(headers, params, visibility)
+
+
+async def authenticate_mcp_public(request: Request) -> AuthIdentity:
+    """Validate an MCP request using explicit credentials only (never browser cookies)."""
+    explicit = _explicit_credentials(request.headers)
+    if explicit is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return await _authenticate_with_hub(explicit, {"service": config.AUTH_TOKEN_SERVICE}, None)
+
+
+async def _authenticate_with_hub(
+    headers: dict[str, str],
+    params: dict[str, str] | None,
+    visibility: str | None,
+) -> AuthIdentity:
     try:
         response = await get_proxy_client().get(
             f"{config.AUTH_ORIGIN}/api/whoami",

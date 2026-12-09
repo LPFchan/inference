@@ -97,6 +97,27 @@ async def create_history(request: Request):
     )
 
 
+@router.get("/history/search")
+async def search_history(
+    request: Request,
+    q: str = "",
+    limit: int = 20,
+    offset: int = 0,
+    model: str | None = None,
+):
+    """Full-text search conversations (titles, messages, artifacts) for the authenticated account."""
+    _, user_hash = require_api(request)
+    if not isinstance(q, str) or not q.strip():
+        return {"query": "", "results": [], "total": 0, "hasMore": False}
+    return _history_store().search_conversations(
+        user_hash,
+        q,
+        limit=limit,
+        offset=offset,
+        model=model,
+    )
+
+
 @router.get("/history/{conversation_id}")
 async def get_history(conversation_id: str, request: Request):
     """Return one server-side conversation with tree-shaped messages."""

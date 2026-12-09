@@ -94,6 +94,14 @@ from grimoire.chat_tools_builtin import (
     upsert_artifact,
     validate_html_render_arguments,
 )
+from grimoire.chat_history_tools import (
+    CHAT_HISTORY_TOOL_DEFINITIONS,
+    CHAT_HISTORY_TOOL_NAMES,
+    ChatHistoryToolError,
+    execute_chat_history_tool,
+    format_chat_history_tool_result,
+    is_chat_history_tool,
+)
 from grimoire.optmem import (
     MEMORY_TOOL_NAMES,
     OPTMEM_TOOL_DEFINITIONS,
@@ -139,6 +147,7 @@ _RESERVED_SERVER_TOOL_NAMES = frozenset({
     ARTIFACT_EDIT_TOOL_NAME,
     HTML_RENDER_TOOL_NAME,
     QUESTION_TOOL_NAME,
+    *CHAT_HISTORY_TOOL_NAMES,
     *MEMORY_TOOL_NAMES,
 })
 
@@ -408,6 +417,7 @@ def _infer_tool_source(name: str) -> str:
             ARTIFACT_EDIT_TOOL_NAME,
             HTML_RENDER_TOOL_NAME,
             QUESTION_TOOL_NAME,
+            *CHAT_HISTORY_TOOL_NAMES,
             *MEMORY_TOOL_NAMES,
         )
     ):
@@ -2597,6 +2607,7 @@ class ChatRunManager:
             ARTIFACT_EDIT_TOOL_NAME,
             HTML_RENDER_TOOL_NAME,
             QUESTION_TOOL_NAME,
+            *CHAT_HISTORY_TOOL_NAMES,
             *MEMORY_TOOL_NAMES,
         }
         mcp_tools: list[dict[str, Any]] = []
@@ -2735,6 +2746,7 @@ class ChatRunManager:
             direct_tools.extend(ARTIFACT_TOOL_DEFINITIONS)
             direct_tools.append(HTML_RENDER_TOOL_DEFINITION)
             direct_tools.append(QUESTION_TOOL_DEFINITION)
+            direct_tools.extend(CHAT_HISTORY_TOOL_DEFINITIONS)
             if memory_enabled:
                 direct_tools.extend(OPTMEM_TOOL_DEFINITIONS)
             if (
@@ -3264,6 +3276,7 @@ class ChatRunManager:
                 is_artifact = is_artifact_tool(fn_name)
                 is_html_render = is_html_render_tool(fn_name)
                 is_question = is_question_tool(fn_name)
+                is_chat_history = is_chat_history_tool(fn_name)
                 is_memory = memory_enabled and is_memory_tool(fn_name)
                 is_attachment_read = is_attachment_read_tool(fn_name) and len(file_registry) > 0
                 is_builtin = (
@@ -3273,6 +3286,7 @@ class ChatRunManager:
                     or is_artifact
                     or is_html_render
                     or is_question
+                    or is_chat_history
                     or is_memory
                     or is_attachment_read
                 )
@@ -3409,6 +3423,35 @@ class ChatRunManager:
                         record["finishedAt"] = _now_ms()
                         run.apply_tool_call(record)
                         model_output = f"Error: {err_msg}"
+                elif is_chat_history:
+                    if args_parse_error is not None:
+                        record["status"] = "error"
+                        record["error"] = args_parse_error
+                        record["finishedAt"] = _now_ms()
+                        run.apply_tool_call(record)
+                        model_output = f"Error: {args_parse_error}"
+                    else:
+                        try:
+                            payload = await asyncio.to_thread(
+                                execute_chat_history_tool,
+                                history_store,
+                                run.user_hash,
+                                fn_name,
+                                parsed_args,
+                                current_conversation_id=run.conversation_id,
+                            )
+                            model_output = format_chat_history_tool_result(payload)
+                            record["status"] = "completed"
+                            record["output"] = model_output
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                        except (ChatHistoryToolError, Exception) as exc:
+                            err_msg = str(exc)
+                            record["status"] = "error"
+                            record["error"] = err_msg
+                            record["finishedAt"] = _now_ms()
+                            run.apply_tool_call(record)
+                            model_output = f"Error: {err_msg}"
                 elif is_memory:
                     if args_parse_error is not None:
                         record["status"] = "error"

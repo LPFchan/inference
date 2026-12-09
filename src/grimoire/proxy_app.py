@@ -27,7 +27,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 
 from grimoire import config
-from grimoire.auth import AuthIdentity, authenticate_public
+from grimoire.auth import AuthIdentity, authenticate_mcp_public, authenticate_public
 from grimoire.proxy.client import init_proxy_client, close_proxy_client, get_proxy_client, send_while_connected
 from grimoire.proxy.llama import _backend_request_headers, _backend_response_headers
 from grimoire.proxy.routes_table import RouteTableReader
@@ -258,6 +258,100 @@ async def proxy_v1(request: Request, path: str):
 @app.get("/health")
 async def health():
     return {"status": "healthy", "pid": os.getpid()}
+
+
+_MCP_EXPOSED_HEADERS = "mcp-session-id, mcp-protocol-version, content-type, www-authenticate"
+_MCP_PREFLIGHT_HEADERS = (
+    "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, "
+    "mcp-method, mcp-name, last-event-id, x-api-key"
+)
+
+
+def _mcp_cors_headers(request: Request) -> dict[str, str]:
+    origin = request.headers.get("origin") or "*"
+    headers = {
+        "access-control-allow-origin": origin,
+        "access-control-expose-headers": _MCP_EXPOSED_HEADERS,
+    }
+    if origin != "*":
+        headers["vary"] = "Origin"
+    return headers
+
+
+def _mcp_bearer_challenge(error: str | None = None) -> str:
+    metadata_url = f"{config.PUBLIC_ORIGIN}/.well-known/oauth-protected-resource/mcp"
+    challenge = (
+        f'Bearer realm="auth.lost.plus", resource_metadata="{metadata_url}", '
+        f'scope="{config.AUTH_TOKEN_SERVICE}"'
+    )
+    return f'{challenge}, error="{error}"' if error else challenge
+
+
+@app.api_route("/.well-known/oauth-protected-resource/mcp", methods=["GET", "HEAD"])
+@app.api_route("/.well-known/oauth-protected-resource", methods=["GET", "HEAD"])
+async def oauth_protected_resource_metadata(request: Request):
+    """RFC 9728 protected-resource metadata for chat.lost.plus/mcp."""
+    payload = {
+        "resource": f"{config.PUBLIC_ORIGIN}/mcp",
+        "authorization_servers": [config.AUTH_ORIGIN],
+        "bearer_methods_supported": ["header"],
+        "scopes_supported": [config.AUTH_TOKEN_SERVICE],
+    }
+    headers = {
+        "content-type": "application/json",
+        "cache-control": "public, max-age=300",
+        **_mcp_cors_headers(request),
+    }
+    return Response(json.dumps(payload), status_code=200, headers=headers)
+
+
+@app.api_route("/mcp", methods=["GET", "POST", "DELETE", "OPTIONS"])
+async def proxy_mcp(request: Request):
+    """Streamable HTTP MCP endpoint fronted by Common Auth bearer/OAuth checks."""
+    cors = _mcp_cors_headers(request)
+    if request.method == "OPTIONS":
+        return Response(
+            status_code=204,
+            headers={
+                **cors,
+                "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
+                "access-control-allow-headers": _MCP_PREFLIGHT_HEADERS,
+                "access-control-max-age": "86400",
+            },
+        )
+    try:
+        identity = await authenticate_mcp_public(request)
+    except HTTPException as exc:
+        if exc.status_code == 401:
+            has_cred = "authorization" in request.headers or "x-api-key" in request.headers
+            return Response(
+                '{"error":"authentication required"}',
+                status_code=401,
+                headers={
+                    "content-type": "application/json",
+                    "www-authenticate": _mcp_bearer_challenge(
+                        "invalid_token" if has_cred else None
+                    ),
+                    **cors,
+                },
+            )
+        if exc.status_code == 403:
+            return Response(
+                '{"error":"insufficient_scope"}',
+                status_code=403,
+                headers={
+                    "content-type": "application/json",
+                    "www-authenticate": _mcp_bearer_challenge("insufficient_scope"),
+                    **cors,
+                },
+            )
+        raise
+
+    body = await request.body()
+    resp = await _forward_to_manager(request, "mcp", body, identity)
+    for k, v in cors.items():
+        resp.headers[k] = v
+    return resp
 
 
 # The agent skill that fleet's built-in `chat` pointer fetches, and the
