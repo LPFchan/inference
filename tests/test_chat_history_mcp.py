@@ -562,4 +562,47 @@ def test_fts_diacritics_and_mixed_legacy_tree_paging(tmp_path):
     assert page2["hasMore"] is False
 
 
+def test_substring_search_all_terms_and_pagination_invariance(tmp_path):
+    store = HistoryStore(path=str(tmp_path / "sub.sqlite3"))
+    u = account_hash("sub-user")
+
+    _make_tree_conv(
+        store,
+        u,
+        "conv-six",
+        "Counting",
+        [{"id": "six-1", "role": "user", "content": "one two three four five six"}],
+        last_modified=1_700_000_000_000,
+    )
+    assert store.search_conversations(u, "one two three four five six unicorn")["total"] == 0
+
+    for i in range(12):
+        _make_tree_conv(
+            store,
+            u,
+            f"conv-r-{i}",
+            f"Render Chat {i}",
+            [{"id": f"r-{i}", "role": "user", "content": f"render pipeline {i}"}],
+            last_modified=1_700_000_010_000 + i * 1000,
+        )
+    _make_tree_conv(
+        store,
+        u,
+        "conv-prerender",
+        "Build Step",
+        [{"id": "pre-1", "role": "user", "content": "prerender step failed"}],
+        last_modified=1_700_000_500_000,
+    )
+
+    p1 = store.search_conversations(u, "render", limit=10, offset=0)
+    p2 = store.search_conversations(u, "render", limit=10, offset=10)
+    assert p1["total"] == 13
+    assert p2["total"] == 13
+    p1_ids = [r["conversationId"] for r in p1["results"]]
+    p2_ids = [r["conversationId"] for r in p2["results"]]
+    assert len(set(p1_ids) & set(p2_ids)) == 0
+    assert "conv-prerender" in set(p1_ids) | set(p2_ids)
+
+
+
 

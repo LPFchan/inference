@@ -31,7 +31,6 @@ _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_THINK_RE = re.compile(r"<think>.*$", re.IGNORECASE | re.DOTALL)
 _WHITESPACE_RE = re.compile(r"\s+")
 _FTS_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
-_NON_ASCII_WORD_RE = re.compile(r"[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u3400-\u9fff\uac00-\ud7af]")
 _TEXTUAL_MIME_PREFIXES = ("text/",)
 _TEXTUAL_MIMES = frozenset({
     "application/json",
@@ -1809,25 +1808,22 @@ class HistoryStore:
                         ).fetchall()
                         for r in fts_rows:
                             rank_val = float(r["rank"]) if r["rank"] is not None else 0.0
-                            _record_row(r, max(0.1, -rank_val), kind_count=r["kind_count"])
+                            _record_row(r, max(0.5, -rank_val), kind_count=r["kind_count"])
                     except sqlite3.OperationalError:
                         pass
 
-            # 2. Substring fallback on clean `history_fts_docs` text so CJK/Korean inflections,
-            # mid-word snake_case substrings (e.g. `render` in `html_render`), and punctuation
-            # (e.g. `v1.8.1`, `chat.lost.plus`) always match reliably without scanning base64 blobs.
-            need_substring = (
-                len(grouped) < clamped_limit + clamped_offset + 1
-                or bool(_NON_ASCII_WORD_RE.search(clean_query))
-                or any(not ch.isalnum() and not ch.isspace() for ch in clean_query)
-            )
-            if need_substring and raw_terms:
+            # 2. Substring pass on clean `history_fts_docs` text (independent of `limit`/`offset`)
+            # so CJK/Korean inflections, mid-word snake_case substrings (e.g. `render` in
+            # `html_render`), and punctuation (e.g. `v1.8.1`, `chat.lost.plus`) always match
+            # consistently across pages without scanning base64 blobs.
+            unique_terms = list(dict.fromkeys(t.lower() for t in raw_terms if t))
+            if unique_terms:
                 like_clauses = []
                 like_params: list = []
                 doc_any_clauses = []
                 doc_any_params: list = []
-                for term in raw_terms[:6]:
-                    pat = f"%{_escape_like(term.lower())}%"
+                for term in unique_terms:
+                    pat = f"%{_escape_like(term)}%"
                     like_clauses.append(
                         "(LOWER(d.title) LIKE ? ESCAPE '\\' OR LOWER(d.body) LIKE ? ESCAPE '\\' OR LOWER(c.title) LIKE ? ESCAPE '\\')"
                     )
@@ -1874,7 +1870,7 @@ class HistoryStore:
                     [*conv_params, *like_params, *doc_any_params],
                 ).fetchall()
                 for r in sub_rows:
-                    _record_row(r, 1.0, kind_count=r["kind_count"])
+                    _record_row(r, 0.05, kind_count=r["kind_count"])
 
         ordered = sorted(
             grouped.values(),
