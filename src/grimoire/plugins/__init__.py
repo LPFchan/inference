@@ -2,6 +2,7 @@
 
 import json
 import os
+import sqlite3
 from threading import RLock
 
 from grimoire.plugins.base import Plugin, PluginManager
@@ -28,8 +29,67 @@ class PluginStateStore:
         except OSError:
             self.path = FALLBACK_PLUGIN_STATES_PATH
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self._migrated = False
+
+    def _legacy_settings_candidates(self) -> list[str]:
+        candidates: list[str] = []
+        same_dir = os.path.join(os.path.dirname(self.path), "settings.sqlite3")
+        candidates.append(same_dir)
+        env_path = os.environ.get("GRIMOIRE_SETTINGS_PATH", "").strip()
+        if env_path and env_path not in candidates:
+            candidates.append(env_path)
+        return candidates
+
+    def _migrate_from_legacy_settings_locked(self) -> dict[str, bool]:
+        """One-time best-effort migration of `plugin.*` toggles from legacy settings.sqlite3."""
+        if self._migrated:
+            return {}
+        self._migrated = True
+        if os.path.exists(self.path):
+            return {}
+
+        migrated: dict[str, bool] = {}
+        for db_path in self._legacy_settings_candidates():
+            if not os.path.isfile(db_path):
+                continue
+            try:
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    rows = conn.execute(
+                        "SELECT key, value FROM settings WHERE key LIKE 'plugin.%' ORDER BY updated_at ASC"
+                    ).fetchall()
+                finally:
+                    conn.close()
+            except Exception:
+                continue
+
+            for key, raw_value in rows:
+                if not isinstance(key, str) or not key.startswith("plugin."):
+                    continue
+                plugin_key = key[len("plugin."):]
+                if not plugin_key:
+                    continue
+                try:
+                    enabled = bool(json.loads(raw_value))
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    enabled = str(raw_value).lower() in {"1", "true", "yes", "on"}
+                migrated[plugin_key] = enabled
+            if migrated:
+                try:
+                    tmp_path = f"{self.path}.tmp"
+                    with open(tmp_path, "w", encoding="utf-8") as fh:
+                        json.dump(migrated, fh, indent=2, sort_keys=True)
+                    os.replace(tmp_path, self.path)
+                except OSError:
+                    pass
+                break
+        return migrated
 
     def _read_all(self) -> dict[str, bool]:
+        if not os.path.exists(self.path):
+            migrated = self._migrate_from_legacy_settings_locked()
+            if migrated:
+                return migrated
         try:
             with open(self.path, "r", encoding="utf-8") as fh:
                 data = json.load(fh)

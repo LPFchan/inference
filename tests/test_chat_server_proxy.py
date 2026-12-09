@@ -575,3 +575,56 @@ def test_inkling2_jinja_opens_text_header_only_when_thinking_off_without_tools()
 
     no_gen_prompt = tpl.render(messages=msgs, enable_thinking=False, add_generation_prompt=False)
     assert not no_gen_prompt.endswith("<|message_model|><|content_text|>")
+
+
+def test_plugin_state_store_migrates_legacy_settings_sqlite(tmp_path):
+    import sqlite3
+    from grimoire.plugins import PluginStateStore
+
+    legacy_db = tmp_path / "settings.sqlite3"
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.execute(
+            """CREATE TABLE settings (
+                user_hash TEXT NOT NULL,
+                key TEXT NOT NULL,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_hash, key)
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO settings VALUES (?, ?, ?, ?)",
+            ("user-a", "plugin.tool-arg-sanitize", "false", "2026-12-01T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO settings VALUES (?, ?, ?, ?)",
+            ("user-a", "plugin.buun-template", "true", "2026-12-01T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO settings VALUES (?, ?, ?, ?)",
+            ("user-b", "plugin.buun-template", "false", "2026-12-02T00:00:00Z"),
+        )
+        conn.execute(
+            "INSERT INTO settings VALUES (?, ?, ?, ?)",
+            ("user-a", "theme", '"dark"', "2026-12-01T00:00:00Z"),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    json_path = tmp_path / "plugin-states.json"
+    store = PluginStateStore(path=str(json_path))
+    migrated = store.get_all("user-a")
+
+    assert migrated == {
+        "plugin.tool-arg-sanitize": "false",
+        "plugin.buun-template": "false",
+    }
+    assert json_path.is_file()
+    persisted = json.loads(json_path.read_text(encoding="utf-8"))
+    assert persisted == {
+        "tool-arg-sanitize": False,
+        "buun-template": False,
+    }
+
