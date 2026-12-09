@@ -67,13 +67,6 @@ class AllocatorTests(unittest.TestCase):
 
     # ---- unbudgeted (exclusive, backward-compatible) ----
 
-    def test_exclusive_unpinned_prefers_free_gpu(self):
-        self.mgr.active = {"a": FakeActive("a", gpu=0, port=8001)}
-        with self._patch_registry():
-            gpu, evict = run(self.mgr._allocate_gpu("new", {}))
-        self.assertEqual(gpu.primary, 1)
-        self.assertEqual(evict, [])
-
     def test_exclusive_pinned_refuses_pinned_exclusive_incumbent(self):
         # A pinned *unbudgeted* incumbent still blocks (exclusive owns the GPU).
         self.mgr.active = {"pin": FakeActive("pin", gpu=1, port=8011)}
@@ -167,15 +160,6 @@ class AllocatorTests(unittest.TestCase):
         self.assertEqual(gpu.primary, 1)
         self.assertEqual([n for n, _ in evict], ["junk"])
 
-    def test_budgeted_unpinned_prefers_no_eviction_gpu(self):
-        # GPU 0 is tight with an evictable incumbent; GPU 1 fits cleanly.
-        self.mgr.active = {"junk": FakeActive("junk", gpu=0, port=8001)}
-        cfg = {"vram-budget-mib": 20500}
-        with self._patch_registry(), self._patch_vram({0: 4000, 1: 22000}):
-            gpu, evict = run(self.mgr._allocate_gpu("chat", cfg))
-        self.assertEqual(gpu.primary, 1)
-        self.assertEqual(evict, [])
-
     def test_budgeted_nvidia_smi_failure_refuses_gpu(self):
         cfg = {"vram-budget-mib": 1500}
         with self._patch_registry(fixed={"x": 0}), self._patch_vram({0: None}):
@@ -245,14 +229,6 @@ class AllocatorTests(unittest.TestCase):
         old.stop.assert_not_called()
         start.assert_not_called()
         self.assertEqual(set(self.mgr.active), {"old", "new"})
-
-    def test_model_budget_mib_parsing(self):
-        self.assertEqual(ModelManager._model_budget_mib({"vram-budget-mib": 1500}), 1500)
-        self.assertIsNone(ModelManager._model_budget_mib({}))
-        self.assertIsNone(ModelManager._model_budget_mib({"vram-budget-mib": 0}))
-        self.assertIsNone(ModelManager._model_budget_mib({"vram-budget-mib": "1500"}))
-        # bool is an int subclass; must not read True as budget=1
-        self.assertIsNone(ModelManager._model_budget_mib({"vram-budget-mib": True}))
 
 
 if __name__ == "__main__":

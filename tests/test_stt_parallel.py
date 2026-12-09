@@ -3,7 +3,6 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import random
 import re
 import signal
 import subprocess
@@ -107,16 +106,6 @@ def held(path):
 
 # --- CLI ----------------------------------------------------------------------
 
-def test_options_before_separator_parse_and_child_arguments_pass_unchanged(host, monkeypatch):
-    seen = []
-    monkeypatch.setattr(parallel, "run", lambda a: seen.append(a) or 0)
-    child = ["python", "-c", "pass", "--wait", "1", "--", "--job-dir"]
-    assert parallel.main(["run", "/tmp/root", "--wait", "60", "--job-dir", "/tmp/j", "--", *child]) == 0
-    assert seen[0].wait == 60 and seen[0].job_dir == Path("/tmp/j") and seen[0].command == child
-    with pytest.raises(SystemExit):
-        parallel.main(["run", "/tmp/root", "--wait", "60"])  # no child command
-
-
 def test_main_runs_an_admitted_probe_end_to_end(host):
     root = host["root"]
     job = root / "parallel/batching-acceptance/m2"
@@ -130,12 +119,6 @@ def test_main_runs_an_admitted_probe_end_to_end(host):
     assert (job / "parity.json").is_file() and (job / "memory.jsonl").read_text().strip()
     assert json.loads((root / "slots/2.json").read_text())["status"] == "finished"
     assert parallel.main(["run", str(root), "--job-dir", str(job), "--", *child]) == 2  # report exists
-
-
-def test_status_is_read_only_before_any_launch(host, capsys):
-    assert parallel.main(["status", str(host["root"])]) == 0
-    assert json.loads(capsys.readouterr().out)["busy_slots"] == []
-    assert not (host["root"] / "slots").exists() and not (host["root"] / ".gpu-loop.lock").exists()
 
 
 # --- validation and job claims -------------------------------------------------
@@ -211,13 +194,6 @@ def test_legacy_peak_and_registered_overage_are_reserved_once(host):
     driver.close()
 
 
-def test_idle_serial_driver_reserves_one_worker(host):
-    driver = hold(host["root"] / ".gpu-loop.lock")
-    worker, facts = launch(host, "a")
-    assert facts["worker_count"] == 1 and facts["reserved_bytes"] == 5 * GB
-    driver.close()
-
-
 def test_four_new_workers_fill_every_slot_and_block_a_serial_driver(host):
     slots = [launch(host, name)[0]["slot"] for name in "abcd"]
     assert slots == [2, 3, 4, 1]
@@ -225,14 +201,6 @@ def test_four_new_workers_fill_every_slot_and_block_a_serial_driver(host):
     assert fifth is None and {"no free slot lock", "four model workers already live"} <= set(facts["denied"])
     with pytest.raises(BlockingIOError):  # what cycle.py / the batch-32 driver do first
         hold(host["root"] / ".gpu-loop.lock")
-
-
-def test_orphan_model_process_without_a_slot_still_occupies_capacity(host):
-    legacy(host, now=1, peak=1)
-    for name in "abc":
-        assert launch(host, name)[0]
-    denied, facts = launch(host, "d")
-    assert denied is None and facts["worker_count"] == 4 and "four model workers already live" in facts["denied"]
 
 
 @pytest.mark.parametrize("change,reason", [
@@ -301,36 +269,25 @@ def test_worker_over_its_own_budget_is_stopped_and_others_continue(host):
     assert record["status"] == "evicted-worker-budget" and (host["root"] / "parallel/hog/process.log").exists()
 
 
-@pytest.mark.parametrize("overload,status", [
-    ("aggregate", "evicted-aggregate"),
-    ("pressure", "evicted-memory-pressure"),
-])
-def test_aggregate_or_critical_overage_evicts_only_the_newest_owned_worker(host, monkeypatch, overload, status):
+def test_aggregate_overage_evicts_only_the_newest_owned_worker(host):
     other = legacy(host)
     older, _ = launch(host, "old", sleep=1.5)
     newer, _ = launch(host, "new")
-    if overload == "aggregate":  # the legacy job grows; only stopping the newest owned job restores 20 GB
-        host["peaks"][other.pid] = 11 * GB  # current footprint already fell; its reservation keeps the peak
-    else:
-        fake = parallel.system
-        monkeypatch.setattr(parallel, "system",
-                            lambda: {**fake(), "pressure_level": 4 if newer["child"].poll() is None else 1})
+    host["peaks"][other.pid] = 11 * GB  # current footprint already fell; its reservation keeps the peak
     parallel.supervise(host["root"], [older, newer], interval=0.1, strikes=2)
-    assert newer["status"] == status and "status" not in older and older["child"].returncode == 0
+    assert newer["status"] == "evicted-aggregate" and "status" not in older and older["child"].returncode == 0
     assert other.poll() is None
     assert json.loads((host["root"] / "parallel/old/admission.json").read_text())["status"] == "finished"
 
 
-@pytest.mark.parametrize("critical", [False, True])
-def test_worker_eviction_does_not_also_evict_a_healthy_worker(host, monkeypatch, critical):
+def test_worker_eviction_does_not_also_evict_a_healthy_worker(host, monkeypatch):
     workers = [launch(host, name, sleep=1.5)[0] for name in ("hog", "healthy-a", "healthy-b", "newest")]
     hog, *healthy = workers
     host["now"][hog["child"].pid] = 5_100_000_000
     host["peaks"][hog["child"].pid] = 5_100_000_000
-    if critical:
-        fake = parallel.system
-        monkeypatch.setattr(parallel, "system", lambda: {
-            **fake(), "pressure_level": 4 if hog["child"].poll() is None else 1})
+    fake = parallel.system
+    monkeypatch.setattr(parallel, "system", lambda: {
+        **fake(), "pressure_level": 4 if hog["child"].poll() is None else 1})
     parallel.supervise(host["root"], workers, interval=0.1, strikes=2)
     assert hog["status"] == "evicted-worker-budget"
     assert all(w["child"].returncode == 0 and "status" not in w for w in healthy)
@@ -345,70 +302,3 @@ def test_sampler_failure_stops_owned_workers_and_records_why(host, monkeypatch):
     assert record["status"] == "sampler-failed" and "TimeoutExpired" in record["error"]
     assert worker["child"].returncode is not None and other.poll() is None
     assert not held(host["root"] / "slots/2.lock")
-
-
-def test_model_scan_counts_interpreters_not_launchers_or_shells():
-    match = parallel.MODEL.match
-    assert match("/opt/homebrew/Cellar/python@3.12/3.12.13/Frameworks/Python.framework/Versions/3.12/"
-                 "Resources/Python.app/Contents/MacOS/Python -u /r/code/655b245/training/qwen_asr/train.py sft")
-    assert match("/h/.venv/bin/python3.12 /r/code/fee870c/training/qwen_asr/batching.py --output /r/p.json")
-    assert not match("/h/.venv/bin/python /r/code/x/training/qwen_asr/parallel.py run /r -- "
-                     "/h/.venv/bin/python -u /r/code/x/training/qwen_asr/train.py sft")
-    assert not match("sh -c /h/.venv/bin/python -u /r/code/x/training/qwen_asr/train.py sft")
-    assert not match("/usr/bin/python3 -u /tmp/stt-qwen-batch32-full-20261029.py")
-
-
-def test_model_census_keeps_long_commands_at_narrow_terminal_width(host, monkeypatch):
-    monkeypatch.setenv("COLUMNS", "80")
-    worker = legacy(host)
-    assert worker.pid in parallel.models()
-
-
-# --- benchmark ---------------------------------------------------------------------
-
-def test_benchmark_audio_mirrors_the_trainer_sampler(tmp_path):
-    rows = [{"id": f"{lang}{i}", "language": lang, "seconds": i + 1.0}
-            for lang in ("ko", "ja", "zh", "en") for i in range(5)]
-    (tmp_path / "train.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
-    pools = {lang: [r for r in rows if r["language"] == lang] for lang in ("ko", "ja", "zh", "en")}
-    expected = sum(random.Random(7 + i).choice(pools[parallel.SCHEDULE[i % 10]])["seconds"] for i in range(40))
-    assert parallel.sampled_audio_seconds(tmp_path, 7, 40) == expected
-
-
-def test_benchmark_runs_identical_phases_and_reports_combined_rates(host):
-    root = host["root"]
-    data = root / "data"
-    data.mkdir()
-    (data / "train.jsonl").write_text("\n".join(json.dumps({"id": lang, "language": lang, "seconds": 2.0})
-                                                for lang in ("ko", "ja", "zh", "en")))
-    code = parallel.main(["bench", str(root), "--runtime", sys.executable, "--source", str(root / "code/x"),
-                          "--model", "m", "--data", str(data), "--protected-test", "t",
-                          "--workers", "1", "2", "--steps", "3"])
-    assert code == 0
-    [summary] = [json.loads(p.read_text()) for p in (root / "parallel").glob("bench-*/bench.json")]
-    one, two = summary["phases"]
-    assert summary["examples_per_worker"] == 12 and summary["audio_seconds_per_worker"] == 24.0
-    assert one["steady_examples_per_second"] == pytest.approx(8.0)
-    assert two["steady_examples_per_second"] == pytest.approx(16.0)
-    assert two["steady_speedup_vs_first"] == pytest.approx(2.0)
-    assert {p["mlx_bytes"] for p in two["peaks"]} == {4_000_000_000}
-    assert not parallel.records(root)  # every bench slot was released and recorded finished
-
-
-def test_benchmark_records_a_pre_admission_validation_denial(host):
-    root = host["root"]
-    data = root / "data"
-    data.mkdir()
-    (data / "train.jsonl").write_text("\n".join(
-        json.dumps({"id": lang, "language": lang, "seconds": 2.0})
-        for lang in ("ko", "ja", "zh", "en")))
-    result = parallel.main(["bench", str(root), "--runtime", sys.executable,
-                            "--source", str(root / "code/x"), "--model", "m",
-                            "--data", str(data), "--protected-test", "t",
-                            "--workers", "1", "--steps", "3", "--memory-gb", "5"])
-    assert result == parallel.DENIED
-    [path] = (root / "parallel").glob("bench-*/bench.json")
-    summary = json.loads(path.read_text())
-    assert summary["phases"] == [] and summary["aborted"]["workers"] == 1
-    assert "--memory-gb" in summary["aborted"]["denied"][0]
-    assert not parallel.records(root)

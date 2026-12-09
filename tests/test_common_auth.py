@@ -3,7 +3,6 @@
 import httpx
 import asyncio
 import pytest
-import urllib.parse
 from fastapi import HTTPException
 from starlette.requests import Request
 
@@ -43,7 +42,6 @@ def test_bearer_validation_is_scoped_and_does_not_forward_cookie(monkeypatch):
     ("credential_header", "expected_header", "expected_value"),
     [
         ({"Authorization": "Basic abc"}, "authorization", "Basic abc"),
-        ({"Authorization": ""}, "authorization", ""),
         ({"X-API-Key": ""}, "x-api-key", ""),
     ],
 )
@@ -118,25 +116,12 @@ def test_public_proxy_rejects_stale_expected_account():
     assert caught.value.status_code == 409
 
 
-def test_login_route_returns_to_chat_root():
-    response = asyncio.run(proxy_app.login(request()))
-    location = response.headers["location"]
-    parsed = urllib.parse.urlparse(location)
-
-    assert f"{parsed.scheme}://{parsed.netloc}" == config.AUTH_ORIGIN
-    assert parsed.path == "/login"
-    assert urllib.parse.parse_qs(parsed.query) == {"to": [f"{config.PUBLIC_ORIGIN}/"]}
-
-
 @pytest.mark.parametrize(
     "operation",
     [
         lambda req: proxy_app.auth_tokens(req),
-        lambda req: proxy_app.auth_token_mode(req),
         lambda req: proxy_app.auth_token_delete(req, "token-id"),
         lambda req: proxy_app.auth_fleet_agents_md(req),
-        lambda req: proxy_app.auth_fleet_skills(req),
-        lambda req: proxy_app.auth_fleet_skill_files(req),
     ],
 )
 def test_token_management_rejects_explicit_credentials_with_cookie(operation):

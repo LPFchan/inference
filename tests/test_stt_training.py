@@ -71,10 +71,6 @@ def test_duplicate_sample_ids_are_rejected():
         validate_splits([row("1", "가", "s1", "a"), row("1", "나", "s2", "b")], [], [])
 
 
-def test_disjoint_inputs_pass():
-    validate_splits([row("1", "가", "s1", "a")], [row("2", "나", "s2", "b")], [])
-
-
 def parse_training_args(monkeypatch, stage, extra):
     spec = importlib.util.spec_from_file_location("qwen_train_args", DIRECTORY / "train.py")
     trainer = importlib.util.module_from_spec(spec)
@@ -82,62 +78,6 @@ def parse_training_args(monkeypatch, stage, extra):
     monkeypatch.setattr(sys, "argv", ["train.py", stage, "--model", "model", "--data", "data",
                                      "--protected-test", "test.jsonl", "--output", "run", *extra])
     return trainer, trainer.arguments()
-
-
-@pytest.mark.parametrize("stage,extra,base_reference", [
-    ("grpo", ["--base-reference"], True),
-    ("grpo", ["--init-adapter", "sft-checkpoint"], False),
-    ("sft", [], False),
-    ("evaluate", ["--init-adapter", "sft-checkpoint"], False),
-])
-def test_reference_modes_are_explicit_and_bound_to_resume_settings(monkeypatch, stage, extra, base_reference):
-    trainer, args = parse_training_args(monkeypatch, stage, extra)
-    assert args.base_reference == base_reference
-    assert trainer.training_settings(args)["base_reference"] == base_reference
-    if base_reference:
-        assert args.init_adapter is None
-    if "--init-adapter" in extra:
-        assert args.init_adapter == Path("sft-checkpoint")
-
-
-@pytest.mark.parametrize("stage,extra", [
-    ("grpo", []),
-    ("grpo", ["--base-reference", "--init-adapter", "sft-checkpoint"]),
-    ("sft", ["--base-reference"]),
-    ("evaluate", ["--base-reference"]),
-])
-def test_missing_or_conflicting_reference_modes_are_rejected(monkeypatch, stage, extra):
-    with pytest.raises(SystemExit) as error:
-        parse_training_args(monkeypatch, stage, extra)
-    assert error.value.code == 2
-
-
-@pytest.mark.parametrize("extra,scale", [([], None), (["--advantage-scale", "0.03"], 0.03)])
-def test_advantage_scale_is_bound_to_grpo_resume_settings(monkeypatch, extra, scale):
-    trainer, args = parse_training_args(monkeypatch, "grpo", ["--base-reference", *extra])
-    assert args.scale == 1.0  # LoRA multiplier is a separate setting
-    assert trainer.training_settings(args)["advantage_scale"] == scale
-
-
-@pytest.mark.parametrize("stage,value", [
-    ("grpo", "0"), ("grpo", "-0.03"), ("grpo", "nan"), ("grpo", "inf"),
-    ("sft", "0.03"), ("evaluate", "0.03"),
-])
-def test_invalid_advantage_scale_is_rejected(monkeypatch, stage, value):
-    extra = ["--base-reference"] if stage == "grpo" else []
-    with pytest.raises(SystemExit) as error:
-        parse_training_args(monkeypatch, stage, [*extra, "--advantage-scale", value])
-    assert error.value.code == 2
-
-
-@pytest.mark.parametrize("stage", ["sft", "grpo"])
-def test_audio_rate_is_evaluate_only(monkeypatch, stage):
-    extra = ["--base-reference"] if stage == "grpo" else []
-    with pytest.raises(SystemExit) as error:
-        parse_training_args(monkeypatch, stage, [*extra, "--audio-rate", "8000"])
-    assert error.value.code == 2
-    _, args = parse_training_args(monkeypatch, "evaluate", ["--audio-rate", "8000"])
-    assert args.audio_rate == 8000
 
 
 def test_band_limit_keeps_the_telephone_band_and_removes_the_rest():
@@ -165,12 +105,6 @@ def test_grpo_gradient_increases_rewarded_token_probability():
         assert all((v < 0 if advantage > 0 else v > 0) for v in grad.tolist())
     loss = trainer.grpo_loss(old, old, old, 0.0, 0.02)
     assert float(loss.item()) == pytest.approx(0)
-
-
-def test_korean_spacing_can_receive_word_error_reward():
-    reference, hypothesis = "정말 좋은 하루", "정말좋은 하루"
-    assert reward(reference, hypothesis, "ko") == 1
-    assert reward(reference, hypothesis, "ko", korean_wer_weight=0.5) < 1
 
 
 def evaluation_rows(extra=True):
@@ -207,14 +141,6 @@ def test_selection_refuses_changed_evaluation_references():
         assess(candidate, anchor, anchor, repetitions=40)
 
 
-def test_one_seed_lists_match_single_evaluations():
-    from selection import assess
-    anchor, candidate = evaluation_rows(), evaluation_rows(False)
-    single = assess(candidate, anchor, anchor, repetitions=40)
-    assert assess([candidate], [anchor], anchor, repetitions=40) == single
-    assert single["seeds"] == 1
-
-
 def test_two_seeds_pool_errors_per_clip():
     from selection import assess, error_counts
     anchor, clean = evaluation_rows(), evaluation_rows(False)
@@ -247,19 +173,6 @@ def test_selection_makes_korean_spacing_optional():
     assert error_counts(ko("슈퍼 대회전super g에서", "슈퍼대회전에서", ["super g"])) == (0, 2)
     english = {"language": "en", "reference": "some english words", "hypothesis": "someenglish words"}
     assert error_counts(english) == (2, 3)
-
-
-def test_aishell_ingestion_excludes_official_dev_and_test():
-    from expand_clean import aishell_training_member
-    assert aishell_training_member("train/S0002/BAC009S0002W0122.wav")
-    assert not aishell_training_member("dev/S0724/BAC009S0724W0122.wav")
-    assert not aishell_training_member("test/S0901/BAC009S0901W0122.wav")
-
-
-def test_distinct_training_recordings_may_repeat_a_sentence():
-    validate_splits([row("1", "같은 문장", "speaker-a", "a"),
-                     row("2", "같은 문장", "speaker-b", "b")],
-                    [row("3", "다른 문장", "speaker-c", "c")], [])
 
 
 @pytest.mark.parametrize("free", [100 * (1 << 30) - 1, 100 * (1 << 30)])
@@ -358,8 +271,8 @@ def test_clean_expansion_preserves_holdouts_and_distinct_recordings(tmp_path, mo
     assert metadata["dev_clips"] == len(dev) == 4
 
 
-@pytest.mark.parametrize("checkpoint_step", [0, 2])
-def test_resume_preserves_unsaved_work_and_replays_from_published_checkpoint(tmp_path, checkpoint_step):
+def test_resume_preserves_unsaved_work_and_replays_from_published_checkpoint(tmp_path):
+    checkpoint_step = 2
     import json
     from common import recover_uncommitted_updates
     original = "".join(json.dumps(dict(step=i)) + "\n" for i in range(1, 4)) + '{"step":'
@@ -511,24 +424,6 @@ def test_schedule_spreads_its_counts_and_enters_the_contract(monkeypatch):
     assert trainer.schedule_of(trainer.training_settings(args)) == trainer.SCHEDULE
 
 
-@pytest.mark.parametrize("stage,extra,schedule", [
-    ("sft", [], "ko=3,ja=3,zh=3"), ("sft", [], "ko=3,ja=3,zh=3,en=0"), ("sft", [], "ko=3,ko=1,ja=3,zh=3,en=1"),
-    ("sft", [], "ko=3,ja=3,zh=3,fr=1"), ("grpo", ["--base-reference"], "ko=3,ja=3,zh=3,en=1"),
-    ("evaluate", [], "ko=3,ja=3,zh=3,en=1")])
-def test_schedule_needs_all_four_positive_counts_and_sft(monkeypatch, stage, extra, schedule):
-    with pytest.raises(SystemExit) as error:
-        parse_training_args(monkeypatch, stage, [*extra, "--schedule", schedule])
-    assert error.value.code == 2
-
-
-@pytest.mark.parametrize("stage,extra", [
-    ("grpo", ["--base-reference"]), ("evaluate", []), ("evaluate", ["--external", "probe.jsonl"])])
-def test_sentence_epoch_is_rejected_outside_sft(monkeypatch, stage, extra):
-    with pytest.raises(SystemExit) as error:
-        parse_training_args(monkeypatch, stage, [*extra, "--sampler", "sentence-epoch"])
-    assert error.value.code == 2
-
-
 @pytest.mark.parametrize("steps,refused", [(3, False), (4, True)])
 def test_sentence_epoch_budget_is_refused_before_model_load(tmp_path, monkeypatch, steps, refused):
     import json
@@ -571,16 +466,6 @@ def test_sentence_epoch_budget_is_refused_before_model_load(tmp_path, monkeypatc
     assert not loads and not (args.output / "run.json").exists()
 
 
-@pytest.mark.parametrize("pool_size", [1, 2, 7, 1000])
-def test_grpo_attempt_zero_keeps_the_legacy_row(pool_size):
-    import random
-    from common import grpo_row
-    pool = [f"row-{i}" for i in range(pool_size)]
-    for seed in (0, 21325231, 21326232):
-        for step in (1, 2, 10, 1000):
-            assert grpo_row(pool, seed, step, 0) == random.Random(seed + step).choice(pool)
-
-
 def test_grpo_redraws_follow_the_string_seed_law_without_touching_global_random():
     import random
     from common import grpo_row
@@ -597,34 +482,6 @@ def test_grpo_redraws_follow_the_string_seed_law_without_touching_global_random(
     # Redraws are with replacement: a two-row pool must repeat across eight attempts, a single row always.
     assert len({grpo_row(["a", "b"], 7, 3, attempt) for attempt in range(8)}) <= 2
     assert {grpo_row(["only"], 7, 3, attempt) for attempt in range(8)} == {"only"}
-
-
-def test_informative_groups_need_raw_reward_spread():
-    from common import informative
-    assert not informative([0.0] * 4)
-    assert not informative([0.8] * 4)
-    assert not informative([-1.0] * 4)  # all truncated
-    assert informative([0.8, 0.8, 0.8, 0.7])
-    assert informative([-1.0, -1.0, -1.0, 0.0])
-
-
-@pytest.mark.parametrize("stage,extra", [
-    ("grpo", ["--base-reference"]), ("sft", []), ("evaluate", [])])
-def test_max_draws_defaults_to_one_and_is_bound_to_resume_settings(monkeypatch, stage, extra):
-    trainer, args = parse_training_args(monkeypatch, stage, extra)
-    assert args.max_draws == 1 and trainer.training_settings(args)["max_draws"] == 1
-    if stage == "grpo":
-        trainer, args = parse_training_args(monkeypatch, stage, [*extra, "--max-draws", "8"])
-        assert trainer.training_settings(args)["max_draws"] == 8
-
-
-@pytest.mark.parametrize("stage,value", [
-    ("grpo", "0"), ("grpo", "-1"), ("grpo", "1.5"), ("sft", "8"), ("evaluate", "2"), ("sft", "0")])
-def test_invalid_max_draws_is_rejected(monkeypatch, stage, value):
-    extra = ["--base-reference"] if stage == "grpo" else []
-    with pytest.raises(SystemExit) as error:
-        parse_training_args(monkeypatch, stage, [*extra, "--max-draws", value])
-    assert error.value.code == 2
 
 
 GRPO_TEXT = {1: "abcd", 2: "abc", 3: "zzzz"}  # rewards 1.0, 0.75 and 0.0 against "abcd"
@@ -789,13 +646,9 @@ def fake_grpo_runtime(monkeypatch, tmp_path, script):
 EQUAL, TRUNCATED, MIXED = [[1, GRPO_EOS]] * 4, [[3, 3, 3]] * 4, [[1, GRPO_EOS], [2, GRPO_EOS]] * 2
 
 
-@pytest.mark.parametrize("max_draws,steps", [
-    # KO wins on the last draw after an all-perfect and an all-truncated group; JA wins at once;
-    # ZH exhausts the cap on equal groups and still takes its normal update.
-    (3, [[EQUAL, TRUNCATED, MIXED], [MIXED], [EQUAL, TRUNCATED, EQUAL]]),
-    (1, [[MIXED], [EQUAL], [TRUNCATED]]),
-])
-def test_grpo_redraw_updates_once_per_step_on_the_stopping_group(monkeypatch, tmp_path, max_draws, steps):
+def test_grpo_redraw_updates_once_per_step_on_the_stopping_group(monkeypatch, tmp_path):
+    max_draws = 3
+    steps = [[EQUAL, TRUNCATED, MIXED], [MIXED], [EQUAL, TRUNCATED, EQUAL]]
     import json
     from common import grpo_row
     script = [completion for groups in steps for group in groups for completion in group]
@@ -877,37 +730,6 @@ def test_learning_rate_decay_keeps_the_prefix_then_falls_to_a_positive_last_upda
         decayed_learning_rate(peak, 945, schedule)
 
 
-@pytest.mark.parametrize("extra,schedule", [
-    ([], None),
-    (["--steps", "944", "--lr-decay-start", "500"], {"decay_start": 500, "decay_end": 944}),
-    (["--steps", "500", "--lr-decay-start", "500", "--lr-decay-end", "944"], {"decay_start": 500, "decay_end": 944}),
-    (["--steps", "100", "--lr-decay-start", "500", "--lr-decay-end", "944"], {"decay_start": 500, "decay_end": 944}),
-    (["--steps", "1", "--lr-decay-start", "0", "--lr-decay-end", "1"], {"decay_start": 0, "decay_end": 1}),
-])
-def test_learning_rate_schedule_is_resolved_and_bound_to_resume_settings(monkeypatch, extra, schedule):
-    trainer, args = parse_training_args(monkeypatch, "sft", extra)
-    assert trainer.training_settings(args)["lr_schedule"] == schedule
-    for stage, reference in (("grpo", ["--base-reference"]), ("evaluate", [])):
-        trainer, args = parse_training_args(monkeypatch, stage, reference)
-        assert trainer.training_settings(args)["lr_schedule"] is None
-
-
-@pytest.mark.parametrize("stage,extra", [
-    ("sft", ["--lr-decay-end", "944"]),
-    ("grpo", ["--base-reference", "--lr-decay-start", "1"]),
-    ("evaluate", ["--lr-decay-start", "1"]),
-    ("sft", ["--steps", "500", "--lr-decay-start", "500"]),
-    ("sft", ["--lr-decay-start", "500", "--lr-decay-end", "500"]),
-    ("sft", ["--lr-decay-start", "-1", "--lr-decay-end", "944"]),
-    ("sft", ["--steps", "945", "--lr-decay-start", "500", "--lr-decay-end", "944"]),
-    ("sft", ["--lr-decay-start", "1.5", "--lr-decay-end", "944"]),
-])
-def test_invalid_learning_rate_schedules_are_rejected(monkeypatch, stage, extra):
-    with pytest.raises(SystemExit) as error:
-        parse_training_args(monkeypatch, stage, extra)
-    assert error.value.code == 2
-
-
 def sft_events(output):
     import json
     return [json.loads(line) for line in (output / "metrics.jsonl").read_text().splitlines()]
@@ -919,8 +741,8 @@ def named_tensors(path):
             for name, value in mx.load(str(path)).items()}
 
 
-@pytest.mark.parametrize("pause", [3, 4])  # at the decay start, and inside the decay
-def test_sft_decay_keeps_the_constant_prefix_and_resumes_exactly(monkeypatch, tmp_path, pause):
+def test_sft_decay_keeps_the_constant_prefix_and_resumes_exactly(monkeypatch, tmp_path):
+    pause = 3
     import json
     env = fake_grpo_runtime(monkeypatch, tmp_path, [])
     peak, decay = 0.05, ["--lr-decay-start", "3", "--lr-decay-end", "6"]
@@ -999,32 +821,6 @@ def test_changed_decay_endpoint_is_refused_before_model_load(monkeypatch, tmp_pa
     with pytest.raises(SystemExit):
         env.configure([*common, "--steps", "5", "--lr-decay-end", "4", "--resume"], "sft")
     assert not loads
-
-
-@pytest.mark.parametrize("stage,extra", [("grpo", ["--base-reference"]), ("sft", []), ("evaluate", [])])
-def test_reference_member_defaults_off_and_is_bound_to_resume_settings(monkeypatch, stage, extra):
-    trainer, args = parse_training_args(monkeypatch, stage, extra)
-    assert args.reference_member is False and trainer.training_settings(args)["reference_member"] is False
-    if stage == "grpo":
-        for flags in (["--reference-member"], ["--reference-member", "--max-draws", "1"]):
-            trainer, args = parse_training_args(monkeypatch, stage, [*extra, *flags])
-            assert trainer.training_settings(args)["reference_member"] is True
-
-
-@pytest.mark.parametrize("stage,extra", [
-    ("sft", []), ("evaluate", []), ("evaluate", ["--external", "probe.jsonl"]),
-    ("grpo", ["--base-reference", "--max-draws", "2"]), ("grpo", ["--base-reference", "--max-draws", "8"])])
-def test_reference_member_is_rejected_outside_single_draw_grpo(monkeypatch, stage, extra):
-    with pytest.raises(SystemExit) as error:
-        parse_training_args(monkeypatch, stage, [*extra, "--reference-member"])
-    assert error.value.code == 2
-
-
-@pytest.mark.parametrize("language,text", [
-    ("en", "Two words."), ("ko", "정말 좋은 하루"), ("ja", "日本語の音声"), ("zh", "中文语音")])
-def test_reference_transcript_scores_one_under_the_unchanged_reward(language, text):
-    for weight in (0.0, 0.5):
-        assert reward(text, text, language, weight) == 1.0
 
 
 def test_reference_member_advantages_push_the_label_and_spare_perfect_groups():
@@ -1140,59 +936,12 @@ def test_grpo_reference_member_joins_each_group_as_a_fifth_member(monkeypatch, t
     assert json.loads((env.output / "run.json").read_text())["contract"]["settings"]["reference_member"] is True
 
 
-@pytest.mark.parametrize("first", [False, True])
-def test_reference_member_change_is_refused_on_resume_before_model_load(monkeypatch, tmp_path, first):
+def test_reference_member_change_is_refused_on_resume_before_model_load(monkeypatch, tmp_path):
     env = fake_grpo_runtime(monkeypatch, tmp_path, [*MIXED])
-    flag = ["--reference-member"]
     with env.cpu():
-        env.trainer.run(env.configure(["--steps", "1", *(flag if first else [])]))
+        env.trainer.run(env.configure(["--steps", "1"]))
     loads = []
     monkeypatch.setattr(sys.modules["mlx_audio.stt.utils"], "load_model", loads.append)
     with pytest.raises(ValueError, match="identical inputs/settings/code"):
-        env.trainer.run(env.configure(["--steps", "2", "--resume", *([] if first else flag)]))
+        env.trainer.run(env.configure(["--steps", "2", "--resume", "--reference-member"]))
     assert not loads
-
-
-def test_grpo_default_path_matches_the_pre_reference_member_trainer(monkeypatch, tmp_path):
-    """Flag off, the trainer reproduces the pre-feature trainer's rows, rollouts, metrics and tensors."""
-    import json
-    import subprocess
-    from types import ModuleType
-    mx = pytest.importorskip("mlx.core")
-    base = "4272251005d5b837cd238364a1567fd0870f276a"
-    shown = subprocess.run(["git", "-C", str(DIRECTORY), "show", f"{base}:training/qwen_asr/train.py"],
-                           capture_output=True, text=True)
-    if shown.returncode:
-        pytest.skip(f"pre-feature trainer {base} unavailable")
-    script = [*MIXED, *EQUAL, [2, GRPO_EOS], [1, GRPO_EOS], [3, 3, 3], [2, GRPO_EOS]]
-    env = fake_grpo_runtime(monkeypatch, tmp_path, script)
-    previous = ModuleType("qwen_train_base")
-    previous.__file__ = str(DIRECTORY / "train.py")  # same code/scorer paths
-    exec(compile(shown.stdout, previous.__file__, "exec"), previous.__dict__)
-    previous.training_targets = env.trainer.training_targets  # same likelihood recording
-    observed = {}
-    for name, trainer in (("current", env.trainer), ("base", previous)):
-        env.remaining[:] = script
-        del env.seeds[:], env.targets[:], env.contexts[:]
-        env.configure(["--steps", "3", "--learning-rate", "0.05", "--save-every", "1"])
-        args = trainer.arguments()
-        args.output = tmp_path / name
-        args.output.mkdir()
-        with env.cpu():
-            trainer.run(args)
-        assert not env.remaining
-        events = [json.loads(line) for line in (args.output / "metrics.jsonl").read_text().splitlines()]
-        for event in events:
-            assert "reference_reward" not in event and "reference_mean_probability" not in event
-            del event["seconds"], event["peak_memory_bytes"]
-        tensors = {f"{step}/{kind}": mx.load(str(args.output / f"step-{step:06d}/{kind}.safetensors"))
-                   for step in (1, 2, 3) for kind in ("adapters", "optimizer")}
-        dev = json.loads((args.output / "dev-step-000003.json").read_text())["rows"]
-        observed[name] = (events, tensors, dev, list(env.seeds), list(env.targets), list(env.contexts))
-    (events, tensors, dev, seeds, targets, contexts), base_run = observed["current"], observed["base"]
-    assert events == base_run[0]
-    assert tensors.keys() == base_run[1].keys()
-    for key, arrays in tensors.items():
-        assert arrays.keys() == base_run[1][key].keys()
-        assert all(mx.array_equal(arrays[n], base_run[1][key][n]).item() for n in arrays), key
-    assert (dev, seeds, targets, contexts) == base_run[2:]

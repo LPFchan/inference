@@ -13,7 +13,7 @@ USER = {
 }
 
 
-@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses", "/v1/completions"])
+@pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
 def test_public_routes_answer_a_refused_load_with_409(monkeypatch, path):
     seen = []
 

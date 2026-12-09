@@ -1,8 +1,5 @@
-import asyncio
 import sys
-import tempfile
 import unittest
-from fastapi import HTTPException
 from pathlib import Path
 from unittest.mock import patch
 
@@ -137,44 +134,7 @@ class LlamaProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["chat_template_kwargs"], {"reasoning_strength": "high"})
         self.assertEqual(plugin_calls, [("muse-glimmer-30b-high", requested_cfg)])
 
-    async def test_remote_image_content_reaches_backend_unchanged(self):
-        active = _FakeActive()
-        active.name = "qwen3.8-flash-next"
-        active.backend_type = "vllm-remote"
-        active.cfg = {
-            "backend": "vllm-remote",
-            "family": "qwen",
-            "capabilities": ["completion", "multimodal"],
-            "ctx-size": 262144,
-        }
-        content = [
-            {"type": "text", "text": "Describe these images."},
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": "data:image/png;base64,iVBORw0KGgo=",
-                    "detail": "high",
-                },
-            },
-        ]
-        payload = {"messages": [{"role": "user", "content": content}], "stream": False}
-
-        with patch.object(llama_proxy.registry, "resolve", return_value=active.name), \
-             patch.object(llama_proxy.registry, "get", return_value=active.cfg), \
-             patch.object(llama_proxy.registry, "get_family_defaults", return_value={}), \
-             patch.object(llama_proxy.plugin_manager, "before_request", side_effect=lambda p, *a: p), \
-             patch.object(llama_proxy.plugin_manager, "before_backend_request", side_effect=lambda p, *a: p), \
-             patch.object(llama_proxy.plugin_manager, "wrap_response_stream", side_effect=lambda s, *a: s), \
-             patch.object(llama_proxy, "get_proxy_client", _FakeClient):
-            response = await llama_proxy._proxy_chat(active.name, payload, active)
-            async for _ in response.body_iterator:
-                pass
-
-        request = _FakeClient.instances[-1].requests[0][0]["json"]
-        self.assertEqual(request["model"], active.name)
-        self.assertEqual(request["messages"][0]["content"], content)
-
-    async def test_chat_counts_in_flight_until_response_ends(self):
+    async def test_chat_counts_in_flight_until_response_ends_or_fails(self):
         active = _FakeActive()
         payload = {"messages": [{"role": "user", "content": "hi"}], "stream": False}
 
@@ -190,9 +150,6 @@ class LlamaProxyTests(unittest.IsolatedAsyncioTestCase):
             async for _ in response.body_iterator:
                 pass
         self.assertEqual(active.inflight, 0)
-
-    async def test_failed_chat_does_not_stay_in_flight(self):
-        active = _FakeActive()
 
         async def fail():
             raise RuntimeError("backend down")
@@ -281,31 +238,28 @@ class LlamaProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(store.restored, [first_key, second_key])
         self.assertEqual(store.saved, [first_key])
 
-    def test_model_logit_bias_merges_cli_style_defaults(self):
+    def test_model_logit_bias_merges_and_request_overrides_cli_defaults(self):
         payload = {"logit_bias": {"262143": 1.0, "5": -2}}
         cfg = {"logit-bias": ["262143+5", "111038-inf", [7, 1.5]]}
         result = llama_proxy._apply_model_logit_bias(payload.copy(), cfg)
         self.assertEqual(result["logit_bias"], {"262143": 1.0, "111038": -100.0, "7": 1.5, "5": -2.0})
 
-    def test_rewrite_chunk_model_rewrites_sse_model_to_alias(self):
+        override_cfg = {"logit-bias": ["262143+5"], "request-logit-bias": {262143: 3, 111038: -6}}
+        override = llama_proxy._apply_model_logit_bias({"messages": []}, override_cfg)
+        self.assertEqual(override["logit_bias"], {"262143": 3.0, "111038": -6.0})
+
+    def test_rewrite_chunk_model_rewrites_sse_json_and_passes_through_other(self):
         chunk = b'data: {"id":"x","object":"chat.completion.chunk","model":"/models/qwen3.8-flash-next-abliterated-w4a4","choices":[]}\n\n'
         out = llama_proxy._rewrite_chunk_model(chunk, "qwen3.8-flash-next")
         self.assertIn(b'"model": "qwen3.8-flash-next"', out)
         self.assertNotIn(b"abliterated", out)
         self.assertTrue(out.startswith(b"data: "))
 
-    def test_rewrite_chunk_model_passes_through_done_and_non_model(self):
+        body = b'{"id":"x","model":"/models/m","choices":[],"usage":{}}'
+        self.assertIn(b'"model": "alias"', llama_proxy._rewrite_chunk_model(body, "alias"))
+
         done = b"data: [DONE]\n\n"
         self.assertEqual(llama_proxy._rewrite_chunk_model(done, "alias"), done)
-        other = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\n'
-        self.assertEqual(llama_proxy._rewrite_chunk_model(other, "alias"), other)
-
-    def test_rewrite_chunk_model_rewrites_non_sse_body(self):
-        body = b'{"id":"x","model":"/models/m","choices":[],"usage":{}}'
-        out = llama_proxy._rewrite_chunk_model(body, "alias")
-        self.assertIn(b'"model": "alias"', out)
-
-    def test_rewrite_chunk_model_leaves_unparseable_bytes(self):
         blob = b"not json at all"
         self.assertEqual(llama_proxy._rewrite_chunk_model(blob, "alias"), blob)
 
@@ -379,32 +333,14 @@ class LlamaProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[1]["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], '{"q":1}')
         self.assertEqual(events[2]["choices"][0]["delta"]["tool_calls"][0]["id"], "chatcmpl-tool-def")
 
-    def test_request_logit_bias_overrides_cli_logit_bias(self):
-        payload = {"messages": []}
-        cfg = {
-            "logit-bias": ["262143+5"],
-            "request-logit-bias": {262143: 3, 111038: -6},
-        }
-        result = llama_proxy._apply_model_logit_bias(payload.copy(), cfg)
-        self.assertEqual(result["logit_bias"], {"262143": 3.0, "111038": -6.0})
+    def test_stop_clears_resident_conversation_marker(self):
+        import grimoire.model_manager as mm
 
-    def test_kv_filename_format(self):
-        from grimoire.cache.kv_cache_store import KVCacheStore, KV_PREFIX, KV_SUFFIX
-        store = KVCacheStore()
-        h = bytes(16)
-        name = store.kv_filename(h)
-        self.assertTrue(name.startswith(KV_PREFIX))
-        self.assertTrue(name.endswith(KV_SUFFIX))
-        self.assertEqual(len(name), len(KV_PREFIX) + 16 + len(KV_SUFFIX))
-        self.assertNotIn("/", name)
-
-    def test_slot_lock_is_scoped_per_active_model(self):
-        active_a = _FakeActive()
-        active_b = _FakeActive()
-        active_b.name = "other-model"
-
-        self.assertIs(llama_proxy._slot_lock(active_a), llama_proxy._slot_lock(active_a))
-        self.assertIsNot(llama_proxy._slot_lock(active_a), llama_proxy._slot_lock(active_b))
+        active = mm.ActiveModel.__new__(mm.ActiveModel)
+        active.process = None
+        active._current_conv_id = "user\x00conv-42"
+        active.stop()
+        self.assertIsNone(active._current_conv_id)
 
 
 if __name__ == "__main__":

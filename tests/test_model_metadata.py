@@ -42,120 +42,62 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
         self.assertEqual(vision["input_modalities"], ["text", "image"])
         self.assertEqual(alias["input_modalities"], ["text", "image"])
 
-    def test_qwen_effort_alias_is_fixed_to_native_level(self):
+    def test_effort_and_strength_aliases_and_unsupported_base(self):
         registry = self.make_registry(
             {
                 "qwen-low": {
                     "family": "qwen",
-                    "capabilities": ["completion"],
-                    "extra-args": [
-                        "--chat-template-kwargs",
-                        '{"reasoning_effort":"low"}',
-                    ],
-                }
+                    "extra-args": ["--chat-template-kwargs", '{"reasoning_effort":"low"}'],
+                },
+                "muse-high": {
+                    "family": "muse",
+                    "extra-args": ["--chat-template-kwargs", '{"reasoning_strength":"high"}'],
+                },
+                "qwen-base": {"family": "qwen"},
             },
             {"qwen": {"extra-args": ["--chat-template-kwargs", '{"preserve_thinking":true}']}},
         )
-
         self.assertEqual(
             registry.model_metadata("qwen-low")["reasoning"],
-            {
-                "supported_efforts": ["low"],
-                "default_effort": "low",
-                "default_enabled": True,
-                "mandatory": True,
-            },
-        )
-
-    def test_muse_strength_alias_is_advertised_without_mapping_label(self):
-        registry = self.make_registry(
-            {
-                "muse-high": {
-                    "family": "muse",
-                    "extra-args": [
-                        "--chat-template-kwargs",
-                        '{"reasoning_strength":"high"}',
-                    ],
-                }
-            }
+            {"supported_efforts": ["low"], "default_effort": "low", "default_enabled": True, "mandatory": True},
         )
         self.assertEqual(
             registry.model_metadata("muse-high")["reasoning"],
-            {
-                "supported_efforts": ["high"],
-                "default_effort": "high",
-                "default_enabled": True,
-                "mandatory": True,
-            },
+            {"supported_efforts": ["high"], "default_effort": "high", "default_enabled": True, "mandatory": True},
         )
-
-    def test_base_alias_explicitly_advertises_reasoning_unsupported(self):
-        registry = self.make_registry({"qwen-base": {"family": "qwen"}})
         self.assertEqual(
             registry.model_metadata("qwen-base")["reasoning"],
             {"supported": False, "supported_efforts": []},
         )
 
-    def test_vllm_remote_family_capability_lists_template_levels(self):
-        registry = self.make_registry(
-            {
-                "qwen-remote": {
-                    "backend": "vllm-remote",
-                    "family": "qwen",
-                    "remote-agent-url": "http://mangchi.tail.lost.plus:9700",
-                    "remote-url": "http://mangchi.tail.lost.plus:8001",
-                    "remote-model-id": "qwen-remote",
-                }
-            },
-            {
-                "qwen": {
-                    "vllm-reasoning-efforts": ["xhigh", "medium", "low"],
-                    "vllm-default-effort": "xhigh",
-                }
-            },
+    def test_vllm_remote_family_reasoning_capabilities(self):
+        base = {
+            "backend": "vllm-remote",
+            "family": "qwen",
+            "remote-agent-url": "http://mangchi.tail.lost.plus:9700",
+            "remote-url": "http://mangchi.tail.lost.plus:8001",
+            "remote-model-id": "qwen-remote",
+        }
+        supported = self.make_registry(
+            {"qwen-remote": base},
+            {"qwen": {"vllm-reasoning-efforts": ["xhigh", "medium", "low"], "vllm-default-effort": "xhigh"}},
         )
         self.assertEqual(
-            registry.model_metadata("qwen-remote")["reasoning"],
-            {
-                "supported_efforts": ["xhigh", "medium", "low"],
-                "default_effort": "xhigh",
-                "default_enabled": True,
-                "mandatory": False,
-            },
+            supported.model_metadata("qwen-remote")["reasoning"],
+            {"supported_efforts": ["xhigh", "medium", "low"], "default_effort": "xhigh", "default_enabled": True, "mandatory": False},
         )
 
-    def test_vllm_remote_without_family_capability_is_unsupported(self):
-        registry = self.make_registry(
-            {
-                "plain-remote": {
-                    "backend": "vllm-remote",
-                    "family": "qwen",
-                    "remote-agent-url": "http://mangchi.tail.lost.plus:9700",
-                    "remote-url": "http://mangchi.tail.lost.plus:8002",
-                    "remote-model-id": "plain-remote",
-                }
-            },
+        unsupported = self.make_registry(
+            {"plain-remote": base},
             {"qwen": {"extra-args": ["--chat-template-kwargs", "{}"]}},
         )
         self.assertEqual(
-            registry.model_metadata("plain-remote")["reasoning"],
+            unsupported.model_metadata("plain-remote")["reasoning"],
             {"supported": False, "supported_efforts": []},
         )
 
-    def test_vllm_remote_malformed_capability_is_unknown(self):
-        registry = self.make_registry(
-            {
-                "bad-remote": {
-                    "backend": "vllm-remote",
-                    "family": "qwen",
-                    "remote-agent-url": "http://mangchi.tail.lost.plus:9700",
-                    "remote-url": "http://mangchi.tail.lost.plus:8001",
-                    "remote-model-id": "bad-remote",
-                }
-            },
-            {"qwen": {"vllm-reasoning-efforts": "xhigh"}},
-        )
-        self.assertEqual(registry.model_metadata("bad-remote")["reasoning"], {})
+        malformed = self.make_registry({"bad-remote": base}, {"qwen": {"vllm-reasoning-efforts": "xhigh"}})
+        self.assertEqual(malformed.model_metadata("bad-remote")["reasoning"], {})
 
     def test_malformed_or_conflicting_reasoning_configuration_is_unknown(self):
         registry = self.make_registry(

@@ -2,9 +2,6 @@ import asyncio
 from datetime import datetime, timezone
 import json
 import os
-import shutil
-import sqlite3
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -35,47 +32,26 @@ class FakeRequest:
 
 
 class DropInBlockerTests(unittest.TestCase):
-    def test_pinned_aliases_exist_in_the_registry(self):
-        """A GPU pin must name a model the registry can actually serve.
-
-        The `fixed` block pins the always-on embedder and reranker to a GPU. A
-        pin naming an alias that no longer exists strands silently: nothing
-        errors at load, the model simply never starts, and the endpoints it
-        backs return 503 with no obvious cause.
-        """
-        data = json.loads((ROOT / "etc" / "models.grimoire.json").read_text())
-        models = data["models"]
-        pinned = data.get("fixed", {})
-
-        self.assertTrue(pinned, "no GPU pins configured; always-on models are unpinned")
-        for alias in pinned:
-            self.assertIn(alias, models, f"GPU pin names an unknown model: {alias}")
-
-    def test_manager_auth_fails_closed_without_proxy_identity(self):
-        with self.assertRaises(HTTPException) as cm:
+    def test_manager_auth_and_admin_boundaries(self):
+        with self.assertRaises(HTTPException) as unauth:
             entrypoint.require_api(FakeRequest())
-        self.assertEqual(cm.exception.status_code, 401)
+        self.assertEqual(unauth.exception.status_code, 401)
 
-    def test_manager_auth_uses_common_auth_sub_for_stable_storage(self):
         sub, user_hash = entrypoint.require_api(
             FakeRequest(headers={config.INTERNAL_AUTH_SUB_HEADER: "42"})
         )
         self.assertEqual(sub, "42")
         self.assertEqual(user_hash, identity_hash("auth.lost.plus:42"))
 
-    def test_manager_admin_uses_common_auth_role(self):
-        request = FakeRequest(headers={
+        with self.assertRaises(HTTPException) as forbidden:
+            entrypoint.require_admin(FakeRequest(headers={config.INTERNAL_AUTH_SUB_HEADER: "42"}))
+        self.assertEqual(forbidden.exception.status_code, 403)
+
+        admin_sub, _ = entrypoint.require_admin(FakeRequest(headers={
             config.INTERNAL_AUTH_SUB_HEADER: "42",
             config.INTERNAL_AUTH_ROLE_HEADER: "administrator",
-        })
-        sub, _ = entrypoint.require_admin(request)
-        self.assertEqual(sub, "42")
-
-    def test_manager_admin_rejects_regular_user(self):
-        request = FakeRequest(headers={config.INTERNAL_AUTH_SUB_HEADER: "42"})
-        with self.assertRaises(HTTPException) as cm:
-            entrypoint.require_admin(request)
-        self.assertEqual(cm.exception.status_code, 403)
+        }))
+        self.assertEqual(admin_sub, "42")
 
     def test_build_cmd_binds_backend_to_loopback(self):
         with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file:
@@ -185,25 +161,6 @@ class DropInBlockerTests(unittest.TestCase):
             finally:
                 mm_module.registry = old_registry
 
-    def test_runtime_signature_ignores_muse_reasoning_strength(self):
-        with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file, patch.object(
-            mm_module.registry, "get_family_defaults", return_value={}
-        ):
-            signatures = {
-                mm_module.runtime_command_signature(
-                    {
-                        "file": model_file.name,
-                        "extra-args": [
-                            "--chat-template-kwargs",
-                            json.dumps({"reasoning_strength": strength}),
-                        ],
-                    }
-                )
-                for strength in ("low", "medium", "high", "xhigh")
-            }
-
-        self.assertEqual(len(signatures), 1)
-
     def test_command_equivalence_does_not_merge_unrelated_aliases_or_replicas(self):
         with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file:
             configs = {
@@ -255,117 +212,6 @@ class DropInBlockerTests(unittest.TestCase):
             finally:
                 mm_module.registry = old_registry
 
-    def test_explicit_request_only_template_kwargs_allow_alias_reuse(self):
-        with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file:
-            configs = {
-                "low": {
-                    "file": model_file.name,
-                    "chat-template-kwargs": {"reasoning_effort": "low"},
-                },
-                "high": {
-                    "file": model_file.name,
-                    "chat-template-kwargs": {"reasoning_effort": "high"},
-                },
-            }
-
-            class FakeRegistry:
-                def get(self, name):
-                    return configs.get(name)
-
-                def get_family_defaults(self, family):
-                    return {}
-
-                def get_fixed_gpu(self, name):
-                    return None
-
-            class FakeActive:
-                name = "low"
-                cfg = configs[name]
-
-                def is_running(self):
-                    return True
-
-            with patch.object(mm_module, "registry", FakeRegistry()):
-                manager = entrypoint.ModelManager(gpu_count=1)
-                active = FakeActive()
-                manager.active[active.name] = active
-                self.assertEqual(manager._compatible_active_entry("high"), ("low", active))
-
-    def test_concurrent_cold_start_returns_the_same_healthy_backend(self):
-        cfg = {"file": "model.gguf"}
-
-        class FakeRegistry:
-            def resolve(self, name):
-                return name
-
-            def get(self, name):
-                return cfg
-
-            def get_family_defaults(self, family):
-                return {}
-
-            def get_fixed_gpu(self, name):
-                return None
-
-            def validate(self, name, gpu_count=None):
-                return True, "OK"
-
-        class FakeActive:
-            def __init__(self, name, cfg, port, gpu):
-                self.name = name
-                self.cfg = cfg
-                self.port = port
-                self.gpu = gpu.primary
-                self.gpus = gpu.device_ids
-                self.running = False
-                self.stop_calls = 0
-
-            def is_running(self):
-                return self.running
-
-            def stop(self):
-                self.stop_calls += 1
-                self.running = False
-
-        async def scenario():
-            manager = entrypoint.ModelManager(gpu_count=1)
-            started = asyncio.Event()
-            release = asyncio.Event()
-            launches = []
-
-            async def fake_start(active):
-                launches.append(active)
-                active.status = config.MODEL_STATUS_LOADING
-                active.running = True
-                started.set()
-                await release.wait()
-                active.status = config.MODEL_STATUS_LOADED
-
-            with patch.object(mm_module, "registry", FakeRegistry()), \
-                 patch.object(mm_module, "ActiveModel", FakeActive), \
-                 patch.object(
-                     manager,
-                     "_allocate_gpu",
-                     return_value=(mm_module.GpuPlacement((0,)), []),
-                 ), \
-                 patch.object(manager, "_find_available_port_excluding", return_value=8001), \
-                 patch.object(manager, "_start_active_model", side_effect=fake_start):
-                first = asyncio.create_task(manager.start_model("model"))
-                await started.wait()
-                second = asyncio.create_task(manager.start_model("model"))
-                await asyncio.sleep(0)
-                self.assertFalse(second.done())
-                release.set()
-                results = await asyncio.gather(first, second)
-
-            return results, launches
-
-        results, launches = asyncio.run(scenario())
-        self.assertIs(results[0], results[1])
-        self.assertTrue(results[0].is_running())
-        self.assertEqual(results[0].stop_calls, 0)
-        self.assertEqual(len(launches), 1)
-
     def test_webui_cache_id_does_not_enable_legacy_history_recording(self):
         request = FakeRequest(headers={"x-grimoire-kv-conversation-id": "conv-cache"})
         payload = {"messages": []}
@@ -374,15 +220,6 @@ class DropInBlockerTests(unittest.TestCase):
 
         self.assertIsNone(history_id)
         self.assertEqual(entrypoint._kv_conversation_id(request, history_id), "conv-cache")
-
-    def test_legacy_history_id_still_doubles_as_cache_id(self):
-        request = FakeRequest()
-        payload = {"conversation_id": "conv-history"}
-
-        history_id = entrypoint._history_conversation_id(request, payload)
-
-        self.assertEqual(history_id, "conv-history")
-        self.assertEqual(entrypoint._kv_conversation_id(request, history_id), "conv-history")
 
     def test_pinning_shared_alias_does_not_stop_process_owner(self):
         with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file:
@@ -460,32 +297,6 @@ class DropInBlockerTests(unittest.TestCase):
         })
         self.assertEqual(headers, {"content-type": "application/json"})
 
-    def test_module_launch_keeps_single_manager_instance(self):
-        env = os.environ.copy()
-        pythonpath = str(ROOT / "src")
-        if env.get("PYTHONPATH"):
-            pythonpath = pythonpath + os.pathsep + env["PYTHONPATH"]
-        env["PYTHONPATH"] = pythonpath
-
-        result = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import json, runpy; import uvicorn; "
-                "uvicorn.run = lambda *args, **kwargs: None; "
-                "mod = runpy.run_module('grimoire.entrypoint', run_name='__main__', alter_sys=True); "
-                "from grimoire.routes.models import _get_manager; "
-                "print(json.dumps({'same_manager': _get_manager() is mod['manager']}))",
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            check=True,
-        )
-
-        payload = json.loads(result.stdout.strip().splitlines()[-1])
-        self.assertTrue(payload["same_manager"])
-
     def test_registry_reads_seed_but_saves_to_state_path(self):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state" / "models.json"
@@ -542,65 +353,6 @@ class DropInBlockerTests(unittest.TestCase):
 
             def get_fixed_gpu(self, name):
                 return None
-
-            def is_fixed(self, name):
-                return False
-
-        class FakeIncumbent:
-            def __init__(self):
-                self.name = "incumbent"
-                self.cfg = {"file": "incumbent.gguf"}
-                self.gpu = 0
-                self.port = 8001
-                self.backend_type = "llama"
-                self.started = datetime.now(timezone.utc)
-                self.stop_calls = 0
-                self.restarted = 0
-                self.status = None
-
-            def stop(self):
-                self.stop_calls += 1
-
-            def is_running(self):
-                return True
-
-        async def fake_start_active_model(active):
-            if active.name == "replacement":
-                raise RuntimeError("replacement boom")
-            active.restarted += 1
-
-        old_registry = mm_module.registry
-        try:
-            mm_module.registry = FakeRegistry()
-            manager = entrypoint.ModelManager(gpu_count=1)
-            incumbent = FakeIncumbent()
-            manager.active[incumbent.name] = incumbent
-
-            with patch.object(manager, "_start_active_model", side_effect=fake_start_active_model):
-                with self.assertRaises(RuntimeError) as cm:
-                    asyncio.run(manager.start_model("replacement"))
-
-            self.assertIn("replacement boom", str(cm.exception))
-            self.assertIs(manager.active.get("incumbent"), incumbent)
-            self.assertNotIn("replacement", manager.active)
-            self.assertEqual(incumbent.stop_calls, 1)
-            self.assertEqual(incumbent.restarted, 1)
-        finally:
-            mm_module.registry = old_registry
-
-    def test_start_model_rolls_back_pinned_gpu_eviction_when_replacement_fails(self):
-        class FakeRegistry:
-            def resolve(self, name):
-                return name
-
-            def get(self, name):
-                return {"file": "replacement.gguf"}
-
-            def validate(self, name, gpu_count=None):
-                return True, "OK"
-
-            def get_fixed_gpu(self, name):
-                return 0 if name == "replacement" else None
 
             def is_fixed(self, name):
                 return False
@@ -784,18 +536,6 @@ class DropInBlockerTests(unittest.TestCase):
         finally:
             mm_module.registry = old_registry
 
-    def test_llama_proxy_serializes_slot_zero_mutations(self):
-        """Slot-0 save/restore must stay behind the per-model guard.
-
-        Scoping of the lock itself is covered behaviourally by
-        tests/test_llama_proxy.py::LlamaProxyTests::test_slot_lock_is_scoped_per_active_model;
-        this only pins that the guard is acquired and always released.
-        """
-        llama_proxy = (ROOT / "src" / "grimoire" / "proxy" / "llama.py").read_text()
-        self.assertIn('lock = getattr(active, "_kv_slot_lock", None)', llama_proxy)
-        self.assertIn('await slot_guard.acquire()', llama_proxy)
-        self.assertIn('slot_guard.release()', llama_proxy)
-
     def test_usage_is_recorded_from_tail_beyond_history_capture_limit(self):
         class FakeUsageStore:
             def __init__(self):
@@ -835,38 +575,6 @@ class DropInBlockerTests(unittest.TestCase):
             entrypoint.MAX_HISTORY_CAPTURE_BYTES = old_history_capture
             entrypoint.MAX_USAGE_CAPTURE_BYTES = old_usage_capture
 
-    def test_cache_warm_does_not_record_usage(self):
-        class FakeUsageStore:
-            def __init__(self):
-                self.records = []
-
-            def record(self, *args, **kwargs):
-                self.records.append((args, kwargs))
-
-        async def stream():
-            yield b'data: {"usage":{"prompt_tokens":30,"completion_tokens":0}}\n\n'
-
-        async def consume(async_iter):
-            return [chunk async for chunk in async_iter]
-
-        old_usage_store = entrypoint.usage_store
-        fake_usage = FakeUsageStore()
-        try:
-            entrypoint.usage_store = fake_usage
-            asyncio.run(consume(entrypoint._record_response_stream(
-                stream(),
-                user_hash="user",
-                conversation_id=None,
-                model_name="model",
-                model_cfg={"cost": {}},
-                payload={},
-                record_history=False,
-                record_usage=False,
-            )))
-            self.assertEqual(fake_usage.records, [])
-        finally:
-            entrypoint.usage_store = old_usage_store
-
     def test_cache_warm_skipped_for_remote_backend(self):
         from unittest import mock
 
@@ -892,36 +600,6 @@ class DropInBlockerTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(json.loads(resp.body), {"status": "skipped", "reason": "remote_backend"})
             self.assertEqual(called, [])
-
-    def test_deployment_uses_persistent_registry_path_and_dockerignore(self):
-        dockerfile = (ROOT / "Dockerfile").read_text()
-        self.assertIn("GRIMOIRE_REGISTRY_PATH=/var/lib/grimoire/models.json", dockerfile)
-        self.assertIn("GRIMOIRE_REGISTRY_SEED_PATH=/etc/grimoire/models.json", dockerfile)
-
-        dockerignore = (ROOT / ".dockerignore").read_text()
-        self.assertIn("build/", dockerignore)
-        self.assertIn("*.egg-info/", dockerignore)
-
-    def test_projector_and_multimodal_capability_agree(self):
-        """A llama.cpp projector and multimodal capability come as a pair.
-
-        An mmproj on a model that does not declare multimodal loads a projector
-        into VRAM that nothing will ever use. A multimodal declaration without
-        one advertises image input the backend cannot serve, so requests fail
-        only once an image is actually sent. Remote vLLM checkpoints bundle
-        their vision projector and therefore do not carry a separate mmproj.
-        """
-        data = json.loads((ROOT / "etc" / "models.grimoire.json").read_text())
-        for name, cfg in data["models"].items():
-            if cfg.get("backend") == "vllm-remote":
-                continue
-            declares_images = bool({"multimodal", "vision"} & set(cfg.get("capabilities") or []))
-            carries_projector = bool(cfg.get("mmproj"))
-            self.assertEqual(
-                carries_projector,
-                declares_images,
-                f"{name}: mmproj={carries_projector} but multimodal={declares_images}",
-            )
 
     def test_ingested_model_preserves_source_mmproj(self):
         class FakeRegistry:

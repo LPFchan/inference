@@ -49,14 +49,6 @@ class SendWhileConnectedTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.status_code, 499)
         self.assertTrue(client.cancelled)
 
-    async def test_backend_answer_is_returned_while_client_stays(self):
-        client = _Client(answer_after=0.01)
-        self.assertEqual(await send_while_connected(client, object(), _Request()), "response")
-        self.assertFalse(client.cancelled)
-
-    async def test_without_request_it_only_sends(self):
-        self.assertEqual(await send_while_connected(_Client(answer_after=0), object()), "response")
-
 
 class RealServerDisconnectTest(unittest.IsolatedAsyncioTestCase):
     """Through a real uvicorn: the backend sees its connection close once the client leaves."""

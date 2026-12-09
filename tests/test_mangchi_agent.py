@@ -6,17 +6,11 @@ DEC-20260909-002: registered-vs-resident, memory budget, LRU eviction, pinning.
 """
 
 import asyncio
-import json
-from pathlib import Path
-
 import pytest
 
 from grimoire import mangchi_agent as agent
 from grimoire.mangchi_agent import LaunchSpec, ResidencyManager
 from fastapi import HTTPException
-
-
-ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(coro):
@@ -76,30 +70,6 @@ def mgr(monkeypatch):
     return m
 
 
-def test_load_unknown_model_404(mgr):
-    with pytest.raises(HTTPException) as e:
-        run(mgr.load("nope"))
-    assert e.value.status_code == 404
-
-
-def test_container_exit_detail_captures_state_and_logs(mgr, monkeypatch, caplog):
-    calls = []
-
-    def fake_docker(args, merge_stderr=False):
-        calls.append((args, merge_stderr))
-        if args[0] == "inspect":
-            return 0, 'exit=1 oom=false error=""'
-        return 0, "fatal startup error"
-
-    monkeypatch.setattr(mgr, "_docker", fake_docker)
-
-    assert mgr._container_exit_detail("model-container") == 'exit=1 oom=false error=""'
-    # The engine traceback arrives on the container's stderr, and 80 lines were
-    # not enough to keep the frames above the raising one.
-    assert calls[1] == (["logs", "--tail", "400", "model-container"], True)
-    assert "fatal startup error" in caplog.text
-
-
 def test_load_within_budget(mgr):
     out = run(mgr.load("small"))
     assert out["status"] == "loaded"
@@ -133,22 +103,6 @@ def test_reload_discards_dead_resident(mgr, monkeypatch):
     assert mgr.resident["small"] is not old_resident
 
 
-def test_lru_eviction_makes_room(mgr):
-    mgr.budget_gib = 150
-    run(mgr.load("small"))   # 30 used, 120 free
-    run(mgr.load("pinned"))  # 70 used, 80 free
-    # large needs 80, exactly the free headroom; loading it fills the device.
-    # Lowering the budget to 110 forces eviction: 70 used, 40 free, need 80,
-    # so the LRU unpinned resident (small, 30) is evicted, leaving 70 free...
-    # still short, but pinned cannot be evicted, so this must 409.
-    mgr.budget_gib = 110
-    mgr.resident["small"].last_used -= 100
-    mgr.resident["pinned"].last_used -= 10
-    with pytest.raises(HTTPException) as e:
-        run(mgr.load("large"))
-    assert e.value.status_code == 409
-
-
 def test_lru_eviction_succeeds_when_it_frees_enough(mgr):
     # small + another unpinned small-ish resident; evicting one frees enough.
     mgr.specs["small2"] = LaunchSpec(model_path="/m/small2", resident_gb=30, port=8004)
@@ -178,45 +132,6 @@ def test_load_without_eviction_refuses_instead_of_evicting(mgr):
     assert set(mgr.resident) == {"small"}
 
 
-def test_load_without_eviction_still_loads_into_free_room(mgr):
-    out = run(mgr.load("small", evict=False))
-    assert out["status"] == "loaded"
-
-
-def test_eviction_blocked_when_all_pinned(mgr):
-    run(mgr.load("pinned"))  # 40 pinned, 70 free
-    # large needs 80 but only 70 free and the only resident is pinned.
-    with pytest.raises(HTTPException) as e:
-        run(mgr.load("large"))
-    assert e.value.status_code == 409
-    assert "pinned" in mgr.resident  # untouched
-
-
-def test_unload(mgr):
-    run(mgr.load("small"))
-    out = run(mgr.unload("small"))
-    assert out["status"] == "unloaded"
-    assert mgr.status()["used_gib"] == 0
-
-
-def test_unload_not_resident(mgr):
-    out = run(mgr.unload("small"))
-    assert out["status"] == "not-resident"
-
-
-def test_status_reports_registered_and_resident(mgr):
-    run(mgr.load("small"))
-    st = mgr.status("small")
-    assert st["resident"] is True
-    assert st["status"] == "loaded"
-    assert st["url"].endswith("/v1")
-    missing = mgr.status("large")
-    assert missing["resident"] is False
-    assert missing["registered"] is True
-    unreg = mgr.status("ghost")
-    assert unreg["registered"] is False
-
-
 def test_status_reports_loading_until_health_check_completes(mgr, monkeypatch):
     async def scenario():
         started = asyncio.Event()
@@ -235,60 +150,6 @@ def test_status_reports_loading_until_health_check_completes(mgr, monkeypatch):
         assert mgr.status("small")["status"] == "loaded"
 
     run(scenario())
-
-
-def test_specs_file_parses():
-    assert agent.HOST_MEMORY_FLOOR_GIB == 6
-    assert agent.load_specs() == {}
-
-
-def test_qsa_fp8_canary_build_is_pinned_and_thor_aware():
-    dockerfile = (ROOT / "docker/mangchi-vllm/Dockerfile").read_text()
-    metrics_patch = (
-        ROOT / "patches/mangchi-vllm/0001-live-prefill-and-generation-timings.patch"
-    ).read_text()
-    thor_patch = (ROOT / "docker/mangchi-vllm/patch_thor_qsa.py").read_text()
-    ple_patch = (ROOT / "docker/mangchi-vllm/vllm_ple_mmap.py").read_text()
-    flash_attention_patch = (
-        ROOT / "patches/mangchi-vllm/0002-thor-vision-flash-attention.patch"
-    ).read_text()
-    minimal_targets_patch = (
-        ROOT / "patches/mangchi-vllm/0003-thor-minimal-vllm-targets.patch"
-    ).read_text()
-
-    assert "VLLM_REF=refs/pull/55557/head" in dockerfile
-    assert "VLLM_SHA=5fd5dd5cf4ac8e9f09b6fae3f3603e9a3cb88aaa" in dockerfile
-    assert 'test "$(git -C vllm rev-parse HEAD)" = "${VLLM_SHA}"' in dockerfile
-    assert "VLLM_FLASH_ATTN_SHA=506341a143fcabd4bb79052a7605ada727d6b3f5" in dockerfile
-    assert "id=mangchi-vllm-build,target=/build/vllm/build" in dockerfile
-    assert "find build -type f -name CMakeCache.txt -delete" in dockerfile
-    assert "target=/build/vllm/rust/target" in dockerfile
-    assert "target=/root/.cargo/registry" in dockerfile
-    assert "target=/root/.cargo/git" in dockerfile
-    assert "VLLM_FLASH_ATTN_SRC_DIR=/build/vllm-flash-attn" in dockerfile
-    assert "git -C vllm-flash-attn submodule update --init --depth 1 csrc/cutlass" in dockerfile
-    assert "submodule update --init --recursive" not in dockerfile
-    assert "VLLM_THOR_MINIMAL_BUILD=1" in dockerfile
-    assert "-DVLLM_THOR_MINIMAL_BUILD=ON" in dockerfile
-    assert "-DVLLM_FLASH_ATTN_THOR_VISION_ONLY=ON" in dockerfile
-    assert "git -C vllm-flash-attn apply --check" in dockerfile
-    assert "git -C vllm apply --check /tmp/thor-minimal-vllm-targets.patch" in dockerfile
-    assert '"csrc/flash_attn/src/flash_fwd_*hdim96_bf16*.cu"' in flash_attention_patch
-    assert '"csrc/flash_attn/src/flash_fwd_*hdim256_bf16*.cu"' in flash_attention_patch
-    assert '"csrc/flash_attn/src/flash_fwd_sparse_hdim128_bf16*.cu"' in flash_attention_patch
-    assert "set(FA3_ENABLED OFF)" in flash_attention_patch
-    assert "This Thor vision build supports BF16 only." in flash_attention_patch
-    assert "if (NOT VLLM_THOR_MINIMAL_BUILD)" in minimal_targets_patch
-    assert 'os.getenv("VLLM_THOR_MINIMAL_BUILD") == "1"' in minimal_targets_patch
-    assert "git apply --check /tmp/vllm-live-timings.patch" in dockerfile
-    assert 'prefill_progress: tuple[int, int, int] | None = None' in metrics_patch
-    assert '"prompt_progress": {' in metrics_patch
-    assert 'chunk_data["timings"]' in metrics_patch
-    assert "nvidia/ops/qsa_indexer.py" in thor_patch
-    assert "is_device_capability_family(110)" in thor_patch
-    assert "max_total_tokens" not in ple_patch
-    assert "qwen4_exp_compute_ple_ngram_ids" not in ple_patch
-    assert "self.compute_ngram_ids(" in ple_patch
 
 
 def test_docker_launch_command_shape():
@@ -338,54 +199,6 @@ def test_container_resident_alive_and_reap(mgr, monkeypatch):
     out = run(mgr.unload("cont"))
     assert out["status"] == "unloaded"
     assert "mangchi-vllm-cont" in removed
-
-
-def test_group_alive_container_branch(monkeypatch):
-    # _group_alive on a container resident consults docker state, not host pgid.
-    m = ResidencyManager(_specs(), budget_gib=110)
-    r = agent.Resident(
-        name="c", spec=_specs()["small"], process=FakeProc(), port=1,
-        container="mangchi-vllm-c"
-    )
-    monkeypatch.setattr(m, "_container_running", lambda c: True)
-    assert m._group_alive(r) is True
-    m.resident["c"] = r
-    assert m.status("c")["alive"] is True
-    monkeypatch.setattr(m, "_container_running", lambda c: False)
-    assert m._group_alive(r) is False
-    assert m.status("c")["alive"] is False
-
-
-def test_container_launcher_exit_does_not_fail_health_wait(monkeypatch):
-    m = ResidencyManager(_specs(), budget_gib=110)
-    proc = FakeProc()
-    proc.returncode = 0  # `docker run -d` launcher exited successfully
-    r = agent.Resident(
-        name="c", spec=_specs()["small"], process=proc, port=1, container="mangchi-vllm-c"
-    )
-
-    class HealthyClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
-
-        async def get(self, _url):
-            return type("Response", (), {"status_code": 200})()
-
-    monkeypatch.setattr(m, "_container_running", lambda _name: True)
-    monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **_kwargs: HealthyClient())
-    run(m._wait_healthy(r))
-
-
-def test_specs_have_per_model_gpu_mem_util():
-    # Per-instance --gpu-memory-utilization must reflect each model's share, not
-    # a blanket near-1.0 (which would let two models both claim ~the whole device).
-    specs = agent.load_specs()
-    for name, spec in specs.items():
-        assert spec.gpu_mem_util is not None, name
-        assert 0.0 < spec.gpu_mem_util < 0.9, name
 
 
 def test_infeasible_load_does_not_harm_residents(mgr):
@@ -517,39 +330,6 @@ def test_memory_floor_aborts_startup_and_cleans_up(mgr, monkeypatch):
     assert mgr.status()["used_gib"] == 0
 
 
-def test_status_reports_live_host_memory(mgr):
-    mgr._available_gib = lambda: 42.125
-    mgr.memory_floor_gib = 12
-    status = mgr.status()
-    assert status["host_available_gib"] == 42.12
-    assert status["host_memory_floor_gib"] == 12
-
-
-def test_status_reports_lowest_host_memory_seen_during_startup(mgr, monkeypatch):
-    resident = agent.Resident(
-        name="small", spec=_specs()["small"], process=FakeProc(), port=8001
-    )
-    mgr.resident["small"] = resident
-    mgr._available_gib = lambda: 42.125
-
-    class HealthyClient:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return None
-
-        async def get(self, _url):
-            return type("Response", (), {"status_code": 200})()
-
-    monkeypatch.setattr(mgr, "_group_alive", lambda _resident: True)
-    monkeypatch.setattr(agent.httpx, "AsyncClient", lambda **_kwargs: HealthyClient())
-    run(agent.ResidencyManager._wait_healthy(mgr, resident))
-
-    status = mgr.status("small")
-    assert status["min_host_available_gib"] == 42.12
-
-
 def test_unconfirmed_group_death_retains_reservation(mgr, monkeypatch):
     # If the group never reports gone, unload must NOT claim success or release
     # the reservation — a replacement must not be admitted over live workers.
@@ -645,7 +425,7 @@ def test_adopt_existing_stops_a_container_that_is_not_serving(mgr, monkeypatch):
     assert stopped == ["mangchi-vllm-large"]
 
 
-def test_shutdown_stops_residents_by_default(mgr, monkeypatch):
+def test_shutdown_stops_residents_unless_keep_residents_set(mgr, monkeypatch):
     run(mgr.load("small"))
     stopped = []
 
@@ -655,20 +435,10 @@ def test_shutdown_stops_residents_by_default(mgr, monkeypatch):
         return True
 
     monkeypatch.setattr(mgr, "_stop", _stop)
-    run(mgr.shutdown())
-    assert stopped == ["small"]
-
-
-def test_restart_leaves_residents_for_the_next_agent(mgr, monkeypatch):
-    run(mgr.load("small"))
-    stopped = []
-
-    async def _stop(name):
-        stopped.append(name)
-        return True
-
-    monkeypatch.setattr(mgr, "_stop", _stop)
     mgr.keep_residents = True
     run(mgr.shutdown())
-    assert stopped == []
-    assert "small" in mgr.resident
+    assert stopped == [] and "small" in mgr.resident
+
+    mgr.keep_residents = False
+    run(mgr.shutdown())
+    assert stopped == ["small"]

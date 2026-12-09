@@ -17,34 +17,21 @@ class RouteTableTests(unittest.TestCase):
     def setUp(self):
         self.path = os.path.join(tempfile.mkdtemp(), "routes.json")
 
-    def test_publish_and_read_replicas(self):
-        publish({"emb": {"status": "loaded", "replicas": [
-            {"port": 8011, "backend_model_id": "emb"},
-            {"port": 8001, "backend_model_id": "emb"},
-        ]}}, path=self.path)
-        r = RouteTableReader(self.path)
-        reps = r.replicas("emb")
-        self.assertEqual([x["port"] for x in reps], [8011, 8001])
-
-    def test_unknown_model_returns_empty(self):
-        publish({"emb": {"status": "loaded", "replicas": [{"port": 8011, "backend_model_id": "emb"}]}}, path=self.path)
-        self.assertEqual(RouteTableReader(self.path).replicas("nope"), [])
-
-    def test_unloaded_status_returns_empty(self):
-        publish({"emb": {"status": "loading", "replicas": [{"port": 8011, "backend_model_id": "emb"}]}}, path=self.path)
-        self.assertEqual(RouteTableReader(self.path).replicas("emb"), [])
-
-    def test_reader_picks_up_changes(self):
+    def test_publish_and_reload_updates_replicas(self):
         publish({"emb": {"status": "loaded", "replicas": [{"port": 8011, "backend_model_id": "emb"}]}}, path=self.path)
         r = RouteTableReader(self.path)
-        self.assertEqual(len(r.replicas("emb")), 1)
+        self.assertEqual([x["port"] for x in r.replicas("emb")], [8011])
         time.sleep(0.01)
         publish({"emb": {"status": "loaded", "replicas": [
             {"port": 8011, "backend_model_id": "emb"}, {"port": 8001, "backend_model_id": "emb"}]}}, path=self.path)
-        self.assertEqual(len(r.replicas("emb")), 2)
+        self.assertEqual([x["port"] for x in r.replicas("emb")], [8011, 8001])
 
-    def test_missing_file_returns_empty(self):
+    def test_unknown_loading_or_missing_returns_empty(self):
         self.assertEqual(RouteTableReader(self.path + ".missing").replicas("emb"), [])
+        publish({"emb": {"status": "loading", "replicas": [{"port": 8011, "backend_model_id": "emb"}]}}, path=self.path)
+        r = RouteTableReader(self.path)
+        self.assertEqual(r.replicas("emb"), [])
+        self.assertEqual(r.replicas("nope"), [])
 
 
 if __name__ == "__main__":

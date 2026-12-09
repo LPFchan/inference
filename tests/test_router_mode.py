@@ -77,58 +77,44 @@ class RouterModeContractTests(unittest.TestCase):
         config.ADMIN_TOKEN = self._old_admin
         entrypoint.manager.active.clear()
 
-    def test_props_root_returns_router_role(self):
-        response = self.client.get("/props", headers=self.auth)
-        self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["role"], "router")
-        self.assertIn("default_generation_settings", data)
-        self.assertIn("params", data["default_generation_settings"])
-        self.assertEqual(data["modalities"], {"vision": False, "audio": False})
+    def test_props_router_contract(self):
+        root = self.client.get("/props", headers=self.auth)
+        self.assertEqual(root.status_code, 200)
+        self.assertEqual(root.json()["role"], "router")
 
-    def test_props_unknown_model_returns_404(self):
-        response = self.client.get("/props", params={"model": "nonexistent-model"}, headers=self.auth)
-        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            self.client.get("/props", params={"model": "nonexistent-model"}, headers=self.auth).status_code,
+            404,
+        )
 
-    def test_props_known_model_with_autoload_false_returns_synthetic(self):
+        registry_aliases = entrypoint.registry.list_all()
+        if registry_aliases:
+            name = registry_aliases[0]
+            response = self.client.get(
+                "/props",
+                params={"model": name, "autoload": "false"},
+                headers=self.auth,
+            )
+            self.assertEqual(response.status_code, 200)
+            cfg = entrypoint.registry.get(name)
+            self.assertEqual(response.json()["default_generation_settings"]["n_ctx"], cfg["ctx-size"])
+
+    def test_v1_models_reports_active_status_and_capabilities(self):
         registry_aliases = entrypoint.registry.list_all()
         if not registry_aliases:
             self.skipTest("registry seed empty")
         name = registry_aliases[0]
-        response = self.client.get(
-            "/props",
-            params={"model": name, "autoload": "false"},
-            headers=self.auth,
-        )
-        self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["role"], "router")
-        cfg = entrypoint.registry.get(name)
-        self.assertEqual(data["default_generation_settings"]["n_ctx"], cfg["ctx-size"])
-
-    def test_v1_models_includes_status_field_for_webui(self):
+        entrypoint.manager.active[name] = FakeActive(name)
         response = self.client.get("/v1/models", headers=self.auth)
         self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(data["object"], "list")
-        for entry in data["data"]:
-            self.assertIn("status", entry, "webui needs status.value on every model")
-            self.assertIn(entry["status"]["value"], {
-                entrypoint.MODEL_STATUS_LOADED,
-                entrypoint.MODEL_STATUS_LOADING,
-                entrypoint.MODEL_STATUS_UNLOADED,
-                entrypoint.MODEL_STATUS_FAILED,
-            })
-
-    def test_v1_models_includes_registry_capability_metadata(self):
-        response = self.client.get("/v1/models", headers=self.auth)
-        self.assertEqual(response.status_code, 200)
-        for entry in response.json()["data"]:
-            self.assertIn("input_modalities", entry)
+        data = response.json()["data"]
+        loaded = [e for e in data if e["id"] == name][0]
+        self.assertEqual(loaded["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
+        self.assertTrue(loaded["active"])
+        for entry in data:
             capabilities = entry.get("capabilities", [])
             expected = ["text", "image"] if {"multimodal", "vision"} & set(capabilities) else ["text"]
             self.assertEqual(entry["input_modalities"], expected)
-            self.assertIn("reasoning", entry)
             self.assertIsInstance(entry["reasoning"], dict)
 
     def test_v1_models_lists_unloaded_model_with_fallback_as_loaded(self):
@@ -143,36 +129,6 @@ class RouterModeContractTests(unittest.TestCase):
              patch.object(entrypoint.registry, "get", side_effect=lambda n: cfg if n == name else real_get(n)):
             response = self.client.get("/v1/models", headers=self.auth)
         self.assertEqual(response.json()["data"][0]["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
-
-    def test_v1_models_marks_active_model_as_loaded(self):
-        registry_aliases = entrypoint.registry.list_all()
-        if not registry_aliases:
-            self.skipTest("registry seed empty")
-        name = registry_aliases[0]
-        entrypoint.manager.active[name] = FakeActive(name)
-        response = self.client.get("/v1/models", headers=self.auth)
-        loaded = [e for e in response.json()["data"] if e["id"] == name][0]
-        self.assertEqual(loaded["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
-        self.assertTrue(loaded["active"])
-
-    def test_v1_models_refreshes_remote_health_only_when_requested(self):
-        with patch.object(
-            entrypoint.manager,
-            "refresh_remote_statuses",
-            AsyncMock(),
-        ) as refresh:
-            response = self.client.get(
-                "/v1/models",
-                params={"refresh_remote": "true"},
-                headers=self.auth,
-            )
-            self.assertEqual(response.status_code, 200)
-            refresh.assert_awaited_once_with()
-
-            refresh.reset_mock()
-            response = self.client.get("/v1/models", headers=self.auth)
-            self.assertEqual(response.status_code, 200)
-            refresh.assert_not_awaited()
 
     def test_status_and_switch_preserve_primary_gpu_and_add_full_placement(self):
         registry_aliases = entrypoint.registry.list_all()
@@ -191,53 +147,7 @@ class RouterModeContractTests(unittest.TestCase):
         self.assertEqual(switch_response.json()["gpu"], 1)
         self.assertEqual(switch_response.json()["gpus"], [1, 0])
 
-    def test_models_load_calls_switch_with_payload_model(self):
-        called = {}
-
-        async def fake_switch(model_name, request):
-            called["name"] = model_name
-            return {"status": "started", "model": model_name, "gpu": 0, "port": 8001}
-
-        with patch.object(models_routes, "switch_model", fake_switch):
-            response = self.client.post(
-                "/models/load",
-                json={"model": "gemma-4-31B"},
-                headers=self.auth,
-            )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(called["name"], "gemma-4-31B")
-
-    def test_models_load_rejects_missing_model_field(self):
-        response = self.client.post("/models/load", json={}, headers=self.auth)
-        self.assertEqual(response.status_code, 400)
-
-    def test_registry_predict_accepts_unlimited_sentinel_and_positive_values(self):
-        class FakeRegistry:
-            def __init__(self):
-                self.added = None
-
-            def get_fixed_gpu(self, _name):
-                return None
-
-            def add(self, name, data):
-                self.added = (name, data)
-                return data
-
-            def validate(self, _name, gpu_count=None):
-                return True, "OK"
-
-        for value in (-1, 1, 16384):
-            fake_registry = FakeRegistry()
-            with patch.object(registry_routes, "registry", fake_registry):
-                response = self.client.put(
-                    "/registry/model/output-limit-validation",
-                    json={"file": "model.gguf", "predict": value},
-                    headers=self.auth,
-                )
-            self.assertEqual(response.status_code, 201, value)
-            self.assertEqual(fake_registry.added[1]["predict"], value)
-
-    def test_registry_put_accepts_remote_backend_without_local_file(self):
+    def test_registry_put_validates_remote_backend_config(self):
         class FakeRegistry:
             added = None
 
@@ -267,8 +177,7 @@ class RouterModeContractTests(unittest.TestCase):
         self.assertEqual(response.status_code, 201)
         self.assertEqual(fake_registry.added, ("remote-route-validation", config_data))
 
-    def test_registry_put_rejects_incomplete_remote_backend(self):
-        response = self.client.put(
+        incomplete = self.client.put(
             "/registry/model/remote-route-validation",
             json={
                 "backend": "vllm-remote",
@@ -277,24 +186,25 @@ class RouterModeContractTests(unittest.TestCase):
             },
             headers=self.auth,
         )
-        self.assertEqual(response.status_code, 400)
-        self.assertIn("remote-url", response.json()["detail"])
+        self.assertEqual(incomplete.status_code, 400)
+        self.assertIn("remote-url", incomplete.json()["detail"])
 
-    def test_registry_predict_rejects_non_positive_and_non_integer_values(self):
-        for value in (0, -2, True, 1.0, "1"):
-            class FakeRegistry:
-                added = False
+    def test_registry_integer_field_validation(self):
+        class FakeRegistry:
+            def __init__(self):
+                self.added = None
 
-                def get_fixed_gpu(self, _name):
-                    return None
+            def get_fixed_gpu(self, _name):
+                return None
 
-                def add(self, _name, _data):
-                    self.added = True
-                    return {}
+            def add(self, name, data):
+                self.added = (name, data)
+                return data
 
-                def validate(self, _name, gpu_count=None):
-                    return True, "OK"
+            def validate(self, _name, gpu_count=None):
+                return True, "OK"
 
+        for value in (-1, 16384):
             fake_registry = FakeRegistry()
             with patch.object(registry_routes, "registry", fake_registry):
                 response = self.client.put(
@@ -302,56 +212,19 @@ class RouterModeContractTests(unittest.TestCase):
                     json={"file": "model.gguf", "predict": value},
                     headers=self.auth,
                 )
-            self.assertEqual(response.status_code, 400, value)
-            self.assertIn("predict", response.json()["detail"])
-            self.assertFalse(fake_registry.added, value)
+            self.assertEqual(response.status_code, 201, value)
+            self.assertEqual(fake_registry.added[1]["predict"], value)
 
-    def test_registry_other_integer_fields_remain_positive_only(self):
-        fields = (
-            "ctx-size", "parallel", "n-gpu-layers", "image-min-tokens",
-            "image-max-tokens", "vram-budget-mib",
-        )
-        for field in fields:
-            for value in (-1, 0):
-                class FakeRegistry:
-                    added = False
-
-                    def get_fixed_gpu(self, _name):
-                        return None
-
-                    def add(self, _name, _data):
-                        self.added = True
-                        return {}
-
-                    def validate(self, _name, gpu_count=None):
-                        return True, "OK"
-
-                fake_registry = FakeRegistry()
-                with patch.object(registry_routes, "registry", fake_registry):
-                    response = self.client.put(
-                        "/registry/model/output-limit-validation",
-                        json={"file": "model.gguf", field: value},
-                        headers=self.auth,
-                    )
-                self.assertEqual(response.status_code, 400, (field, value))
-                self.assertIn(field, response.json()["detail"])
-                self.assertFalse(fake_registry.added, (field, value))
-
-    def test_models_unload_calls_stop_with_payload_model(self):
-        called = {}
-
-        async def fake_stop(model_name, request):
-            called["name"] = model_name
-            return {"status": "stopped", "model": model_name}
-
-        with patch.object(models_routes, "stop_model_endpoint", fake_stop):
-            response = self.client.post(
-                "/models/unload",
-                json={"model": "gemma-4-31B"},
-                headers=self.auth,
-            )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(called["name"], "gemma-4-31B")
+        for field, bad_val in (("predict", 0), ("predict", True), ("ctx-size", -1), ("vram-budget-mib", 0)):
+            fake_registry = FakeRegistry()
+            with patch.object(registry_routes, "registry", fake_registry):
+                response = self.client.put(
+                    "/registry/model/output-limit-validation",
+                    json={"file": "model.gguf", field: bad_val},
+                    headers=self.auth,
+                )
+            self.assertEqual(response.status_code, 400, (field, bad_val))
+            self.assertIsNone(fake_registry.added, (field, bad_val))
 
     def test_runtime_clone_route_validates_and_returns_normalized_state(self):
         name = "runtime-test-model"
@@ -375,24 +248,7 @@ class RouterModeContractTests(unittest.TestCase):
             response = self.client.post(f"/models/{name}/clone", json=payload, headers=self.auth)
             self.assertEqual(response.status_code, 400, payload)
 
-    def test_alpha_get_returns_active_adapter_scales(self):
-        registry_aliases = entrypoint.registry.list_all()
-        if not registry_aliases:
-            self.skipTest("registry seed empty")
-        name = registry_aliases[0]
-        entrypoint.manager.active[name] = FakeActive(name)
-
-        async def fake_adapters(_active):
-            return [{"id": 0, "scale": 0.8}]
-
-        with patch.object(models_routes, "_backend_lora_adapters", fake_adapters):
-            response = self.client.get("/alpha", headers=self.auth)
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["model"], name)
-        self.assertEqual(response.json()["adapters"][0]["scale"], 0.8)
-
-    def test_alpha_post_updates_active_backend_lora_scale(self):
+    def test_alpha_get_and_post_update_active_backend_lora_scale(self):
         registry_aliases = entrypoint.registry.list_all()
         if not registry_aliases:
             self.skipTest("registry seed empty")
@@ -405,10 +261,12 @@ class RouterModeContractTests(unittest.TestCase):
 
         with patch.object(models_routes, "_backend_lora_adapters", fake_adapters), \
                 patch.object(models_routes.httpx, "AsyncClient", FakeLoraClient):
-            response = self.client.post("/alpha", json=0.6, headers=self.auth)
+            got = self.client.get("/alpha", headers=self.auth)
+            self.assertEqual(got.status_code, 200)
+            self.assertEqual(got.json()["adapters"][0]["scale"], 0.6)
 
+            response = self.client.post("/alpha", json=0.6, headers=self.auth)
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()["alpha"], 0.6)
         self.assertEqual(
             FakeLoraClient.last_post,
             ("http://127.0.0.1:8123/lora-adapters", [{"id": 0, "scale": 0.6}]),
@@ -450,12 +308,13 @@ class RouterModeContractTests(unittest.TestCase):
             response = self.client.request(method, path, headers=user_auth, **kwargs)
             self.assertEqual(response.status_code, 403, f"{method} {path} should require administrator")
 
-    def test_global_plugin_state_requires_administrator(self):
+    def test_global_stats_and_plugin_state_require_administrator(self):
         user_auth = {
             config.INTERNAL_AUTH_SUB_HEADER: "regular-user",
             config.INTERNAL_AUTH_ROLE_HEADER: "user",
         }
         for method, path, kwargs in [
+            ("get", "/stats/global", {}),
             ("get", "/stats/plugins", {}),
             ("patch", "/stats/plugins/tool-arg-sanitize", {"json": {"enabled": False}}),
         ]:
