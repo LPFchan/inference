@@ -441,11 +441,11 @@ async def _forward_chat(
             stream = _record_response_stream(
                 stream,
                 user_hash,
-                history_conversation_id,
+                None,
                 requested_name,
                 model_cfg,
                 payload,
-                record_history=upstream.status_code < 400,
+                record_history=False,
                 record_usage=record_usage,
             )
         if non_streaming:

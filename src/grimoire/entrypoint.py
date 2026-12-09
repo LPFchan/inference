@@ -25,12 +25,11 @@ import anyio
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from grimoire import config
 from grimoire.chat_template import apply_chat_template_kwargs
-from grimoire.auth import account_hash, is_admin, require_api, require_admin
+from grimoire.auth import account_hash, identity_hash, is_admin, require_api, require_admin
 from grimoire.config import (
     LLAMA_SERVER_BIN,
     DEFAULT_CTX_SIZE,
@@ -41,7 +40,6 @@ from grimoire.config import (
     MAX_USAGE_CAPTURE_BYTES,
     QWEN_PROMPT_BLOCK_CACHE_SIZE,
     LEGACY_STATS_PATH,
-    WEBUI_DIR,
     HOP_BY_HOP_HEADERS,
     SENSITIVE_PROXY_HEADERS,
     PR_SET_PDEATHSIG,
@@ -51,7 +49,6 @@ from grimoire.config import (
     MODEL_STATUS_FAILED,
     DEFAULT_GENERATION_PARAMS,
 )
-from grimoire.history import history_store, identity_hash
 from grimoire.ingest import download_model_file, model_filename_from_url
 from grimoire.plugins import plugin_manager
 from grimoire.presets import presets
@@ -81,23 +78,11 @@ from grimoire.proxy.client import (
     get_proxy_client,
     send_while_connected,
 )
-from grimoire.routes.history import router as history_router, title_backfill_loop
 from grimoire.routes.stats import router as stats_router
 from grimoire.routes.models import router as models_router
 from grimoire.routes.registry import router as registry_router
 from grimoire.routes.plugins import router as plugins_router
-from grimoire.routes.settings import router as settings_router
 from grimoire.routes.presets import router as presets_router
-from grimoire.routes.downloads import router as downloads_router
-from grimoire.routes.web_bundle import router as web_bundle_router
-from grimoire.routes.web_fetch import router as web_fetch_router
-from grimoire.routes.attachments import router as attachments_router
-from grimoire.routes.chat_runs import router as chat_runs_router
-from grimoire.routes.memory import router as memory_router
-from grimoire.routes.mcp_server import router as mcp_server_router
-from grimoire.chat_runs import chat_run_manager
-from grimoire.attachments import attachment_gc_loop
-from grimoire.optmem import optmem_nap_coordinator, optmem_nap_loop
 from grimoire.proxy.sse import (
     _extract_assistant_text,
     _usage_from_object,
@@ -203,39 +188,19 @@ async def lifespan(_app):
     except Exception as exc:
         logger.warning("Remote status probe on boot failed: %s", exc)
 
-    title_backfill_task = asyncio.create_task(title_backfill_loop())
-    optmem_nap_task = asyncio.create_task(optmem_nap_loop())
-    attachment_gc_task = asyncio.create_task(attachment_gc_loop())
     try:
         yield
     finally:
-        for bg_task in (attachment_gc_task, optmem_nap_task, title_backfill_task):
-            bg_task.cancel()
-            try:
-                await bg_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        await optmem_nap_coordinator.shutdown()
-        await chat_run_manager.shutdown()
         await manager.shutdown(keep_remote=getattr(_app.state, "restarting", False))
         await close_proxy_client()
 
 
 app = FastAPI(title="Grimoire Gateway", version="0.1.0", lifespan=lifespan)
-app.include_router(history_router)
 app.include_router(stats_router)
 app.include_router(models_router)
 app.include_router(registry_router)
 app.include_router(plugins_router)
-app.include_router(settings_router)
 app.include_router(presets_router)
-app.include_router(downloads_router)
-app.include_router(web_bundle_router)
-app.include_router(web_fetch_router)
-app.include_router(attachments_router)
-app.include_router(chat_runs_router)
-app.include_router(memory_router)
-app.include_router(mcp_server_router)
 
 
 @app.get("/health")
@@ -259,20 +224,12 @@ def _history_conversation_id(request, payload):
     return None
 
 
-def _kv_conversation_id(request, history_conversation_id=None):
-    """Return the cache-routing ID without opting the web UI into legacy history recording."""
+def _kv_conversation_id(request, fallback_conversation_id=None):
+    """Return the KV-cache prefix-routing ID for a chat completion request."""
     cache_id = request.headers.get("x-grimoire-kv-conversation-id")
     if isinstance(cache_id, str) and cache_id:
         return cache_id
-    return history_conversation_id
-
-
-def _validated_history_conversation_id(user_hash, conversation_id):
-    if not conversation_id:
-        return None
-    if not history_store.conversation_exists(user_hash, conversation_id):
-        return None
-    return conversation_id
+    return fallback_conversation_id
 
 
 async def _record_response_stream(
@@ -282,41 +239,20 @@ async def _record_response_stream(
     model_name,
     model_cfg,
     payload,
-    record_history=True,
+    record_history=False,
     record_usage=True,
 ):
-    captured = bytearray()
+    del conversation_id, payload, record_history
     usage_tail = bytearray()
     try:
-        messages = payload.get("messages") if isinstance(payload, dict) else None
-        if record_history and conversation_id and isinstance(messages, list):
-            message = next((m for m in reversed(messages) if isinstance(m, dict)), None)
-            if message and message.get("role") != "assistant":
-                try:
-                    history_store.append_message(
-                        user_hash,
-                        conversation_id,
-                        message.get("role", "user"),
-                        message.get("content"),
-                        model=model_name,
-                    )
-                except KeyError:
-                    conversation_id = None
-
         async for chunk in stream:
             if MAX_USAGE_CAPTURE_BYTES > 0:
                 usage_tail.extend(chunk)
                 if len(usage_tail) > MAX_USAGE_CAPTURE_BYTES:
                     del usage_tail[:len(usage_tail) - MAX_USAGE_CAPTURE_BYTES]
-            if len(captured) < MAX_HISTORY_CAPTURE_BYTES:
-                remaining = MAX_HISTORY_CAPTURE_BYTES - len(captured)
-                captured.extend(chunk[:remaining])
             yield chunk
     finally:
-        raw = bytes(captured)
-        usage = _extract_usage(raw)
-        if not usage:
-            usage = _extract_usage(bytes(usage_tail))
+        usage = _extract_usage(bytes(usage_tail))
         if usage and record_usage:
             usage_store.record(
                 user_hash,
@@ -326,13 +262,6 @@ async def _record_response_stream(
                 cost_rates=model_cfg.get("cost"),
                 cache_read_input_tokens=usage.get("cached_tokens"),
             )
-
-        assistant_text = _extract_assistant_text(raw)
-        if record_history and assistant_text and conversation_id:
-            try:
-                history_store.append_message(user_hash, conversation_id, "assistant", assistant_text, model=model_name)
-            except KeyError:
-                pass
 
 
 # A request never reached the backend: safe to send again elsewhere.
@@ -389,11 +318,8 @@ async def chat_completions(request: Request):
         return JSONResponse(status_code=200, content={"status": "skipped", "reason": "remote_backend"})
 
     try:
-        history_conversation_id = _history_conversation_id(request, payload)
-        history_conversation_id = _validated_history_conversation_id(
-            user_hash, history_conversation_id
-        )
-        conversation_id = _kv_conversation_id(request, history_conversation_id)
+        fallback_conversation_id = _history_conversation_id(request, payload)
+        conversation_id = _kv_conversation_id(request, fallback_conversation_id)
         replica = manager.pick_replica(model_name, conversation_id, user_hash)
         return await _with_fallback(model_name, request, lambda active: _proxy_chat(
             requested_model,
@@ -401,7 +327,6 @@ async def chat_completions(request: Request):
             active,
             user_hash=user_hash,
             conversation_id=conversation_id,
-            history_conversation_id=history_conversation_id,
             record_usage=not is_cache_warm,
             request=request,
         ), replica=replica)
@@ -584,242 +509,6 @@ async def proxy_v1(request: Request, path: str):
     return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)
 
 
-class _WebUIStaticFiles(StaticFiles):
-    """Serve the built SPA with revalidated HTML and immutable hashed assets."""
-
-    def file_response(self, full_path, stat_result, scope, status_code=200):
-        response = super().file_response(full_path, stat_result, scope, status_code=status_code)
-        if response.status_code in (200, 304) and self.directory is not None:
-            try:
-                rel = Path(full_path).resolve().relative_to(Path(self.directory).resolve()).as_posix()
-            except ValueError:
-                rel = ""
-            if rel.endswith(".html"):
-                response.headers["Cache-Control"] = "no-cache"
-            elif rel.startswith(("assets/", "_app/immutable/")):
-                response.headers["Cache-Control"] = "private, max-age=31536000, immutable"
-        return response
-
-
-def _mount_webui():
-    """Mount the built llama.cpp webui as the root chat surface, if available."""
-    if not os.path.isdir(WEBUI_DIR):
-        logger.warning(
-            "GRIMOIRE_WEBUI_DIR=%s does not exist; chat UI will return 404. "
-            "Build the webui in your image or set GRIMOIRE_WEBUI_DIR to its build output.",
-            WEBUI_DIR,
-        )
-        return
-
-    app.mount("/", _WebUIStaticFiles(directory=WEBUI_DIR, html=True), name="webui")
-    logger.info("Serving llama.cpp webui from %s", WEBUI_DIR)
-
-
-_MCP_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
-_MCP_TOKEN_REFRESH_MARGIN_S = 60.0
-
-
-def _canonical_mcp_resource(parsed) -> str:
-    host = (parsed.hostname or "").lower().rstrip(".")
-    port = parsed.port
-    default_port = 443 if parsed.scheme == "https" else 80
-    netloc = f"{host}:{port}" if port and port != default_port else host
-    path = (parsed.path or "").rstrip("/") or "/"
-    return f"{parsed.scheme}://{netloc}{path}"
-
-
-async def _mint_first_party_mcp_token(
-    user_hash: str,
-    mcp_session: str,
-    resource: str,
-    *,
-    force_refresh: bool = False,
-) -> str | None:
-    """Exchange a browser lp_auth session for a short-lived resource-bound MCP Bearer token."""
-    cache_key = (user_hash, resource)
-    now = time.monotonic()
-    if not force_refresh:
-        cached = _MCP_TOKEN_CACHE.get(cache_key)
-        if cached and cached[1] - _MCP_TOKEN_REFRESH_MARGIN_S > now:
-            return cached[0]
-
-    try:
-        resp = await get_proxy_client().post(
-            f"{config.AUTH_ORIGIN}/api/chat/web-mcp-token",
-            headers={
-                "Cookie": f"{config.AUTH_COOKIE_NAME}={mcp_session}",
-                "Origin": config.AUTH_ORIGIN,
-            },
-            json={"resource": resource},
-            timeout=config.AUTH_TIMEOUT_S,
-        )
-    except httpx.HTTPError as exc:
-        logger.warning("Failed to mint MCP token for %s: %s", resource, exc)
-        return None
-
-    if resp.status_code != 200:
-        logger.info("MCP token mint for %s returned HTTP %s", resource, resp.status_code)
-        _MCP_TOKEN_CACHE.pop(cache_key, None)
-        return None
-
-    try:
-        data = resp.json()
-        token = data.get("access_token")
-        expires_in = float(data.get("expires_in", 300))
-    except (ValueError, TypeError, AttributeError):
-        return None
-    if not isinstance(token, str) or not token:
-        return None
-
-    _MCP_TOKEN_CACHE[cache_key] = (token, now + max(expires_in, 0.0))
-    return token
-
-
-@app.api_route("/cors-proxy", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
-async def cors_proxy(request: Request):
-    """CORS proxy for MCP server connections — enables browser-to-MCP via the gateway."""
-    _, user_hash = require_api(request)
-    target_url = request.query_params.get("url")
-    if not target_url:
-        return JSONResponse(status_code=400, content={"error": "Missing 'url' query parameter"})
-
-    parsed = urllib.parse.urlparse(target_url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise HTTPException(status_code=400, detail="MCP proxy target must be an HTTP(S) URL")
-    if parsed.username is not None or parsed.password is not None:
-        raise HTTPException(status_code=400, detail="MCP proxy target must not contain credentials")
-    try:
-        target_port = parsed.port
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="MCP proxy target has an invalid port") from exc
-    try:
-        addresses = await asyncio.to_thread(
-            socket.getaddrinfo,
-            parsed.hostname,
-            target_port,
-            type=socket.SOCK_STREAM,
-        )
-    except socket.gaierror as exc:
-        raise HTTPException(status_code=400, detail="MCP proxy target hostname could not be resolved") from exc
-    if not addresses or any(not ipaddress.ip_address(item[4][0]).is_global for item in addresses):
-        raise HTTPException(
-            status_code=403,
-            detail="MCP proxy target resolves to a private or non-routable address",
-        )
-    # Connect to the already-validated address so attacker-controlled DNS
-    # cannot rebind the hostname to an internal service between validation and
-    # connection. Preserve Host and TLS SNI for the original public hostname.
-    selected_address = addresses[0][4][0]
-    pinned_host = f"[{selected_address}]" if ":" in selected_address else selected_address
-    pinned_netloc = f"{pinned_host}:{target_port}" if target_port is not None else pinned_host
-    pinned_url = urllib.parse.urlunparse(parsed._replace(netloc=pinned_netloc))
-
-    if request.method == "OPTIONS":
-        origin = request.headers.get("origin", "*")
-        return Response(
-            status_code=204,
-            headers={
-                "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, PATCH, OPTIONS, HEAD",
-                "Access-Control-Allow-Headers": "Content-Type, Accept, Authorization, x-proxy-header-*",
-                "Access-Control-Max-Age": "86400",
-            },
-        )
-
-    body = await request.body()
-    headers = {}
-    for key, value in request.headers.items():
-        low = key.lower()
-        if low.startswith("x-proxy-header-"):
-            original_key = key[len("x-proxy-header-"):]
-            if original_key.lower() in {
-                "host", "content-length", "cookie", "x-forwarded-for", "accept-encoding",
-                config.INTERNAL_AUTH_SUB_HEADER, config.INTERNAL_AUTH_ROLE_HEADER,
-                config.INTERNAL_MCP_SESSION_HEADER,
-                "x-grimoire-expected-sub",
-            }:
-                continue
-            headers[original_key] = value
-            continue
-        if low in SENSITIVE_PROXY_HEADERS or low in {
-            "host", "content-length", "x-forwarded-for", "accept-encoding",
-            "x-grimoire-expected-sub",
-        }:
-            continue
-        headers[key] = value
-    mcp_session = request.headers.get(config.INTERNAL_MCP_SESSION_HEADER, "")
-    has_explicit_auth = any(k.lower() in {"authorization", "x-api-key"} for k in headers)
-    minted_resource: str | None = None
-    if mcp_session and not has_explicit_auth and config.is_first_party_mcp_target(parsed):
-        minted_resource = _canonical_mcp_resource(parsed)
-        mcp_token = await _mint_first_party_mcp_token(user_hash, mcp_session, minted_resource)
-        if mcp_token:
-            headers["Authorization"] = f"Bearer {mcp_token}"
-            for drop_key in [k for k in headers if k.lower() in {"origin", "referer"}]:
-                del headers[drop_key]
-    headers.setdefault("Accept", "application/json, text/event-stream")
-    headers["Host"] = parsed.netloc
-
-    async with httpx.AsyncClient(timeout=300, follow_redirects=False, trust_env=False) as client:
-        try:
-            upstream = await client.request(
-                method=request.method,
-                url=pinned_url,
-                headers=headers,
-                content=body or None,
-                extensions={"sni_hostname": parsed.hostname},
-            )
-            if upstream.status_code == 401 and minted_resource and mcp_session:
-                refreshed = await _mint_first_party_mcp_token(
-                    user_hash, mcp_session, minted_resource, force_refresh=True
-                )
-                if refreshed:
-                    headers["Authorization"] = f"Bearer {refreshed}"
-                    upstream = await client.request(
-                        method=request.method,
-                        url=pinned_url,
-                        headers=headers,
-                        content=body or None,
-                        extensions={"sni_hostname": parsed.hostname},
-                    )
-        except httpx.RequestError as e:
-            return JSONResponse(status_code=502, content={"error": f"Proxy error: {e}"})
-
-    if 300 <= upstream.status_code < 400:
-        return JSONResponse(
-            status_code=502,
-            content={"error": "MCP proxy targets must not redirect browser requests"},
-        )
-
-    allowed_response_headers = {
-        "cache-control",
-        "mcp-session-id",
-        "retry-after",
-        "vary",
-        "www-authenticate",
-    }
-    resp_headers = {}
-    for key, value in upstream.headers.items():
-        low = key.lower()
-        if low in allowed_response_headers:
-            resp_headers[key] = value
-    content_type = upstream.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if content_type in {"application/json", "text/event-stream"} or content_type.endswith("+json"):
-        resp_headers["Content-Type"] = upstream.headers["content-type"]
-    else:
-        resp_headers["Content-Type"] = "text/plain; charset=utf-8"
-    resp_headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
-    resp_headers["X-Content-Type-Options"] = "nosniff"
-    resp_headers["Access-Control-Allow-Origin"] = request.headers.get("origin", "*")
-    resp_headers["Access-Control-Expose-Headers"] = "Mcp-Session-Id, Retry-After, WWW-Authenticate"
-
-    return Response(
-        content=upstream.content,
-        status_code=upstream.status_code,
-        headers=resp_headers,
-    )
-
-
 def _exit_soon():
     """Let the response go out, then exit for the container's restart policy."""
     asyncio.get_running_loop().call_later(0.5, os.kill, os.getpid(), signal.SIGTERM)
@@ -855,9 +544,6 @@ async def ensure_loaded(request: Request):
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     return {"status": "ok", "model": model}
-
-
-_mount_webui()
 
 
 def main():

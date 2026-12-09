@@ -47,6 +47,9 @@ AUTH_TIMEOUT_S = 5.0
 INTERNAL_AUTH_SUB_HEADER = "x-grimoire-auth-sub"
 INTERNAL_AUTH_ROLE_HEADER = "x-grimoire-auth-role"
 INTERNAL_MCP_SESSION_HEADER = "x-grimoire-mcp-session"
+INTERNAL_SECRET_HEADER = "x-grimoire-internal-secret"
+INTERNAL_SECRET = os.environ.get("GRIMOIRE_INTERNAL_SECRET", "")
+CHAT_SERVER_URL = os.environ.get("GRIMOIRE_CHAT_SERVER_URL", "").rstrip("/")
 
 _BLOCKED_FIRST_PARTY_MCP_HOSTS = frozenset({
     "auth.lost.plus",
@@ -104,6 +107,7 @@ SENSITIVE_PROXY_HEADERS = {
     INTERNAL_AUTH_SUB_HEADER,
     INTERNAL_AUTH_ROLE_HEADER,
     INTERNAL_MCP_SESSION_HEADER,
+    INTERNAL_SECRET_HEADER,
 }
 
 # Process management

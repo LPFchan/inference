@@ -140,14 +140,42 @@ async def _with_sse_keepalive(chunks, ping, interval=SSE_KEEPALIVE_SECONDS):
 
 
 _CHAT_RUN_START_PATH_RE = re.compile(r"^history/[^/]+/runs$")
+_INFERENCE_FIRST_SEGMENTS = frozenset({
+    "models",
+    "registry",
+    "presets",
+    "plugins",
+    "stats",
+    "status",
+    "props",
+    "restart",
+    "switch",
+    "stop",
+    "alpha",
+    "ingest",
+})
 
 
-async def _forward_to_manager(
-    request: Request, path: str, body: bytes, identity: AuthIdentity
+def _is_inference_path(path: str) -> bool:
+    """Return True for control-plane paths owned by the Grimoire manager process."""
+    first = path.lstrip("/").split("/", 1)[0]
+    return first in _INFERENCE_FIRST_SEGMENTS
+
+
+async def _forward_to_upstream(
+    request: Request,
+    path: str,
+    body: bytes,
+    identity: AuthIdentity,
+    *,
+    base_url: str,
+    inject_internal_secret: bool = False,
 ) -> StreamingResponse:
-    """Proxy a request verbatim to the manager (chat, responses, admin, ...)."""
+    """Proxy an authenticated request to an internal upstream (manager or chat-server)."""
     client = get_proxy_client()
     headers = _manager_headers(request.headers, identity)
+    if inject_internal_secret and config.INTERNAL_SECRET:
+        headers[config.INTERNAL_SECRET_HEADER] = config.INTERNAL_SECRET
     if path == "cors-proxy":
         session = request.cookies.get(config.AUTH_COOKIE_NAME, "")
         target_url = request.query_params.get("url", "")
@@ -169,7 +197,7 @@ async def _forward_to_manager(
             headers[config.INTERNAL_MCP_SESSION_HEADER] = session
     req = client.build_request(
         request.method,
-        f"{MANAGER_URL}/{path}",
+        f"{base_url.rstrip('/')}/{path}",
         headers=headers,
         params=request.query_params,
         content=body,
@@ -194,6 +222,69 @@ async def _forward_to_manager(
 
     return StreamingResponse(body_iter(), status_code=upstream.status_code,
                              headers=_backend_response_headers(upstream.headers))
+
+
+async def _forward_to_manager(
+    request: Request, path: str, body: bytes, identity: AuthIdentity
+) -> StreamingResponse:
+    """Proxy a request verbatim to the manager (chat, responses, admin, ...)."""
+    return await _forward_to_upstream(
+        request,
+        path,
+        body,
+        identity,
+        base_url=MANAGER_URL,
+        inject_internal_secret=False,
+    )
+
+
+async def _forward_to_chat_server(
+    request: Request, path: str, body: bytes, identity: AuthIdentity
+) -> StreamingResponse:
+    """Proxy a Chat-owned request to the external chat-server container."""
+    chat_url = config.CHAT_SERVER_URL
+    if not chat_url:
+        raise HTTPException(status_code=503, detail="Chat server unavailable")
+    return await _forward_to_upstream(
+        request,
+        path,
+        body,
+        identity,
+        base_url=chat_url,
+        inject_internal_secret=True,
+    )
+
+
+async def _forward_public_to_chat_server(request: Request, path: str) -> StreamingResponse:
+    """Forward unauthenticated public PWA asset requests to chat-server."""
+    chat_url = config.CHAT_SERVER_URL
+    client = get_proxy_client()
+    drop = config.HOP_BY_HOP_HEADERS | config.SENSITIVE_PROXY_HEADERS | {"host", "content-length"}
+    headers = {k: v for k, v in request.headers.items() if k.lower() not in drop}
+    req = client.build_request(
+        request.method,
+        f"{chat_url.rstrip('/')}/{path}",
+        headers=headers,
+        params=request.query_params,
+    )
+    try:
+        upstream = await send_while_connected(client, req, request)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Chat server unavailable") from exc
+
+    async def body_iter():
+        try:
+            async for chunk in upstream.aiter_raw():
+                yield chunk
+        finally:
+            with anyio.CancelScope(shield=True):
+                await upstream.aclose()
+
+    return StreamingResponse(
+        body_iter(),
+        status_code=upstream.status_code,
+        headers=_backend_response_headers(upstream.headers),
+    )
 
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
@@ -348,7 +439,7 @@ async def proxy_mcp(request: Request):
         raise
 
     body = await request.body()
-    resp = await _forward_to_manager(request, "mcp", body, identity)
+    resp = await _forward_to_chat_server(request, "mcp", body, identity)
     for k, v in cors.items():
         resp.headers[k] = v
     return resp
@@ -418,30 +509,38 @@ def _serve_public_webui_file(rel_path: str, media_type: str, cache_control: str)
 
 
 @app.api_route("/manifest.webmanifest", methods=["GET", "HEAD"])
-async def public_manifest():
+async def public_manifest(request: Request):
+    if config.CHAT_SERVER_URL:
+        return await _forward_public_to_chat_server(request, "manifest.webmanifest")
     filename, media_type, cache_control = _PUBLIC_PWA_ROOT_FILES["manifest.webmanifest"]
     return _serve_public_webui_file(filename, media_type, cache_control)
 
 
 @app.api_route("/favicon.png", methods=["GET", "HEAD"])
-async def public_favicon():
+async def public_favicon(request: Request):
+    if config.CHAT_SERVER_URL:
+        return await _forward_public_to_chat_server(request, "favicon.png")
     filename, media_type, cache_control = _PUBLIC_PWA_ROOT_FILES["favicon.png"]
     return _serve_public_webui_file(filename, media_type, cache_control)
 
 
 @app.api_route("/favicon.ico", methods=["GET", "HEAD"])
-async def public_favicon_ico():
+async def public_favicon_ico(request: Request):
+    if config.CHAT_SERVER_URL:
+        return await _forward_public_to_chat_server(request, "favicon.ico")
     filename, media_type, cache_control = _PUBLIC_PWA_ROOT_FILES["favicon.ico"]
     return _serve_public_webui_file(filename, media_type, cache_control)
 
 
 @app.api_route("/icons/{name}", methods=["GET", "HEAD"])
-async def public_pwa_icon(name: str):
+async def public_pwa_icon(name: str, request: Request):
     if "/" in name or "\\" in name or name in {"", ".", ".."}:
         raise HTTPException(status_code=404, detail="Not found")
     media_type = _PUBLIC_ICON_MEDIA_TYPES.get(Path(name).suffix.lower())
     if not media_type:
         raise HTTPException(status_code=404, detail="Not found")
+    if config.CHAT_SERVER_URL:
+        return await _forward_public_to_chat_server(request, f"icons/{name}")
     return _serve_public_webui_file(f"icons/{name}", media_type, "public, max-age=3600")
 
 
@@ -582,17 +681,21 @@ async def auth_token_delete(request: Request, token_id: str):
     )
 
 
-# Catch-all for non-/v1 routes (props, models management UI, stats, ...) ->
-# manager. Registered last so /v1 and /health take precedence.
+# Catch-all for non-/v1 routes: inference management routes -> manager,
+# Chat product endpoints and SPA fallback routes -> chat-server.
 @app.api_route("/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
 async def proxy_rest(request: Request, path: str):
     if path == "internal" or path.startswith("internal/"):
         raise HTTPException(status_code=404, detail="Not found")
     if request.method in {"GET", "HEAD"} and _APPLE_TOUCH_ICON_RE.match(path):
+        if config.CHAT_SERVER_URL:
+            return await _forward_public_to_chat_server(request, path)
         return _serve_public_webui_file("apple-touch-icon.png", "image/png", "public, max-age=3600")
     identity = await _browser_identity(request)
     if isinstance(identity, Response):
         return identity
     _enforce_expected_identity(request, identity)
     body = await request.body()
-    return await _forward_to_manager(request, path, body, identity)
+    if _is_inference_path(path):
+        return await _forward_to_manager(request, path, body, identity)
+    return await _forward_to_chat_server(request, path, body, identity)

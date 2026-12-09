@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
+import hmac
 from typing import Mapping
 
 import httpx
@@ -49,6 +51,22 @@ def _explicit_credentials(headers: Mapping[str, str]) -> dict[str, str] | None:
 
 async def authenticate_public(request: Request) -> AuthIdentity:
     """Validate a public request with common auth, failing closed."""
+    internal_secret = request.headers.get(config.INTERNAL_SECRET_HEADER)
+    if internal_secret is not None:
+        if not config.INTERNAL_SECRET or not hmac.compare_digest(internal_secret, config.INTERNAL_SECRET):
+            raise HTTPException(status_code=401, detail="Invalid internal credentials")
+        sub = request.headers.get(config.INTERNAL_AUTH_SUB_HEADER, "")
+        if not sub:
+            raise HTTPException(status_code=401, detail="Missing internal identity")
+        role = request.headers.get(config.INTERNAL_AUTH_ROLE_HEADER, "") or "user"
+        return AuthIdentity(
+            sub=sub,
+            email="",
+            name="",
+            role=role,
+            services=(config.AUTH_VISIBILITY_KEY,),
+        )
+
     explicit = _explicit_credentials(request.headers)
     if explicit is not None:
         headers = explicit
@@ -102,9 +120,13 @@ async def _authenticate_with_hub(
     return identity
 
 
+def identity_hash(value: str) -> str:
+    """Stable SHA-256 hex digest of an identity string."""
+    return hashlib.sha256((value or "").encode("utf-8")).hexdigest()
+
+
 def account_hash(sub: str) -> str:
     """Stable Grimoire storage owner derived from common auth's immutable sub."""
-    from grimoire.history import identity_hash
     return identity_hash(f"auth.lost.plus:{sub}")
 
 
