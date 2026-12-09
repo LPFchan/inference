@@ -7,8 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from grimoire.auth import require_admin
-from grimoire.plugins import plugin_manager, restore_plugin_states
-from grimoire.settings import settings_store
+from grimoire.plugins import plugin_manager, plugin_state_store, restore_plugin_states
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +65,7 @@ async function load(){try{const r=await fetch('/stats/plugins');if(!r.ok)throw n
 @router.get("/stats/plugins")
 async def plugins_stats(request: Request):
     _, user_hash = require_admin(request)
-    restore_plugin_states(user_hash, settings_store)
+    restore_plugin_states(user_hash, plugin_state_store)
     return plugin_manager.get_all_info()
 
 
@@ -85,5 +84,5 @@ async def plugins_toggle(key: str, request: Request):
     result = plugin_manager.set_enabled(key, enabled)
     if result is None:
         raise HTTPException(status_code=404, detail=f"Plugin '{key}' not found")
-    settings_store.set(user_hash, f"plugin.{key}", json.dumps(enabled))
+    plugin_state_store.set(user_hash, f"plugin.{key}", json.dumps(enabled))
     return result

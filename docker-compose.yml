@@ -41,6 +41,8 @@ services:
           mode: 1777
     environment:
       - GRIMOIRE_API_KEY=${GRIMOIRE_API_KEY}
+      - GRIMOIRE_CHAT_SERVER_URL=${GRIMOIRE_CHAT_SERVER_URL:-http://chat-server:9002}
+      - GRIMOIRE_INTERNAL_SECRET=${GRIMOIRE_INTERNAL_SECRET:-}
       # Key for hosted remotes (registry `remote-api-key-env`).
       - OPENCODE_GO_API_KEY=${OPENCODE_GO_API_KEY:-}
       - TURBO_AUTO_ASYMMETRIC=0

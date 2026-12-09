@@ -1,6 +1,9 @@
 """Grimoire SSE frame builders and response text/usage extractors."""
 
 import json
+import re
+
+_USAGE_KEY_RE = re.compile(r'"usage"\s*:\s*\{')
 
 
 def _nested(obj, *keys):
@@ -110,7 +113,32 @@ def _extract_usage(raw_bytes):
         usage = _usage_from_object(parsed)
         if usage:
             found = usage
-    return found
+    if found:
+        return found
+
+    # Truncated large non-streaming JSON response: extract the top-level
+    # `"usage": {...}` object from the captured tail/head bytes.
+    decoder = json.JSONDecoder()
+    for match in reversed(list(_USAGE_KEY_RE.finditer(text))):
+        start = match.start()
+        # Ignore escaped \"usage\" appearing inside a JSON string value.
+        backslashes = 0
+        idx = start - 1
+        while idx >= 0 and text[idx] == "\\":
+            backslashes += 1
+            idx -= 1
+        if backslashes % 2 == 1:
+            continue
+        brace_idx = match.end() - 1
+        try:
+            obj, _ = decoder.raw_decode(text, brace_idx)
+        except json.JSONDecodeError:
+            continue
+        usage = _usage_from_object({"usage": obj})
+        if usage:
+            return usage
+
+    return None
 
 
 def _extract_error_message(raw_bytes):

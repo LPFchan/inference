@@ -24,7 +24,7 @@ import grimoire.config as config
 import grimoire.entrypoint as entrypoint
 import grimoire.model_manager as mm_module
 import grimoire.routes.registry as registry_routes
-from grimoire.history import HistoryStore, identity_hash
+from grimoire.auth import identity_hash
 from grimoire.registry import ModelRegistry
 
 
@@ -796,24 +796,6 @@ class DropInBlockerTests(unittest.TestCase):
         self.assertIn('await slot_guard.acquire()', llama_proxy)
         self.assertIn('slot_guard.release()', llama_proxy)
 
-    def test_invalid_history_id_is_ignored_without_orphan_creation(self):
-        class FakeHistoryStore:
-            def get_conversation(self, user_hash, conversation_id):
-                raise KeyError(conversation_id)
-
-            def conversation_exists(self, user_hash, conversation_id):
-                return False
-
-            def create_conversation(self, *args, **kwargs):
-                raise AssertionError("invalid conversation IDs must not create orphan conversations")
-
-        old_history_store = entrypoint.history_store
-        try:
-            entrypoint.history_store = FakeHistoryStore()
-            self.assertIsNone(entrypoint._validated_history_conversation_id("user", "missing"))
-        finally:
-            entrypoint.history_store = old_history_store
-
     def test_usage_is_recorded_from_tail_beyond_history_capture_limit(self):
         class FakeUsageStore:
             def __init__(self):
@@ -910,21 +892,6 @@ class DropInBlockerTests(unittest.TestCase):
             self.assertEqual(resp.status_code, 200)
             self.assertEqual(json.loads(resp.body), {"status": "skipped", "reason": "remote_backend"})
             self.assertEqual(called, [])
-
-    def test_history_delete_cascades_messages(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = str(Path(tmp) / "history.sqlite3")
-            store = HistoryStore(path)
-            conversation = store.create_conversation(
-                "user",
-                title="chat",
-                messages=[{"role": "user", "content": "hello"}],
-            )
-            store.delete_conversation("user", conversation["id"])
-
-            with sqlite3.connect(path) as conn:
-                count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-            self.assertEqual(count, 0)
 
     def test_deployment_uses_persistent_registry_path_and_dockerignore(self):
         dockerfile = (ROOT / "Dockerfile").read_text()

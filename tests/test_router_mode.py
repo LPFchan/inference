@@ -462,16 +462,6 @@ class RouterModeContractTests(unittest.TestCase):
             response = self.client.request(method, path, headers=user_auth, **kwargs)
             self.assertEqual(response.status_code, 403, f"{method} {path} should require administrator")
 
-    def test_settings_write_rejects_stale_browser_account(self):
-        headers = {
-            **self.auth,
-            "X-Grimoire-Expected-Sub": "different-account",
-        }
-
-        response = self.client.put("/settings", headers=headers, json={"config": "{}"})
-
-        self.assertEqual(response.status_code, 409)
-
 
 if __name__ == "__main__":
     unittest.main()
