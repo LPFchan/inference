@@ -1662,6 +1662,10 @@ class HistoryStore:
         fts_tokens = _FTS_TOKEN_RE.findall(clean_query)
         snippet_terms = raw_terms or fts_tokens
 
+        effective_ms_sql = (
+            "COALESCE(NULLIF(c.last_modified_ms, 0), "
+            "CAST(unixepoch(c.updated_at) * 1000 AS INTEGER), 0)"
+        )
         conv_filters: list[str] = ["d.user_hash = ?"]
         conv_params: list = [user_hash]
         if isinstance(model, str) and model.strip():
@@ -1670,12 +1674,18 @@ class HistoryStore:
         if isinstance(exclude_conversation_id, str) and exclude_conversation_id.strip():
             conv_filters.append("c.id != ?")
             conv_params.append(exclude_conversation_id.strip())
+        if after_ms is not None:
+            conv_filters.append(f"{effective_ms_sql} >= ?")
+            conv_params.append(int(after_ms))
+        if before_ms is not None:
+            conv_filters.append(f"{effective_ms_sql} <= ?")
+            conv_params.append(int(before_ms))
         filter_sql = " AND ".join(conv_filters)
 
         # Accumulate grouped matches by conversation_id.
         grouped: dict[str, dict] = {}
 
-        def _record_row(row, rank_score: float):
+        def _record_row(row, rank_score: float, *, kind_count: int = 1):
             cid = row["conversation_id"]
             updated_ms = _effective_updated_ms(row["last_modified_ms"], row["updated_at"])
             if after_ms is not None and updated_ms < after_ms:
@@ -1700,16 +1710,13 @@ class HistoryStore:
                     "matchCount": 0,
                     "_bestScore": doc_score,
                     "_bestSnippetScore": -1e9,
-                    "_seenDocs": set(),
+                    "_kindCounts": {},
                 }
                 grouped[cid] = entry
-            doc_key = (kind, str(row["message_id"] or ""))
-            if doc_key in entry["_seenDocs"]:
-                if doc_score > entry["_bestScore"]:
-                    entry["_bestScore"] = doc_score
-                return
-            entry["_seenDocs"].add(doc_key)
-            entry["matchCount"] += 1
+            prev_kind_count = entry["_kindCounts"].get(kind, 0)
+            new_kind_count = max(prev_kind_count, max(1, int(kind_count)))
+            entry["_kindCounts"][kind] = new_kind_count
+            entry["matchCount"] = sum(entry["_kindCounts"].values())
             if kind not in entry["matchedIn"]:
                 entry["matchedIn"].append(kind)
             if doc_score > entry["_bestScore"]:
@@ -1733,37 +1740,53 @@ class HistoryStore:
 
         with self._lock, self._connect() as conn:
             # 1. Fast FTS5 search with prefix matching.
+            # Deduplicate to the top-ranked row per (conversation_id, kind) in SQL after all
+            # filters so one long conversation with hundreds of matching turns cannot crowd out
+            # other matching conversations.
             if fts_tokens:
                 fts_expr = " ".join(f'"{tok.replace(chr(34), "")}"*' for tok in fts_tokens if tok)
                 if fts_expr:
                     try:
                         fts_rows = conn.execute(
                             f"""
+                            WITH ranked AS (
+                                SELECT
+                                    d.conversation_id,
+                                    d.message_id,
+                                    d.kind,
+                                    d.role,
+                                    d.title AS doc_title,
+                                    d.body,
+                                    c.title AS conv_title,
+                                    c.model,
+                                    c.created_at,
+                                    c.updated_at,
+                                    c.last_modified_ms,
+                                    bm25(history_fts, 4.0, 1.0) AS rank,
+                                    ROW_NUMBER() OVER (
+                                        PARTITION BY d.conversation_id, d.kind
+                                        ORDER BY bm25(history_fts, 4.0, 1.0) ASC, d.id DESC
+                                    ) AS rn,
+                                    COUNT(*) OVER (
+                                        PARTITION BY d.conversation_id, d.kind
+                                    ) AS kind_count
+                                FROM history_fts
+                                JOIN history_fts_docs d ON d.id = history_fts.rowid
+                                JOIN conversations c ON c.id = d.conversation_id
+                                WHERE history_fts MATCH ? AND {filter_sql}
+                            )
                             SELECT
-                                d.conversation_id,
-                                d.message_id,
-                                d.kind,
-                                d.role,
-                                d.title AS doc_title,
-                                d.body,
-                                c.title AS conv_title,
-                                c.model,
-                                c.created_at,
-                                c.updated_at,
-                                c.last_modified_ms,
-                                bm25(history_fts, 4.0, 1.0) AS rank
-                            FROM history_fts
-                            JOIN history_fts_docs d ON d.id = history_fts.rowid
-                            JOIN conversations c ON c.id = d.conversation_id
-                            WHERE history_fts MATCH ? AND {filter_sql}
-                            ORDER BY rank ASC, COALESCE(c.last_modified_ms, 0) DESC
-                            LIMIT ?
+                                conversation_id, message_id, kind, role, doc_title, body,
+                                conv_title, model, created_at, updated_at, last_modified_ms,
+                                rank, kind_count
+                            FROM ranked
+                            WHERE rn = 1
                             """,
-                            [fts_expr, *conv_params, max((clamped_limit + clamped_offset) * 10, 120)],
+                            [fts_expr, *conv_params],
                         ).fetchall()
                         for r in fts_rows:
                             rank_val = float(r["rank"]) if r["rank"] is not None else 0.0
-                            _record_row(r, max(0.1, -rank_val))
+                            _record_row(r, max(0.1, -rank_val), kind_count=r["kind_count"])
                     except sqlite3.OperationalError:
                         pass
 
@@ -1778,43 +1801,57 @@ class HistoryStore:
             if need_substring and raw_terms:
                 like_clauses = []
                 like_params: list = []
+                doc_any_clauses = []
+                doc_any_params: list = []
                 for term in raw_terms[:6]:
                     pat = f"%{_escape_like(term.lower())}%"
                     like_clauses.append(
                         "(LOWER(d.title) LIKE ? ESCAPE '\\' OR LOWER(d.body) LIKE ? ESCAPE '\\' OR LOWER(c.title) LIKE ? ESCAPE '\\')"
                     )
                     like_params.extend([pat, pat, pat])
+                    doc_any_clauses.append(
+                        "(LOWER(d.title) LIKE ? ESCAPE '\\' OR LOWER(d.body) LIKE ? ESCAPE '\\')"
+                    )
+                    doc_any_params.extend([pat, pat])
                 like_sql = " AND ".join(like_clauses)
+                doc_attr_sql = f"(d.kind = 'title' OR {' OR '.join(doc_any_clauses)})"
                 sub_rows = conn.execute(
                     f"""
+                    WITH ranked AS (
+                        SELECT
+                            d.conversation_id,
+                            d.message_id,
+                            d.kind,
+                            d.role,
+                            d.title AS doc_title,
+                            d.body,
+                            c.title AS conv_title,
+                            c.model,
+                            c.created_at,
+                            c.updated_at,
+                            c.last_modified_ms,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY d.conversation_id, d.kind
+                                ORDER BY d.id DESC
+                            ) AS rn,
+                            COUNT(*) OVER (
+                                PARTITION BY d.conversation_id, d.kind
+                            ) AS kind_count
+                        FROM history_fts_docs d
+                        JOIN conversations c ON c.id = d.conversation_id
+                        WHERE {filter_sql} AND {like_sql} AND {doc_attr_sql}
+                    )
                     SELECT
-                        d.conversation_id,
-                        d.message_id,
-                        d.kind,
-                        d.role,
-                        d.title AS doc_title,
-                        d.body,
-                        c.title AS conv_title,
-                        c.model,
-                        c.created_at,
-                        c.updated_at,
-                        c.last_modified_ms
-                    FROM history_fts_docs d
-                    JOIN conversations c ON c.id = d.conversation_id
-                    WHERE {filter_sql} AND {like_sql}
-                    ORDER BY COALESCE(c.last_modified_ms, 0) DESC
-                    LIMIT ?
+                        conversation_id, message_id, kind, role, doc_title, body,
+                        conv_title, model, created_at, updated_at, last_modified_ms,
+                        kind_count
+                    FROM ranked
+                    WHERE rn = 1
                     """,
-                    [*conv_params, *like_params, max((clamped_limit + clamped_offset) * 10, 160)],
+                    [*conv_params, *like_params, *doc_any_params],
                 ).fetchall()
                 for r in sub_rows:
-                    # Only attribute a non-title doc if it actually contains at least one term itself
-                    # (avoid matching every message in a conversation whose title matched).
-                    if r["kind"] != "title":
-                        doc_hay = f"{r['doc_title']} {r['body']}".lower()
-                        if not any(t.lower() in doc_hay for t in raw_terms):
-                            continue
-                    _record_row(r, 1.0)
+                    _record_row(r, 1.0, kind_count=r["kind_count"])
 
         ordered = sorted(
             grouped.values(),

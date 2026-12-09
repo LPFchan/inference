@@ -487,3 +487,42 @@ def test_chat_run_exposes_and_executes_chat_history_tools(tmp_path, monkeypatch)
     assert tool_payload["results"][0]["conversationId"] == "conv-old"
     assert "/etc/caddy/Caddyfile" in tool_payload["results"][0]["snippet"]
 
+
+def test_long_conversation_does_not_crowd_out_older_matches_or_date_bounds(tmp_path):
+    store = HistoryStore(path=str(tmp_path / "crowd.sqlite3"))
+    u = account_hash("crowd-user")
+
+    _make_tree_conv(
+        store,
+        u,
+        "conv-older",
+        "Older Thread",
+        [{"id": "o1", "role": "user", "content": "single needle mention here"}],
+        last_modified=1_700_000_000_000,
+    )
+    _make_tree_conv(
+        store,
+        u,
+        "conv-huge",
+        "Huge Thread",
+        [
+            {"id": f"h{i}", "role": "user", "content": f"message {i} repeating needle many times"}
+            for i in range(210)
+        ],
+        last_modified=1_700_010_000_000,
+    )
+
+    both = store.search_conversations(u, "needle", limit=10)
+    assert both["total"] == 2
+    assert {r["conversationId"] for r in both["results"]} == {"conv-huge", "conv-older"}
+
+    bounded = store.search_conversations(u, "needle", limit=10, before_ms=1_700_005_000_000)
+    assert bounded["total"] == 1
+    assert bounded["results"][0]["conversationId"] == "conv-older"
+
+    # Substring fallback (e.g. non-word punctuation or mid-word) also respects grouping & date bounds.
+    sub_bounded = store.search_conversations(u, "eedl", limit=10, before_ms=1_700_005_000_000)
+    assert sub_bounded["total"] == 1
+    assert sub_bounded["results"][0]["conversationId"] == "conv-older"
+
+
