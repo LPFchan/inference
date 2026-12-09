@@ -1563,7 +1563,7 @@ class HistoryStore:
 
     _EFFECTIVE_UPDATED_MS_SQL = (
         "COALESCE(NULLIF(c.last_modified_ms, 0), "
-        "CAST(unixepoch(c.updated_at) * 1000 AS INTEGER), 0)"
+        "CAST(strftime('%s', c.updated_at) AS INTEGER) * 1000, 0)"
     )
 
     def list_conversations_paged(
