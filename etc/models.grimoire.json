@@ -1004,7 +1004,10 @@
       "extra-args": [
         "--kv-unified"
       ],
-      "added": "2026-12-10T18:47:36.511832+00:00"
+      "added": "2026-12-10T18:47:36.511832+00:00",
+      "chat-template-kwargs": {
+        "enable_thinking": false
+      }
     }
   },
   "fixed": {
