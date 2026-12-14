@@ -138,6 +138,7 @@ def test_public_pwa_assets_forward_to_chat_server_without_auth_and_strip_spoofed
     client = TestClient(proxy_app.app)
     for path in (
         "/manifest.webmanifest",
+        "/.well-known/assetlinks.json",
         "/favicon.png",
         "/favicon.ico",
         "/icons/icon-192.png",

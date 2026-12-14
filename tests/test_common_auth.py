@@ -228,6 +228,8 @@ def test_public_pwa_manifest_and_icons_bypass_auth(monkeypatch, tmp_path):
     from fastapi.testclient import TestClient
 
     (tmp_path / "manifest.webmanifest").write_text('{"name":"Chat","short_name":"Chat"}', encoding="utf-8")
+    (tmp_path / ".well-known").mkdir()
+    (tmp_path / ".well-known/assetlinks.json").write_text("[]", encoding="utf-8")
     (tmp_path / "apple-touch-icon.png").write_bytes(b"\x89PNG\r\n\x1a\napple")
     (tmp_path / "favicon.png").write_bytes(b"\x89PNG\r\n\x1a\nfav")
     (tmp_path / "favicon.ico").write_bytes(b"\x00\x00\x01\x00ico")
@@ -242,6 +244,7 @@ def test_public_pwa_manifest_and_icons_bypass_auth(monkeypatch, tmp_path):
     with TestClient(proxy_app.app) as client:
         for path, expected_ct in [
             ("/manifest.webmanifest", "application/manifest+json"),
+            ("/.well-known/assetlinks.json", "application/json"),
             ("/apple-touch-icon.png", "image/png"),
             ("/apple-touch-icon-precomposed.png", "image/png"),
             ("/apple-touch-icon-240x240.png", "image/png"),
@@ -259,5 +262,6 @@ def test_public_pwa_manifest_and_icons_bypass_auth(monkeypatch, tmp_path):
 
         assert client.get("/icons/not-there.png").status_code == 404
         assert client.get("/icons/secret.html").status_code == 404
+        assert client.get("/.well-known/other.json", follow_redirects=False).status_code == 401
         assert client.get("/index.html", follow_redirects=False).status_code == 401
         assert client.get("/login", follow_redirects=False).status_code == 307
