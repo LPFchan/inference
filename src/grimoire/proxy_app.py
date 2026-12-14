@@ -521,6 +521,15 @@ async def public_manifest(request: Request):
     return _serve_public_webui_file(filename, media_type, cache_control)
 
 
+@app.api_route("/.well-known/assetlinks.json", methods=["GET", "HEAD"])
+async def android_asset_links(request: Request):
+    """Android verifies Chat's signing certificate without a browser session."""
+    path = ".well-known/assetlinks.json"
+    if config.CHAT_SERVER_URL:
+        return await _forward_public_to_chat_server(request, path)
+    return _serve_public_webui_file(path, "application/json", "no-cache")
+
+
 @app.api_route("/favicon.png", methods=["GET", "HEAD"])
 async def public_favicon(request: Request):
     if config.CHAT_SERVER_URL:
