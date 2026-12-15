@@ -303,6 +303,30 @@ class LlamaProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0]["choices"][0]["delta"]["reasoning_content"], "plan ")
         self.assertEqual(events[1]["choices"][0]["delta"]["reasoning_content"], "more")
 
+    async def test_tensorfold_prefill_reaches_chat_across_split_events(self):
+        import json
+
+        async def upstream():
+            yield b'data: {"choices":[],"tensorfold":{"progress":{"done":512,"total":2048,'
+            yield b'"cached":256}}}\r\n\r\ndata: [DONE]\r\n\r\n'
+
+        stream = llama_proxy._rewrite_stream_model(upstream(), "DeepSeek")
+        data, done, end = b"".join([part async for part in stream]).split(b"\r\n\r\n")
+        event = json.loads(data.removeprefix(b"data: "))
+        self.assertEqual(event["choices"], [])
+        self.assertEqual(event["tensorfold"]["progress"], {"done": 512, "total": 2048, "cached": 256})
+        self.assertEqual(event["prompt_progress"], {"processed": 512, "total": 2048, "cache": 256})
+        self.assertEqual((done, end), (b"data: [DONE]", b""))
+
+    def test_tensorfold_preserves_native_progress_and_ignores_incomplete_counts(self):
+        for event in (
+            b'{"choices":[],"prompt_progress":{"total":4},"tensorfold":{"progress":{"done":1,"total":2,"cached":0}}}',
+            b'{"choices":[],"tensorfold":{"progress":{"total":2}}}',
+            b'{"choices":[],"tensorfold":{"progress":{"done":"x","total":2,"cached":0}}}',
+        ):
+            line = b"data: " + event + b"\n"
+            self.assertEqual(llama_proxy._rewrite_sse_line(line, "DeepSeek"), line)
+
     async def test_rewrite_stream_model_dedupes_repeated_tool_call_ids(self):
         import json
 
