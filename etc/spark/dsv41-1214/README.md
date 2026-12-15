@@ -40,20 +40,80 @@ Set `REQUEST_CONTEXT=400000` in `keys/keys.env` and pass it to
 `tensorfold-dsv41 serve --context` on rank 0. This caps the rendered prompt
 and reply together at 400,000 tokens. Set `ctx-size` to 400000 on the
 1214 registry entry. Keep `TF_DSV41_CONTEXT=524288` on both ranks to match the
-prepared RoPE tables and compiled kernels. Set `KV_SPLIT=1` and
-`POOL_TOKENS=524288` in `keys/keys.env` on spark2 for both ranks.
-TensorFold distributes compressed KV pages across the two Sparks and
-replicates the index keys. Four slots share the total token pool, so one
-400,000-token request can run alongside shorter conversations. Check for
-`TF_DSV41_KV_SPLIT=1` in both containers and `split KV dedup` in the
-rank 0 startup log. Set `COMM_BACKEND=nccl` for rank agreement over the
-direct link. Check for NCCL NET/IB on each rank before testing prefill.
+prepared RoPE tables and compiled kernels. The four slots share the KV pool.
+Set `KV_SPLIT=1` to distribute compressed KV pages across the Sparks.
+The engine replicates the index keys. Check for `TF_DSV41_KV_SPLIT=1`
+on both ranks and `split KV dedup` in the rank 0 log.
 
-With vision loaded, each rank reported 1,060 bytes per token and a
-0.52 GiB pool. The startup check estimated 4.37 GiB free at peak on
-spark2 and 5.49 GiB on spark1. Keep the 4 GiB hard floor. A pool for four
-simultaneous 400,000-token requests would require another 1.06 GiB per
-rank and push spark2 below that floor.
+Set `COMM_BACKEND=nccl` and `NCCL_MAX_CTAS=8` in `keys/keys.env`.
+Check for 16 NCCL NET/IB connections per rank on the direct link.
+The limit reduced the number of 9,416 KiB shared mappings on spark2
+from 128 to 16, freeing about 1 GiB. Set `SERVE_DIP_GIB=2.5` to budget
+for serving after boot. Keep the 4 GiB hard floor, 5 GiB target and
+runtime memory guard. Check both ranks' post-boot estimates and actual
+available memory during long prompts.
+
+### FP8 on both Sparks
+
+Use `tensorfold-dsv41:segments-c2967321fbbb` with `POOL_TOKENS=2101248`.
+Each rank reported 1,060 bytes per token and a 2.07 GiB pool with vision
+loaded. On the initial FP8 boot and the final rollback, the estimates for
+available memory at peak were 4.58 and 4.81 GiB on spark2 and 5.79 and
+5.83 GiB on spark1. Both spark2 estimates fell below the 5 GiB target
+and cleared the 4 GiB floor.
+Both ranks used the same compiled kernels as the 524,288-token pool.
+
+To change the pool size, drain requests and stop
+`dsv41-1214-tensorfold.service` on spark2. Confirm both ranks stopped and
+port 8891 is free. If the deliberate stop left the unit failed with status
+143, run `systemctl --user reset-failed dsv41-1214-tensorfold`. From
+`~/dsv41-1214/mia`, run `bash keys/pool2101/select-pool.sh candidate`
+to move from 524,288 to 2,101,248 tokens. Use `baseline` for the reverse
+transition. The script checks the starting environment and prepared
+marker. Restart the unit and verify the pool size and bytes per token in
+both rank logs. Return to 524,288 tokens before rolling back the progress
+patch.
+
+### Long-context retrieval check
+
+On an idle pair, send one request per case simultaneously. Each case
+contains the user message and its expected answer. Use
+`temperature=0`, `max_tokens=30`, `chat_template_kwargs.enable_thinking=false`,
+`stream=true`, `return_progress=true` and `stream_options.include_usage=true`.
+Check for the exact code alone, a normal stop and a final progress count
+matching prompt usage.
+
+```python
+import random
+
+
+def retrieval_case(i):
+    rng = random.Random(954957 + i)
+    records = [f"Box {j:05d} contains parcel {rng.randrange(1_000_000):06d}." for j in range(26_700)]
+    code = ("TEAL-7821", "LIME-3405")[i]
+    records.insert(8801 + 6400 * i, f"The fox's unique delivery code is {code}.")
+    question = "What is the fox's delivery code? Output only the code."
+    return "\n".join([f"Manifest {i}", *records, question]), code
+
+
+cases = [retrieval_case(i) for i in range(2)]
+```
+
+Each prompt used 267,035 tokens. Both FP8 runs reached two active
+requests and processed the prompts sequentially. The pair returned
+both exact codes in 243 seconds on the first run and 241 seconds after
+rollback. A separate test reached four active short streams.
+Four simultaneous 400,000-token requests remain untested.
+
+| Split KV format tested | Shared tokens | Bytes per token per rank | Exact answers |
+| --- | ---: | ---: | ---: |
+| FP8 | 2,101,248 | 1,060 | 2/2 |
+| NVFP4 | 2,748,416 | 810 | 0/2 |
+| NVFP4 with two correction bits per non-rotary value | 2,342,912 | 950 | 0/2 |
+
+The experimental formats passed shorter retrieval probes. On the long
+prompts, neither returned a code even with a 768-token reply budget.
+Keep FP8 active and repeat the long test before changing cache precision.
 
 ## Streaming prompt progress
 
@@ -83,7 +143,7 @@ To reproduce the image, copy `candidate/bin/tensorfold-dsv41` over
 original rank 1 binary. See `keys/segments/package.sh` on spark2 for
 the build, transfer, rank plan checks and dry run.
 
-To switch between the two verified images on spark2, drain traffic and
+For the progress patch rollback at 524,288 tokens, drain traffic and
 stop `dsv41-1214-tensorfold.service`. A deliberate stop can leave the
 unit failed with exit status 143. In that case, confirm both ranks stopped
 and port 8891 is free before running
