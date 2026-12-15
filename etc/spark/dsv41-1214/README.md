@@ -1,7 +1,8 @@
 # DeepSeek V4.1 Flash 1214 Keys on two Sparks
 
-Grimoire routes both `DeepSeek-V4.1-Flash-1214` and the compatibility name
-`DeepSeek-V4.1-Flash-1017` to `http://spark2.tail.lost.plus:8891` with
+Grimoire lists only `DeepSeek-V4.1-Flash-1214` in the model picker. Its
+`aliases` list accepts `DeepSeek-V4.1-Flash-1017` for existing clients.
+Both names share one remote at `http://spark2.tail.lost.plus:8891` with
 `backend-model-id` set to `DeepSeek-V4.1-Flash-1214`. The chat proxy keeps
 the requested name in responses. Check the backend's health and token counters
 to identify local traffic. Both names retain the OpenCode Go fallback. Its
@@ -37,8 +38,8 @@ Use `recipe/scripts/prepare-nfs.sh` only for a fresh installation.
 
 Set `REQUEST_CONTEXT=400000` in `keys/keys.env` and pass it to
 `tensorfold-dsv41 serve --context` on rank 0. This caps the rendered prompt
-and reply together at 400,000 tokens. Set `ctx-size` to 400000 for both
-Grimoire names. Keep `TF_DSV41_CONTEXT=524288` on both ranks to match the
+and reply together at 400,000 tokens. Set `ctx-size` to 400000 on the
+1214 registry entry. Keep `TF_DSV41_CONTEXT=524288` on both ranks to match the
 prepared RoPE tables and compiled kernels. Set `KV_SPLIT=1` and
 `POOL_TOKENS=524288` in `keys/keys.env` on spark2 for both ranks.
 TensorFold distributes compressed KV pages across the two Sparks and
@@ -65,11 +66,12 @@ streamed request on each Grimoire name.
 
 For a rollback, disable and stop `dsv41-1214-tensorfold.service` on spark2,
 then enable and start the [1017 service](../dsv41/README.md)
-`dsv41-tensorfold.service`. Verify port 8888. Restore only the 1017
-registry entry's `ctx-size` to 524288, `remote-url` to
-`http://spark2.tail.lost.plus:8888` and
-`backend-model-id` to `DeepSeek-V4.1-Flash-1017` through Grimoire's
-registry API. Read the current entry, edit those fields and submit the
-full entry with `backend: vllm-remote` for validation. Release the stale remote claim with `POST /stop/{name}` if
-active, then warm the old name. The 1214 name can use its hosted fallback
-during rollback. Reconcile the registry seed with the accepted state.
+`dsv41-tensorfold.service`. Verify port 8888. To expose the old service
+separately, read the 1214 registry entry and copy its remote settings
+into a new `DeepSeek-V4.1-Flash-1017` entry. Omit `aliases` and `added`,
+set `ctx-size` to 524288, `remote-url` to
+`http://spark2.tail.lost.plus:8888` and `backend-model-id` to
+`DeepSeek-V4.1-Flash-1017`. Submit the full entry through Grimoire's
+registry API. Exact registry names take precedence over aliases.
+Warm the old name and check that 1214 uses its hosted fallback.
+Reconcile the registry seed with the accepted state.

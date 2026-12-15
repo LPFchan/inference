@@ -1,3 +1,4 @@
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -99,6 +100,30 @@ class LlamaProxyTests(unittest.IsolatedAsyncioTestCase):
             result["chat_template_kwargs"],
             {"preserve_thinking": True, "reasoning_effort": "medium"},
         )
+
+    async def test_explicit_alias_in_chat_responses_only(self):
+        active = _FakeActive()
+        active.cfg["aliases"] = ["legacy"]
+
+        async def reply(upstream):
+            body = b'{"model":"test-model","choices":[]}'
+            yield b"data: " + body + b"\n\ndata: [DONE]\n\n" if stream else body
+
+        with (
+            patch.object(llama_proxy.registry, "resolve", return_value=active.name),
+            patch.object(llama_proxy, "get_proxy_client", _FakeClient),
+            patch.object(_FakeUpstream, "aiter_raw", reply),
+        ):
+            for stream in (False, True):
+                for requested, expected in (("legacy", "legacy"), ("TEST_MODEL", active.name)):
+                    with self.subTest(stream=stream, requested=requested):
+                        payload = {"model": requested, "messages": [], "stream": stream}
+                        response = await llama_proxy._proxy_chat(requested, payload, active)
+                        raw = b"".join([chunk async for chunk in response.body_iterator])
+                        body = json.loads(raw.splitlines()[0].removeprefix(b"data: "))
+                        self.assertEqual(body["model"], expected)
+                        sent = _FakeClient.instances[-1].requests[0][0]["json"]
+                        self.assertEqual(sent["model"], active.name)
 
     async def test_shared_process_uses_requested_alias_config(self):
         active = _FakeActive()

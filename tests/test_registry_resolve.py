@@ -37,6 +37,14 @@ class RegistryResolveTests(unittest.TestCase):
         self.assertEqual(reg.resolve("nickname"), "My-Model")
         self.assertIsNone(reg.resolve("nobody"))
 
+    def test_flash_1017_resolves_without_a_second_catalog_entry(self):
+        seed = json.loads((ROOT / "etc/models.grimoire.json").read_text())
+        reg = self._registry(seed["models"])
+        old, current = "DeepSeek-V4.1-Flash-1017", "DeepSeek-V4.1-Flash-1214"
+        self.assertEqual(reg.resolve(old), current)
+        self.assertNotIn(old, reg.list_all())
+        self.assertEqual([m["id"] for m in reg.list_metadata() if m["id"] in (old, current)], [current])
+
     def test_resolve_no_false_positive_substring(self):
         """A normalized name that merely contains another must not match it.
 
