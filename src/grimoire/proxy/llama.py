@@ -446,7 +446,10 @@ async def _forward_chat(
     async def body_iter():
         stream = upstream.aiter_raw()
         stream = plugin_manager.wrap_response_stream(stream, requested_name, model_cfg)
-        stream = _rewrite_stream_model(stream, requested_name)
+        # Echo explicit compatibility aliases. Fuzzy matches still use the catalog name.
+        aliases = model_cfg.get("aliases") or ()
+        response_name = requested_model if requested_model in aliases else requested_name
+        stream = _rewrite_stream_model(stream, response_name)
         if user_hash:
             stream = _record_response_stream(
                 stream,
