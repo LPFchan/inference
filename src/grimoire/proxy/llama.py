@@ -145,10 +145,11 @@ def _apply_model_logit_bias(payload, model_cfg):
 
 
 def _normalize_response_payload(data, model_name, seen_tool_call_ids=None):
-    """Rewrite echoed backend model ids and normalize vLLM response fields in place.
+    """Rewrite echoed backend model ids and normalize response fields in place.
 
     Returns True when `data` was modified.
     - Echoed `model` is rewritten to the public gateway alias.
+    - Expose TensorFold prefill counts in the prompt_progress format Chat reads.
     - vLLM 0.26+ emits reasoning in `reasoning` instead of `reasoning_content`;
       populate `reasoning_content` when absent so clients expecting either field work.
     - Some vLLM streaming tool parsers (e.g. step3p5) repeat the full `tool_calls[].id`
@@ -160,6 +161,15 @@ def _normalize_response_payload(data, model_name, seen_tool_call_ids=None):
         data["model"] = model_name
         changed = True
     choices = data.get("choices")
+    if choices == [] and "prompt_progress" not in data and isinstance(data.get("tensorfold"), dict):
+        progress = data["tensorfold"].get("progress")
+        if isinstance(progress, dict) and all(type(progress.get(k)) is int for k in ("total", "cached", "done")):
+            data["prompt_progress"] = {
+                "total": progress["total"],
+                "cache": progress["cached"],
+                "processed": progress["done"],
+            }
+            changed = True
     if isinstance(choices, list):
         for c_idx, choice in enumerate(choices):
             if not isinstance(choice, dict):
