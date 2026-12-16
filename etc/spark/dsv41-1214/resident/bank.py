@@ -12,12 +12,16 @@ import subprocess
 import sys
 import time
 
+# The container entry point runs in isolated mode. Load only the sibling helper.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import handoff
+
 CONTROL = Path("/run/tf-weight-bank")
 SOCKET = CONTROL / "rank"
 KEY = "TF_DSV41_WEIGHT_BANK"
 
 
-def identity(argv):
+def identity(argv, *, portable=False):
     """Only reattach to the same immutable checkpoint, assets, image and command."""
     h = hashlib.sha256(os.fsencode(repr(argv)))
     for folder in (Path("/model"), Path("/assets"), Path("/engram")):
@@ -30,7 +34,20 @@ def identity(argv):
             if not stat.S_ISREG(s.st_mode):
                 raise ValueError(f"unresolved input {p}")
             h.update(os.fsencode(repr((str(p), s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns))))
-    for p in (Path(argv[0]), Path("/model/config.json"), Path("/assets/aot/aot.json")):
+    files = [Path("/model/config.json"), Path("/assets/aot/aot.json")]
+    if portable:
+        # Retain the checkpoint, exact prepared ranks, loader ABI and rank environment.
+        # Only scheduling and SSE pacing differ between the two builds.
+        pins = Path("/opt/tensorfold/snapshot")
+        files.extend(pins / name for name in ("pack", "rank0", "rank1", "abi"))
+        changeable = {"TF_SSE_PACE", "TF_DSV41_PREFILL_PIECES", "TF_DSV41_PREFILL_DECODE_ROWS"}
+        settings = sorted((k, v) for k, v in os.environ.items()
+                          if k.startswith(("TF_", "TENSORFOLD_", "CUDA_VISIBLE_", "NVIDIA_VISIBLE_"))
+                          and k not in changeable)
+        h.update(os.fsencode(repr(settings)))
+    else:
+        files.append(Path(argv[0]))
+    for p in files:
         with p.open("rb") as f:
             h.update(hashlib.file_digest(f, "sha256").digest())
     return h.hexdigest()
@@ -54,6 +71,7 @@ class Owner:
     def __init__(self, argv):
         if KEY in os.environ:
             raise ValueError(f"{KEY} is private to the launcher")
+        self.transfer = os.environ.pop("DSV41_WEIGHT_TRANSFER", "")
         self.argv = argv
         self.source = identity(argv)
         self.fd = None
@@ -69,7 +87,7 @@ class Owner:
     def spawn(self):
         if self.engine is not None or self.exit:
             raise RuntimeError("rank not stopped")
-        if self.generation == 0:
+        if self.generation == 0 and self.fd is None:
             fd = self.to_child.fileno()
             value = f"publish:{fd}"
         else:
@@ -117,7 +135,12 @@ class Owner:
         elif verb != "status":
             if not key or key != self.ticket or time.monotonic() >= self.expires:
                 raise ValueError("unprepared command")
-            if verb == "stop":
+            if verb == "export":
+                if self.engine is None or self.engine.poll() is not None or identity(self.argv) != self.source:
+                    raise ValueError("rank changed during transfer")
+                handoff.transfer(key, identity(self.argv, portable=True), self.layout, self.fd)
+                emit("exported", layout=self.layout)
+            elif verb == "stop":
                 self.halt()
             elif verb == "start":
                 if self.source != identity(self.argv):
@@ -143,7 +166,13 @@ class Owner:
             listen.bind(str(SOCKET))
             listen.listen(2)
             sel.register(listen, selectors.EVENT_READ)
-            sel.register(self.from_child, selectors.EVENT_READ)
+            if self.transfer:
+                # Fail closed. A second cold allocation would exhaust unified memory.
+                self.fd, self.layout = handoff.transfer(self.transfer, identity(self.argv, portable=True))
+                self.from_child.close()
+                emit("imported", layout=self.layout, source=self.source)
+            else:
+                sel.register(self.from_child, selectors.EVENT_READ)
             self.spawn()
             while not self.exit:
                 if self.ticket and time.monotonic() > self.expires:

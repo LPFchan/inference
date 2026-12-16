@@ -1,0 +1,34 @@
+--- a/start.sh
++++ b/start.sh
+@@ -107,4 +107,5 @@
+ done
+
++bank_ticket=
+ if (( ! DRY )); then
+   if exists_here || exists_worker 1; then ./stop.sh; fi
+@@ -113,4 +114,17 @@
+   if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
+     die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
++  fi
++  # One shot, created after both rank-local relays confirmed their sealed 99.3 GiB.
++  # Only credit the occupied whole GiB against the pre-launch free-memory check.
++  marker="${XDG_RUNTIME_DIR:-/run/user/$UID}/dsv41-1214-weight-transfer"
++  if [[ -f "$marker" ]]; then
++    read -r bank_ticket bank_image deadline < "$marker"
++    rm -- "$marker"
++    [[ "$bank_ticket" =~ ^[a-f0-9]{32}$ && "$IMAGE" == "$bank_image" &&
++       "$deadline" =~ ^[0-9]+$ && "$deadline" -gt "$(date +%s)" ]] || die "Expired or incompatible transfer"
++    socket=".bank-$bank_ticket/socket"
++    [[ -S "$SESSIONS_DIR/$socket" ]] && worker 1 "test -S '$WORKER_SESSIONS_DIR/$socket'" || die "Missing weight relay"
++    (( MIN_AVAIL_GIB > 99 )) || die "Unexpected memory threshold"
++    MIN_AVAIL_GIB=$((MIN_AVAIL_GIB - 99))
+   fi
+   if (( MIN_AVAIL_GIB > 0 )); then
+@@ -152,4 +166,7 @@
+
+ dsv41_engine_env ENGINE_ENV
++if [[ -n "$bank_ticket" ]]; then
++  ENGINE_ENV+=("DSV41_WEIGHT_TRANSFER=$bank_ticket")
++fi
+ MASTER_IP="${LINK_HEAD_ADDR[1]:-$MASTER_ADDR}"
+ ENGINE_ENV+=("TF_TP_MASTER=$MASTER_IP" "TF_TP_PORT=$MASTER_PORT" "TF_TP_DEVICE=0")
