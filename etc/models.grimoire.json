@@ -911,6 +911,7 @@
         "DeepSeek-V4.1-Flash-1017"
       ],
       "backend": "vllm-remote",
+      "family": "deepseek-v4.1",
       "remote-url": "http://spark2.tail.lost.plus:8891",
       "backend-model-id": "DeepSeek-V4.1-Flash-1214",
       "capabilities": [
@@ -1039,6 +1040,15 @@
         "low",
         "high",
         "xhigh"
+      ],
+      "vllm-default-effort": "high"
+    },
+    "deepseek-v4.1": {
+      "vllm-reasoning-efforts": [
+        "none",
+        "low",
+        "high",
+        "max"
       ],
       "vllm-default-effort": "high"
     },
