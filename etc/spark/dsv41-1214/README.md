@@ -8,6 +8,20 @@ the requested name in responses. Check the backend's health and token counters
 to identify local traffic. Both names retain the OpenCode Go fallback. Its
 `deepseek-v4.1-flash` is a floating hosted model without the local Keys edit.
 
+## Reasoning effort
+
+Chat reads `reasoning.supported_efforts` and `reasoning.default_effort`
+from Grimoire's `/v1/models`. Both model names accept the top-level
+`reasoning_effort` field. Choosing Off sends `none` and disables thinking.
+TensorFold renders `low`, `high` (default), and `max` as 50, 75, and 100
+on its effort scale. These values guide reasoning within the same
+400,000-token request limit.
+
+The picker shows one choice per distinct prompt. After an engine change,
+compare `/apply-template` on the Spark with
+[DeepSeek's 1214 template](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/chat_template.jinja#L27).
+Both map `minimal` to `low`, and `medium` and `xhigh` to `high`.
+
 ## Build inputs on spark2
 
 - [Mia EXL3](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw/tree/d6b31baf100cc5952ca854a1111f7bbf0bf7545f), 41 verified weight shards.

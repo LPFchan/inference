@@ -99,6 +99,21 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
         malformed = self.make_registry({"bad-remote": base}, {"qwen": {"vllm-reasoning-efforts": "xhigh"}})
         self.assertEqual(malformed.model_metadata("bad-remote")["reasoning"], {})
 
+    def test_flash_1214_advertises_distinct_tensorfold_efforts(self):
+        path = Path(__file__).resolve().parents[1] / "etc/models.grimoire.json"
+        seed = json.loads(path.read_text())
+        registry = self.make_registry(seed["models"], seed["family_defaults"])
+        model = registry.model_metadata("DeepSeek-V4.1-Flash-1214")
+        self.assertEqual(
+            model["reasoning"],
+            {
+                "supported_efforts": ["none", "low", "high", "max"],
+                "default_effort": "high",
+                "default_enabled": True,
+                "mandatory": False,
+            },
+        )
+
     def test_malformed_or_conflicting_reasoning_configuration_is_unknown(self):
         registry = self.make_registry(
             {
