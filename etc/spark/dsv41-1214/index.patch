@@ -1,0 +1,202 @@
+--- a/src/tensorfold/families/deepseek_v41/cuda/csa2/attn_pf.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/csa2/attn_pf.py
+@@ -70,6 +70,23 @@
+
+
+ @triton.jit
++def _dsfp4_rows(V, rows, ok, d, vs):
++    """Split main KV. Each 16-bit word holds two E2M1 codes and their shared E4M3 scale.
++    The rotated tail has already been expanded to BF16 by the gather kernel."""
++    base = (V + rows[:, None] * vs).to(tl.pointer_type(tl.uint16))
++    word = tl.load(base + (d[None, :] // 2), mask=ok[:, None] & (d[None, :] < 448), other=0)
++    code = (word.to(tl.int32) >> (4 * (d[None, :] & 1))) & 15
++    mag = code & 7
++    # E2M1 magnitudes in units of one half are 0,1,2,3,4,6,8,12.
++    twice = tl.where(mag < 4, mag, (2 + (mag & 1)) << tl.maximum((mag >> 1) - 1, 0))
++    val = tl.where((code & 8) != 0, -twice, twice).to(tl.float32) * 0.5
++    sc = (word >> 8).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
++    rope = (V + rows[:, None] * vs + 448).to(tl.pointer_type(tl.bfloat16))
++    tail = tl.load(rope + tl.maximum(d[None, :] - 448, 0), mask=ok[:, None] & (d[None, :] >= 448), other=0.0)
++    return tl.where(d[None, :] < 448, val * sc, tail.to(tl.float32)).to(tl.bfloat16)
++
++
++@triton.jit
+ def _fused(Q, CV, CSC, cvs, css, TOK, t_stride, CNT, SV, SSC, svs, sss, LO, POS, SINK, CS, cs_stride, OUT,
+            H: tl.constexpr, KT: tl.constexpr, BMQ: tl.constexpr, SCALE: tl.constexpr, RING: tl.constexpr,
+            WINDOW: tl.constexpr, COMP: tl.constexpr, PT=None, PSH: tl.constexpr = 0, HG: tl.constexpr = 0, OR=0):
+@@ -94,7 +111,7 @@
+             tok = tl.load(TOK + r.to(tl.int64) * t_stride + idx, mask=ok, other=0).to(tl.int64)
+             ok = ok & (tok >= 0)
+             rows = RW.prow(tl.where(ok, tok, 0), PT, PSH, ok)
+-            kv = RW.load_rows(CV, CSC, rows, ok, d, cvs, css)
++            kv = _dsfp4_rows(CV, rows, ok, d, cvs)
+             m, l, o = _tile(q, kv, m, l, o, ok[None, :], SCALE)
+     pos = tl.load(POS) + r
+     lo = tl.maximum(tl.load(LO + r), pos - (WINDOW - 1))
+--- a/src/tensorfold/families/deepseek_v41/cuda/csa2/compress.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/csa2/compress.py
+@@ -97,6 +97,9 @@
+         pooled = (ka * wa + kb * wb) / (wa + wb)
+     else:
+         pooled = tl.load(BUF + (OFF + r).to(tl.int64) * b_stride + d).to(tl.float32)
++    # DeepSeek 1214 normalizes in float after casting each pooled row back
++    # to the activation dtype. The ratio-one projection also returns BF16.
++    pooled = pooled.to(tl.bfloat16).to(tl.float32)
+     var = tl.sum(pooled * pooled, 0) / 512.0
+     y = pooled * tl.rsqrt(var + EPS) * tl.load(W + d).to(tl.float32)
+     tl.store(LAT + r.to(tl.int64) * 512 + d, y.to(tl.bfloat16))
+@@ -162,6 +165,25 @@
+
+
+ @triton.jit
++def store_main(V, S, row, x, VS, SS):
++    # Reference 1214 quantizes post-RoPE BF16 in groups of 16. E4M3 scales
++    # are exact in FP32, as are their products with all E2M1 midpoints.
++    f = tl.reshape(x.to(tl.bfloat16).to(tl.float32), (32, 16))
++    peak = tl.maximum(tl.max(tl.abs(f), 1), 6.0 / 512.0)
++    scale = tl.div_rn(peak, tl.full((32,), 6.0, tl.float32)).to(tl.float8e4nv)
++    s = scale.to(tl.float32)[:, None]
++    a = tl.abs(f)
++    c = (a > s * 0.25).to(tl.int32) + (a >= s * 0.75).to(tl.int32)
++    c += (a > s * 1.25).to(tl.int32) + (a >= s * 1.75).to(tl.int32)
++    c += (a > s * 2.5).to(tl.int32) + (a >= s * 3.5).to(tl.int32)
++    c += (a > s * 5.0).to(tl.int32)
++    c |= (f.to(tl.int32, bitcast=True) >> 28) & 8
++    even, odd = tl.split(tl.reshape(c, (256, 2)))
++    tl.store(V + row * VS + tl.arange(0, 256), (even | (odd << 4)).to(tl.uint8))
++    tl.store(S + row * SS + tl.arange(0, 32), scale.to(tl.uint8, bitcast=True))
++
++
++@triton.jit
+ def _kv_store(LAT, l_stride, CS, cs_stride, V, S, v_stride, s_stride, POS, RATIO: tl.constexpr, RING: tl.constexpr,
+               PT=None, PSH: tl.constexpr = 0, SL=None, PTS=0, ROWS: tl.constexpr = False, PDL: tl.constexpr = False):
+     """Program r: the row of window row r (position q = P + r). RATIO 0: an SWA row, RoPE at q, ring slot
+@@ -198,7 +220,10 @@
+             row = R.prow((q // RATIO).to(tl.int64), PT, PSH, None)
+     c, s = R.cos_sin(CS, at, cs_stride, 256, 32)
+     x = R.rope_pairs(x, c, s, False)
+-    R.store_row(V, S, row, x, d, v_stride, s_stride)
++    if RATIO > 0:
++        store_main(V, S, row, x, v_stride, s_stride)
++    else:
++        R.store_row(V, S, row, x, d, v_stride, s_stride)
+
+
+ def kv_store(lat: torch.Tensor, cs: torch.Tensor, values, scales, pos: torch.Tensor, n: int, ratio: int,
+--- a/src/tensorfold/families/deepseek_v41/cuda/csa2/rows.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/csa2/rows.py
+@@ -90,15 +90,58 @@
+
+
+ @triton.jit
++def mx_codes(x):
++    # Rows of 32 post-RoPE BF16 values. DeepSeek fast_round_scale(x, 1/6).
++    f = x.to(tl.float32)
++    amax = tl.maximum(tl.max(tl.abs(f), 1), 7.052966104933725e-38)
++    bits = (amax * (1.0 / 6.0)).to(tl.int32, bitcast=True)
++    e = (bits >> 23) + ((bits & 8388607) != 0).to(tl.int32)
++    inv = ((254 - e) << 23).to(tl.float32, bitcast=True)
++    a = tl.abs(f) * inv[:, None]
++    # Nearest-even at all seven E2M1 boundaries, preserving signed zero.
++    c = (a > 0.25).to(tl.int32) + (a >= 0.75).to(tl.int32) + (a > 1.25).to(tl.int32)
++    c += (a >= 1.75).to(tl.int32) + (a > 2.5).to(tl.int32)
++    c += (a >= 3.5).to(tl.int32) + (a > 5.0).to(tl.int32)
++    return c | ((f.to(tl.int32, bitcast=True) >> 28) & 8), e
++
++
++@triton.jit
++def mx_values(code, e):
++    mag = code & 7
++    twice = tl.where(mag < 4, mag, (2 + (mag & 1)) << tl.maximum((mag >> 1) - 1, 0))
++    val = (twice.to(tl.float32) * 0.5).to(tl.int32, bitcast=True)
++    signed = (val | ((code & 8) << 28)).to(tl.float32, bitcast=True)
++    return (signed * (e << 23).to(tl.float32, bitcast=True)).to(tl.bfloat16)
++
++
++@triton.jit
++def mx_query(x, B: tl.constexpr):
++    c, e = mx_codes(tl.reshape(x, (B * 2, 32)))
++    return tl.reshape(mx_values(c, e[:, None]), (B, 64))
++
++
++@triton.jit
++def mx_store(IK, row, k):
++    c, e = mx_codes(tl.reshape(k, (4, 32)))
++    even, odd = tl.split(tl.reshape(c, (64, 2)))
++    tl.store(IK + row * 68 + tl.arange(0, 64), (even | (odd << 4)).to(tl.uint8))
++    tl.store(IK + row * 68 + 64 + tl.arange(0, 4), e.to(tl.uint8))
++
++
++@triton.jit
++def mx_load(IK, jr, ok, d):
++    base = IK + jr[:, None] * 68
++    b = tl.load(base + (d[None, :] // 2), mask=ok[:, None], other=0).to(tl.int32)
++    e = tl.load(base + 64 + (d[None, :] // 32), mask=ok[:, None], other=127).to(tl.int32)
++    return mx_values((b >> ((d[None, :] & 1) * 4)) & 15, e)
++
++
++@triton.jit
+ def load_keys(IK, jr, ok, d, D: tl.constexpr, KFP8: tl.constexpr):
+-    """Index keys at physical rows ``jr`` [n] (masked by ``ok``) as bf16 [n, D]: bf16 rows of D, or (KFP8) the kit's
+-    per-token FP8 rows of D + 4 bytes (e4m3 values, then the fp32 power-of-two scale): e4m3 x scale is a bf16 value,
+-    so the scoring tile holds the dequantized keys exactly."""
+-
++    """The KFP8 ABI flag selects packed index storage. This image uses MXFP4, 68 bytes per key."""
+     if KFP8:
+-        b = tl.load(IK + jr[:, None] * (D + 4) + d[None, :], mask=ok[:, None], other=0)
+-        sc = tl.load((IK + jr * (D + 4) + D).to(tl.pointer_type(tl.float32)), mask=ok, other=0.0)
+-        k = (b.to(tl.float8e4nv, bitcast=True).to(tl.float32) * sc[:, None]).to(tl.bfloat16)
++        tl.static_assert(D == 128)
++        k = mx_load(IK, jr, ok, d)
+     else:
+         k = tl.load(IK + jr[:, None] * D + d[None, :], mask=ok[:, None], other=0.0).to(tl.bfloat16)
+     return k
+@@ -106,15 +149,10 @@
+
+ @triton.jit
+ def store_key(IK, row, k, d, D: tl.constexpr, KFP8: tl.constexpr):
+-    """Key ``k`` [D] (bf16 values) to physical row ``row``: bf16, or (KFP8) e4m3 of k x 2^-e + 2^e (fp32) with e the
+-    smallest integer such that max(max |k|, 1e-4) <= 448 x 2^e (``fmt.key_quant``, the kit's per-token key)."""
+-
++    """The KFP8 ABI flag selects packed index storage. This image uses MXFP4, 68 bytes per key."""
+     if KFP8:
+-        x = k.to(tl.float32)
+-        e = tile_exponent(tl.maximum(tl.max(tl.abs(x), 0), 1e-4))
+-        q = e4m3_rne(x * pow2(-e))
+-        tl.store(IK + row * (D + 4) + d, q.to(tl.uint8, bitcast=True))
+-        tl.store((IK + row * (D + 4) + D).to(tl.pointer_type(tl.float32)), pow2(e))
++        tl.static_assert(D == 128)
++        mx_store(IK, row, k)
+     else:
+         tl.store(IK + row * D + d, k.to(tl.bfloat16))
+
+--- a/src/tensorfold/families/deepseek_v41/cuda/rope_fused.py
++++ b/src/tensorfold/families/deepseek_v41/cuda/rope_fused.py
+@@ -22,6 +22,7 @@
+ import triton.language as tl
+
+ from . import pdl as P
++from .csa2.rows import mx_query
+ from .pdl import gdc_launch_dependents, gdc_wait
+
+ LAUNCH = {"enable_fp_fusion": False}
+@@ -61,8 +62,17 @@
+     od = tl.load(xr + NOPE + 2 * j[None, :] + 1, mask=m, other=0.0).to(tl.float32)
+     a = ev * cs[None, :] - od * sn[None, :]
+     b = od * cs[None, :] + ev * sn[None, :]
+-    tl.store(orow + NOPE + 2 * j[None, :], a.to(tl.bfloat16), mask=m)
+-    tl.store(orow + NOPE + 2 * j[None, :] + 1, b.to(tl.bfloat16), mask=m)
++    if NOPE == 64 and not INV:
++        # Only the index query has width 128. Quantize both 64-wide halves
++        # once, after rotary rounding, before the first score tile reads them.
++        tl.static_assert(NB == 64 and HALF == 32)
++        plain = tl.load(xr + d[None, :], mask=m, other=0.0)
++        rot = tl.reshape(tl.join(a.to(tl.bfloat16), b.to(tl.bfloat16)), (BH, 64))
++        tl.store(orow + d[None, :], mx_query(plain, BH), mask=m)
++        tl.store(orow + NOPE + d[None, :], mx_query(rot, BH), mask=m)
++    else:
++        tl.store(orow + NOPE + 2 * j[None, :], a.to(tl.bfloat16), mask=m)
++        tl.store(orow + NOPE + 2 * j[None, :] + 1, b.to(tl.bfloat16), mask=m)
+
+
+ def apply(x: torch.Tensor, cs: torch.Tensor, positions: torch.Tensor, rope_dim: int,

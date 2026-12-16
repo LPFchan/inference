@@ -1,0 +1,622 @@
+--- a/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
++++ b/zig/kernels/cuda/deepseek_v41/attn_cuda.cu
+@@ -9,6 +9,7 @@
+ #include <cuda_bf16.h>
+ #include <cuda_fp16.h>
+ #include "common/qmm_frag.cuh"
++#include "dsfp4.cuh"
+
+ namespace dsv41_attn {
+
+@@ -99,6 +100,7 @@
+ __device__ __forceinline__ uint32_t pair_k(const uint8_t* sm, int key, int k) {
+     if (k < NOPE) {
+         const uint32_t two = *reinterpret_cast<const uint16_t*>(sm + SM_KV + swz(key, k));
++        if (sm[SM_SC + key * SB] == 255) return dsfp4::pair(two);
+         const float s = pow2b(sm[SM_SC + key * SB + (k >> 6)]);
+         return deq2(two, s, s);
+     }
+@@ -108,6 +110,8 @@
+ // value (key, n) of the staged rows as a bf16 bit pattern / its e4m3 byte (PV's B operand: k along the keys)
+ __device__ __forceinline__ uint32_t pair_n(const uint8_t* sm, int k0, int k1, int n) {
+     if (n < NOPE) {
++        if (sm[SM_SC + k0 * SB] == 255 || sm[SM_SC + k1 * SB] == 255)
++            return dsfp4::columnAt(sm + SM_KV + swz(k0, n & ~1), sm + SM_KV + swz(k1, n & ~1), n);
+         const uint32_t two = sm[SM_KV + swz(k0, n)] | (static_cast<uint32_t>(sm[SM_KV + swz(k1, n)]) << 8);
+         return deq2(two, pow2b(sm[SM_SC + k0 * SB + (n >> 6)]), pow2b(sm[SM_SC + k1 * SB + (n >> 6)]));
+     }
+--- a/zig/kernels/cuda/deepseek_v41/attn_split.cuh
++++ b/zig/kernels/cuda/deepseek_v41/attn_split.cuh
+@@ -64,6 +64,7 @@
+     using G = Split<P>;
+     if (k < NOPE) {
+         const uint32_t two = *reinterpret_cast<const uint16_t*>(sm + G::SM_KS + swz16(key, k, VB));
++        if (sm[G::SM_SC + ck * SB] == 255) return dsfp4::pair(two);
+         const float s = pow2b(sm[G::SM_SC + ck * SB + (k >> 6)]);
+         return deq2(two, s, s);
+     }
+@@ -85,6 +86,8 @@
+     using G = Split<P>;
+     if (n < NOPE) {
+         const int x = n - x0;
++        if (sm[G::SM_SC + k0 * SB] == 255 || sm[G::SM_SC + k1 * SB] == 255)
++            return dsfp4::columnAt(sm + G::SM_KP + swz16(k0, x & ~1, G::SLB), sm + G::SM_KP + swz16(k1, x & ~1, G::SLB), n);
+         const uint32_t two = sm[G::SM_KP + swz16(k0, x, G::SLB)] |
+                              (static_cast<uint32_t>(sm[G::SM_KP + swz16(k1, x, G::SLB)]) << 8);
+         return deq2(two, pow2b(sm[G::SM_SC + k0 * SB + (n >> 6)]), pow2b(sm[G::SM_SC + k1 * SB + (n >> 6)]));
+@@ -344,6 +347,7 @@
+     using G = Split<2>;
+     if (k < NOPE) {
+         const uint32_t two = *reinterpret_cast<const uint16_t*>(sm + G::SM_LF + swz16(key, k, VB));
++        if (sm[G::SM_SC + ck * SB] == 255) return dsfp4::pair(two);
+         const float s = pow2b(sm[G::SM_SC + ck * SB + (k >> 6)]);
+         return deq2(two, s, s);
+     }
+@@ -353,6 +357,8 @@
+ __device__ __forceinline__ uint32_t spair_n2_local(const uint8_t* sm, int lk0, int lk1, int ck0, int ck1, int n) {
+     using G = Split<2>;
+     if (n < NOPE) {
++        if (sm[G::SM_SC + ck0 * SB] == 255 || sm[G::SM_SC + ck1 * SB] == 255)
++            return dsfp4::columnAt(sm + G::SM_LF + swz16(lk0, n & ~1, VB), sm + G::SM_LF + swz16(lk1, n & ~1, VB), n);
+         const uint32_t two = sm[G::SM_LF + swz16(lk0, n, VB)] |
+                              (static_cast<uint32_t>(sm[G::SM_LF + swz16(lk1, n, VB)]) << 8);
+         return deq2(two, pow2b(sm[G::SM_SC + ck0 * SB + (n >> 6)]), pow2b(sm[G::SM_SC + ck1 * SB + (n >> 6)]));
+@@ -366,6 +372,8 @@
+     using G = Split<2>;
+     if (n < NOPE) {
+         const int x = n - x0;
++        if (sm[G::SM_SC + ck0 * SB] == 255 || sm[G::SM_SC + ck1 * SB] == 255)
++            return dsfp4::columnAt(sm + G::SM_RS + swz16(rk0, x & ~1, G::SLB), sm + G::SM_RS + swz16(rk1, x & ~1, G::SLB), n);
+         const uint32_t two = sm[G::SM_RS + swz16(rk0, x, G::SLB)] |
+                              (static_cast<uint32_t>(sm[G::SM_RS + swz16(rk1, x, G::SLB)]) << 8);
+         return deq2(two, pow2b(sm[G::SM_SC + ck0 * SB + (n >> 6)]), pow2b(sm[G::SM_SC + ck1 * SB + (n >> 6)]));
+@@ -751,8 +759,13 @@
+             if (k4 < NOPE) {
+                 const uint32_t b = *reinterpret_cast<const uint32_t*>(sm + G::SM_KS + swz16(key, k4, VB));
+                 const float sc = pow2b(sm[G::SM_SC + (key + G::KS * k) * SB + (k4 >> 6)]);
+-                w0 = deq2(b & 0xffffu, sc, sc);
+-                w1 = deq2(b >> 16, sc, sc);
++                if (c < NCOMP) {
++                    w0 = dsfp4::pair(b);
++                    w1 = dsfp4::pair(b >> 16);
++                } else {
++                    w0 = deq2(b & 0xffffu, sc, sc);
++                    w1 = deq2(b >> 16, sc, sc);
++                }
+             } else {
+                 const uint2 b = *reinterpret_cast<const uint2*>(sm + G::SM_KS + swz16(key, NOPE + 2 * (k4 - NOPE), VB));
+                 w0 = b.x;
+@@ -831,7 +844,8 @@
+                 const uint32_t b1 = *reinterpret_cast<const uint32_t*>(sm + G::SM_KP + swz16(k1, n - x0, G::SLB));
+                 const float s0 = pow2b(sm[G::SM_SC + k0 * SB + (n >> 6)]), s1 = pow2b(sm[G::SM_SC + k1 * SB + (n >> 6)]);
+ #pragma unroll
+-                for (int e = 0; e < 4; ++e) o[e] = deq2(((b0 >> (8 * e)) & 0xffu) | (((b1 >> (8 * e)) & 0xffu) << 8), s0, s1);
++                for (int e = 0; e < 4; ++e) o[e] = c < NCOMP ?
++                    dsfp4::column(b0 >> (16*(e/2)), b1 >> (16*(e/2)), e) : deq2(((b0 >> (8 * e)) & 0xffu) | (((b1 >> (8 * e)) & 0xffu) << 8), s0, s1);
+             } else {
+                 const uint2 a0 = *reinterpret_cast<const uint2*>(sm + G::SM_KP + swz16(k0, col2byte(n) - x0, G::SLB));
+                 const uint2 a1 = *reinterpret_cast<const uint2*>(sm + G::SM_KP + swz16(k1, col2byte(n) - x0, G::SLB));
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/dsfp4.cuh
+@@ -0,0 +1,28 @@
++#pragma once
++#include <cuda_bf16.h>
++#include <cuda_fp4.h>
++#include <cuda_fp8.h>
++#include <cstdint>
++namespace dsfp4 {
++__device__ __forceinline__ float2 values(uint32_t word) {
++    __nv_fp8_e4m3 scale;
++    scale.__x = uint8_t(word >> 8);
++    const float2 x = __half22float2(__half2(__nv_cvt_fp4x2_to_halfraw2(uint8_t(word),__NV_E2M1)));
++    return make_float2(x.x * float(scale), x.y * float(scale));
++}
++__device__ __forceinline__ uint32_t bf(float a, float b) {
++    __nv_bfloat162 x = __floats2bfloat162_rn(a,b);
++    return __bfloat16_as_ushort(x.x) | (uint32_t(__bfloat16_as_ushort(x.y)) << 16);
++}
++__device__ __forceinline__ uint32_t pair(uint32_t word) {
++    const float2 v = values(word);
++    return bf(v.x, v.y);
++}
++__device__ __forceinline__ uint32_t column(uint32_t a, uint32_t b, int n) {
++    const float2 x = values(a), y = values(b);
++    return (n & 1) ? bf(x.y, y.y) : bf(x.x, y.x);
++}
++__device__ __forceinline__ uint32_t columnAt(const uint8_t* a, const uint8_t* b, int n) {
++    return column(*reinterpret_cast<const uint16_t*>(a), *reinterpret_cast<const uint16_t*>(b), n);
++}
++} // namespace dsfp4
+--- a/zig/kernels/cuda/deepseek_v41/kvsplit.cu
++++ b/zig/kernels/cuda/deepseek_v41/kvsplit.cu
+@@ -1,10 +1,10 @@
+-// Split KV exchange copies (reference: kv/split.zig HostKernels): pure 8-byte-word copies, bit-exact, graph-capturable.
++// Expand only selected NVFP4 records into the 584-byte exchange format.
+
+ // dense: selected rows packed in list order; gather: rows phys[i]; pack (TF_DSV41_KV_SPLIT_COMPACT): owned rows first.
+
+ // pack: one launch for world <= 8, block b counts owners before its 256 entries; the last block writes lens.
+
+-#include <cstdint>
++#include "nvfp4.cuh"
+
+ namespace dsv41_kvsplit {
+
+@@ -35,8 +35,7 @@
+         const long long s = a.rslot ? (long long)a.rslot[i / a.k] : 0;
+         const uint32_t local = (uint32_t)a.table[s * a.pts + (t >> a.psh)];
+         const unsigned long long row = ((unsigned long long)local << a.psh) | (t & ((1u << a.psh) - 1u));
+-        const uint64_t* src = reinterpret_cast<const uint64_t*>(a.base + row * a.row_bytes);
+-        reinterpret_cast<uint64_t*>(a.send + (unsigned long long)i * a.row_bytes)[q] = src[q];
++        reinterpret_cast<uint64_t*>(a.send + (unsigned long long)i * a.row_bytes)[q] = nvkv::unpack(a.base, row, q);
+         if (q == 0) a.tok[i] = sv < 0 ? -1 : (int)((long long)((t >> a.psh) % a.world) * n + i);
+     }
+ }
+@@ -133,8 +132,7 @@
+     for (uint32_t w = tid; w < mine * wpr; w += kPackThreads) {
+         const uint32_t j = w / wpr;
+         const uint32_t q = w - j * wpr;
+-        const uint64_t* src = reinterpret_cast<const uint64_t*>(a.base + s_row[j] * a.row_bytes);
+-        reinterpret_cast<uint64_t*>(a.send + (first + j) * a.row_bytes)[q] = src[q];
++        reinterpret_cast<uint64_t*>(a.send + (first + j) * a.row_bytes)[q] = nvkv::unpack(a.base, s_row[j], q);
+     }
+
+     // 4. the last block has counted every entry
+@@ -146,6 +144,7 @@
+     }
+ }
+
++// longpf.merge gathers raw int64 score keys. Its input never holds compressed KV.
+ __global__ void __launch_bounds__(256) gather_kernel(const uint8_t* __restrict__ base, uint32_t row_bytes,
+                                                      const uint32_t* __restrict__ phys, uint32_t n,
+                                                      uint8_t* __restrict__ send) {
+@@ -156,6 +155,19 @@
+         const uint32_t q = (uint32_t)(w - i * wpr);
+         const uint64_t* src = reinterpret_cast<const uint64_t*>(base + (unsigned long long)phys[i] * row_bytes);
+         reinterpret_cast<uint64_t*>(send + (unsigned long long)i * row_bytes)[q] = src[q];
++    }
++}
++
++// Only the split cache union converts packed NVFP4 to the attention exchange.
++extern "C" __global__ void __launch_bounds__(256) nvkv_gather(const uint8_t* __restrict__ base, uint32_t row_bytes,
++                                                     const uint32_t* __restrict__ phys, uint32_t n,
++                                                     uint8_t* __restrict__ send) {
++    const uint32_t wpr = row_bytes >> 3;
++    const long long words = (long long)n * wpr;
++    for (long long w = (long long)blockIdx.x * blockDim.x + threadIdx.x; w < words; w += (long long)gridDim.x * blockDim.x) {
++        const long long i = w / wpr;
++        const uint32_t q = (uint32_t)(w - i * wpr);
++        reinterpret_cast<uint64_t*>(send + (unsigned long long)i * row_bytes)[q] = nvkv::unpack(base, (unsigned long long)phys[i], q);
+     }
+ }
+
+@@ -250,8 +262,7 @@
+     for (uint32_t w = tid; w < mine * wpr; w += kPackThreads) {
+         const uint32_t j = w / wpr;
+         const uint32_t q = w - j * wpr;
+-        const uint64_t* src = reinterpret_cast<const uint64_t*>(a.base + s_row[j] * a.row_bytes);
+-        reinterpret_cast<uint64_t*>(a.send + (first + j) * a.row_bytes)[q] = src[q];
++        reinterpret_cast<uint64_t*>(a.send + (first + j) * a.row_bytes)[q] = nvkv::unpack(a.base, s_row[j], q);
+     }
+     if (blockIdx.x == gridDim.x - 1 && tid < W) {
+         uint32_t total = s_before[tid];
+@@ -297,8 +308,7 @@
+         const uint32_t lp = a.rank + a.world * (i >> a.psh);
+         if (lp >= a.pages) continue;
+         const unsigned long long row = ((unsigned long long)(uint32_t)a.table[lp] << a.psh) | (i & mask);
+-        const uint64_t* src = reinterpret_cast<const uint64_t*>(a.base + row * a.row_bytes);
+-        reinterpret_cast<uint64_t*>(a.send + (unsigned long long)i * a.row_bytes)[q] = src[q];
++        reinterpret_cast<uint64_t*>(a.send + (unsigned long long)i * a.row_bytes)[q] = nvkv::unpack(a.base, row, q);
+     }
+ }
+
+--- /dev/null
++++ b/zig/kernels/cuda/deepseek_v41/nvfp4.cuh
+@@ -0,0 +1,62 @@
++#pragma once
++#include <cuda_bf16.h>
++#include <cuda_fp4.h>
++#include <cuda_fp8.h>
++#include <cstdint>
++
++// 1214 main KV after RoPE. Same E2M1 / E4M3 groups of 16 on all 512 channels.
++#include "dsfp4.cuh"
++namespace nvkv {
++constexpr unsigned stride = 288;
++__device__ __forceinline__ float max8(float x) {
++    for (int delta = 4; delta; delta >>= 1)
++        x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, delta));
++    return x;
++}
++extern "C" __global__ void nvkv_store(const __nv_bfloat16* lat, const float* cs,
++    uint8_t* pool, const void* positions, const int* table, const int64_t* slots,
++    int pts, int ratio, int discard) {
++    const int r = blockIdx.x, t = threadIdx.x;
++    const int slot = slots ? int(slots[r]) : 0;
++    if (slot < 0) return;
++    const int pos = slots ? int(static_cast<const int64_t*>(positions)[r])
++                          : *static_cast<const int*>(positions) + r;
++    if (pos < 0 || (ratio == 2 && !(pos & 1))) return;
++    const int page = table[slot * pts + (pos >> 8)];
++    if (page < 0 || page >= discard) return;
++    const int64_t row = (int64_t(page) * 256 + (pos & 255)) / ratio;
++    uint8_t* dst = pool + row * stride;
++    float2 x = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162*>(lat)[r*256+t]);
++    if (t >= 224) {
++        const float* angle = cs + int64_t(pos / ratio * ratio) * 64 + t - 224;
++        const float c = angle[0], s = angle[32];
++        // The released model rounds rotated channels back to BF16 before FP4.
++        x = __bfloat1622float2(__floats2bfloat162_rn(
++            __fmaf_rn(x.x,c,-__fmul_rn(x.y,s)), __fmaf_rn(x.x,s,__fmul_rn(x.y,c))));
++    }
++    float peak = max8(fmaxf(fabsf(x.x),fabsf(x.y)));
++    const __nv_fp8_e4m3 scale(__fdiv_rn(fmaxf(peak,6.f/512.f),6.f));
++    if (!(t & 7)) dst[256 + t/8] = scale.__x;
++    const float2 y = make_float2(__fdiv_rn(x.x,float(scale)), __fdiv_rn(x.y,float(scale)));
++    dst[t] = __nv_cvt_float2_to_fp4x2(y,__NV_E2M1,cudaRoundNearest);
++}
++
++// Retain the 584-byte split exchange ABI. The first 448 channels travel as
++// little-endian pairs (two nibbles, repeated block scale), followed by
++// 64 expanded BF16 channels. Tag main-cache rows apart from FP8 SWA.
++__device__ __forceinline__ uint64_t unpack(const uint8_t* base, uint64_t row, unsigned q) {
++    const uint8_t* src = base + row * stride;
++    if (q < 56) {
++        uint32_t v = reinterpret_cast<const uint32_t*>(src)[q];
++        uint64_t data = (uint64_t(v & 255)) | (uint64_t(v & 0xff00) << 8) |
++                        (uint64_t(v & 0xff0000) << 16) | (uint64_t(v >> 24) << 48);
++        return data | (uint64_t(src[256 + q/2]) * 0x0100010001000100ULL);
++    }
++    if (q < 72) {
++        unsigned offset = 224 + (q - 56)*2;
++        unsigned sc = unsigned(src[256 + offset/8]) << 8;
++        return dsfp4::pair(sc | src[offset]) | (uint64_t(dsfp4::pair(sc | src[offset+1])) << 32);
++    }
++    return ~uint64_t(0);
++}
++} // namespace nvkv
+--- a/zig/src/families/deepseek_v41/aot_needs.zig
++++ b/zig/src/families/deepseek_v41/aot_needs.zig
+@@ -183,7 +183,7 @@
+         if (try @import("sys").environment.read(?f64, "TF_DSV41_EXPERT_TOPP", null)) |v| o.expert_topp = v;
+         o.limit = try @import("sys").environment.read(i64, "TF_DSV41_CONTEXT", o.limit);
+         o.rope_rows = o.limit + 2048;
+-        if (try knobs.prefillRows(&knobs.env)) |r| o.prefill_rows = r;
++        if (try knobs.prefillRows(&knobs.env)) |r| o.setPrefillRows(r);
+         // TF_DSV41_PF_4K: 4,096-row segments (their Triton variants at those rows), x3gm v2 as apply has it
+         o.pf4k = try knobs.pf4k(&knobs.env);
+         o.gm_v2 = try @import("gm2pf.zig").mode(&knobs.env);
+--- a/zig/src/families/deepseek_v41/block.zig
++++ b/zig/src/families/deepseek_v41/block.zig
+@@ -143,6 +143,14 @@
+     /// a row-mode program (batch.zig, rowmode.zig): row blocks score the context bucket's keys; no streamed top-k
+     rows: bool = false,
+
++    /// In the TP2 Flash service a 1024-token segment fits the expert buffers
++    /// sized for 512 decode rows. Decode runs at most 64 rows. The prefill
++    /// emitter separately checks both shared scratch views against this size.
++    pub fn setPrefillRows(o: *Options, n: u32) void {
++        o.prefill_rows = n;
++        o.expert_rows = if (o.world == 2 and o.format == .exl3 and n == 1024) 512 else 1024;
++    }
++
+     /// TF_DSV41_MHC_DEFER_AT(_ROWS): a program of `rows` rows issues its deferred launches at the next exchange.
+     pub fn holdsDeferred(o: Options, rows: i64) bool {
+         return o.mhc_defer_hold and (o.mhc_defer_hold_rows == 0 or rows <= o.mhc_defer_hold_rows);
+@@ -157,6 +165,18 @@
+         return if (v > 0) v else o.l2pf_budget;
+     }
+ };
++
++test "TP2 Flash expert scratch follows the serving and enumeration segment size" {
++    var o: Options = .{ .world = 2 };
++    o.setPrefillRows(1024);
++    try std.testing.expectEqual(@as(i64, 1024), o.prefill_rows);
++    try std.testing.expectEqual(@as(i64, 512), o.expert_rows);
++    o.setPrefillRows(2048);
++    try std.testing.expectEqual(@as(i64, 1024), o.expert_rows);
++    var other: Options = .{ .world = 1 };
++    other.setPrefillRows(1024);
++    try std.testing.expectEqual(@as(i64, 1024), other.expert_rows);
++}
+
+ /// The paged pool as a window's calls see it: comp rows, index keys, page table and split table (TF_DSV41_KV_SPLIT).
+ pub const Pool = struct {
+@@ -171,8 +191,9 @@
+     /// split's union cap (TF_DSV41_KV_SPLIT_UNION_MIB): the prefill receive buffer's bytes
+     union_cap: i64 = 128 << 20,
+     pub const page: i64 = 256;
+-    pub const row_bytes: i64 = 584;
+-    pub const ik_bytes: i64 = 132;
++    pub const row_bytes: i64 = 584; // split wire format and unsplit FP8 rows
++    pub const stored_bytes: i64 = 288; // 512 E2M1 values and 32 E4M3 scales
++    pub const ik_bytes: i64 = 68;
+
+     /// log2 of a family's rows a page
+     pub fn shift(ratio: i64) i64 {
+--- a/zig/src/families/deepseek_v41/block_attn.zig
++++ b/zig/src/families/deepseek_v41/block_attn.zig
+@@ -60,14 +60,19 @@
+     const p = e.o.pool orelse return .{ .pt = .none, .psh = 0, .vs = 576, .ss = 8 };
+     if (ratio == 0) return .{ .pt = .none, .psh = 0, .vs = 576, .ss = 8 };
+     const tab: []const u8 = if (store and p.split) "s.kv.ct" else "s.kv.pt";
+-    return .{ .pt = try e.buf("{s}", .{tab}, .i32, &.{p.pts}), .psh = Pool.shift(ratio), .vs = Pool.row_bytes, .ss = Pool.row_bytes };
+-}
+-
+-/// A layer's KV rows (576 B) and scales (8 B): SWA ring, contiguous compressed rows, or the pool's 584 B records.
++    const stride = if (store and p.split) Pool.stored_bytes else Pool.row_bytes;
++    return .{ .pt = try e.buf("{s}", .{tab}, .i32, &.{p.pts}), .psh = Pool.shift(ratio), .vs = stride, .ss = stride };
++}
++
++/// Split main KV packs 256 bytes of values and 32 scales. SWA and unsplit rows keep the FP8 layout.
+ pub fn pool(e: *Emitter, L: u32, ratio: i64) ![2]Arg {
+     if (ratio > 0) if (e.o.pool) |p| {
+         const rows = p.comp_pages * @divExact(Pool.page, ratio);
+         const role: calls.Role = .{ .buf = try e.fmt("s.kv.comp.L{d}", .{L}) };
++        if (p.split) return .{
++            try e.view(role, .u8, &.{ rows, 256 }, &.{ Pool.stored_bytes, 1 }, 0),
++            try e.view(role, .u8, &.{ rows, 32 }, &.{ Pool.stored_bytes, 1 }, 256),
++        };
+         return .{ try e.view(role, .u8, &.{ rows, 576 }, &.{ Pool.row_bytes, 1 }, 0), try e.view(role, .u8, &.{ rows, 8 }, &.{ Pool.row_bytes, 1 }, 576) };
+     };
+     const rows: i64 = if (ratio == 0) 2 * @as(i64, e.cfg.window) else @divFloor(e.o.limit, ratio) + 1;
+@@ -109,7 +114,7 @@
+     const sent: i64 = if (small) n * K else @divFloor(p.union_cap, (W + 1) * Pool.row_bytes);
+     const recv = try e.buf("w.kx.recv", .{}, .u8, &.{ W * sent, Pool.row_bytes });
+     const tok = try e.buf("w.kx.tok", .{}, .i32, &.{ n, K });
+-    const comp = try e.buf("s.kv.comp.L{d}", .{src}, .u8, &.{ p.comp_pages * @divExact(Pool.page, ratio), Pool.row_bytes });
++    const comp = try e.buf("s.kv.comp.L{d}", .{src}, .u8, &.{ p.comp_pages * @divExact(Pool.page, ratio), Pool.stored_bytes });
+     try e.glue(if (small) "kx_dense" else "kx_union", &.{
+         sel,                                        comp,
+         try e.buf("s.kv.ct", .{}, .i32, &.{p.pts}), try e.buf("w.kx.send", .{}, .u8, &.{ sent, Pool.row_bytes }),
+--- a/zig/src/families/deepseek_v41/block_prefill_attn.zig
++++ b/zig/src/families/deepseek_v41/block_prefill_attn.zig
+@@ -146,6 +146,13 @@
+     return p;
+ }
+
++fn stash(e: *E) !void {
++    // Short encoder tails can compute the last mHC coefficients on a side
++    // stream. The replay ring reads them before the next mHC site can wait.
++    @import("block_moe.zig").awaitCoefs(e);
++    try e.glue("ced_stash", &try stashArgs(e));
++}
++
+ /// CED's encoder end at the decoder's first layer: its compressor alone, then the stash of the entering rows.
+ pub fn encoderEnd(s: *Seg, L: u32) !void {
+     const e = s.e;
+@@ -153,14 +160,14 @@
+     const p = try s.compProj(L);
+     const segs = s.multi orelse {
+         try s.compress(L, p);
+-        return e.glue("ced_stash", &try stashArgs(e));
++        return stash(e);
+     };
+     // blocks.compress_rows: the projection over every row, then each segment's compressor and stash (replay.encode)
+     const total = e.n;
+     for (segs, 0..) |sp, j| {
+         try s.enter(sp, j);
+         try s.compress(L, try rowsOf(e, p, .f32, e.row0, e.n, p.t.stride[0]));
+-        try e.glue("ced_stash", &try stashArgs(e));
++        try stash(e);
+     }
+     try s.leave(total);
+ }
+--- a/zig/src/families/deepseek_v41/ced_test.zig
++++ b/zig/src/families/deepseek_v41/ced_test.zig
+@@ -258,3 +258,30 @@
+         try testing.expectEqual(2 * dec_layers.len - 1, boundaries);
+     };
+ }
++
++test "CED: the short encoder waits for deferred coefficients before saving the replay ring" {
++    var arena = std.heap.ArenaAllocator.init(testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    var w = try widths(a);
++    var layers: [21]u32 = undefined;
++    for (&layers, 0..) |*l, i| l.* = @intCast(i);
++    for ([_]bool{ false, true }) |delayed| for ([_]i64{ 1, 5, 8, 15, 16, 17 }) |n| {
++        const o: block.Options = .{
++            .limit = limit, .rope_rows = limit + 2048, .world = 2, .pool = poolOf(true),
++            .r1 = true, .mhc_defer = delayed, .mhc_proj_defer = 14, .mhc_proj_min_rows = 6,
++        };
++        const enc = try bp.emitReplay(a, &cfg, &w, o, &layers, n, 1024, .encoder);
++        const stash = enc[enc.len - 1];
++        try testing.expectEqualStrings("glue.ced_stash", stash.name);
++        var pending = false;
++        for (enc[0 .. enc.len - 1]) |call| {
++            if (call.defer_join) pending = false;
++            if (call.defer_side) pending = true;
++        }
++        try testing.expectEqual(delayed and n <= 16, pending);
++        try testing.expectEqual(pending, stash.defer_join);
++        try testing.expect(!stash.side and !stash.defer_side);
++    };
++}
+--- a/zig/src/families/deepseek_v41/cuda_kv.zig
++++ b/zig/src/families/deepseek_v41/cuda_kv.zig
+@@ -45,6 +45,26 @@
+     return .{ .tokens = (tokens + unit - 1) / unit * unit, .split = split, .capacity = capacity, .union_cap = mib << 20 };
+ }
+
++/// The MXFP4 server ships only the split two-rank pool. Keep the shared
++/// environment parser usable by offline kernel enumeration.
++pub fn requireMxPool(opts: ?Options, world: u32) !void {
++    const pool = opts orelse return error.MxNeedsPool;
++    if (!pool.split or world != 2 or pool.tokens == 0) return error.MxNeedsSplitTp2;
++}
++
++test "MXFP4 admission requires a nonempty two-rank split pool" {
++    const t = std.testing;
++    var pool: Options = .{ .tokens = 4202496, .capacity = 524288, .split = true };
++    try requireMxPool(pool, 2);
++    try t.expectError(error.MxNeedsPool, requireMxPool(null, 2));
++    for ([_]u32{ 1, 3, 4 }) |w| try t.expectError(error.MxNeedsSplitTp2, requireMxPool(pool, w));
++    pool.split = false;
++    try t.expectError(error.MxNeedsSplitTp2, requireMxPool(pool, 2));
++    pool.split = true;
++    pool.tokens = 0;
++    try t.expectError(error.MxNeedsSplitTp2, requireMxPool(pool, 2));
++}
++
+ /// TF_CUDA_CARVEOUT=1 from the card or a lending daemon: the pool's family tensors go there first; null off.
+ pub fn openCarveout(gpa: std.mem.Allocator, d: *const cuda.Driver, pooled: bool, environment: anytype) !?*cuda.Carveout {
+     const want = (try carveoutWanted(environment)) orelse return null;
+@@ -98,7 +118,7 @@
+         std.log.err("kv: TF_DSV41_FLOOR_HARD_GIB={d} / TF_DSV41_FLOOR_GIB={d}: expected 0 < hard <= target", .{ knobs.hard_gib, target });
+         return error.BadFloor;
+     }
+-    var layout = try kv.Layout.fromConfig(cfg, .{ .split = o.split and world > 1 });
++    var layout = try kv.Layout.fromConfig(cfg, .{ .kv = .nvfp4, .index = .mxfp4, .split = o.split and world > 1 });
+     // Zig's terms, not the reference's: its plan holds from boot what a caching allocator takes while serving
+     var terms = try budget.zigFromEnv();
+     terms.growth += @as(f64, @floatFromInt(o.resident)) / budget.GiB;
+@@ -194,7 +214,9 @@
+         const world: u32 = @intCast(comm.world());
+         const k = try gpa.create(Kv);
+         errdefer gpa.destroy(k);
+-        k.* = .{ .gpa = gpa, .layout = try kv.Layout.fromConfig(cfg, .{ .split = o.split and world > 1 }), .pool = undefined, .dev = undefined, .slot = undefined, .opts = o, .world = world, .rank = @intCast(comm.rank()), .comm = comm, .runner = runner };
++        k.* = .{ .gpa = gpa, .layout = try kv.Layout.fromConfig(cfg, .{ .kv = .nvfp4, .index = .mxfp4, .split = o.split and world > 1 }), .pool = undefined, .dev = undefined, .slot = undefined, .opts = o, .world = world, .rank = @intCast(comm.rank()), .comm = comm, .runner = runner };
++        if (!k.layout.opts.split or world != 2) return error.MxNeedsSplitTp2;
++        std.log.info("[tensorfold] split NVFP4 KV (288 B) with MXFP4 index (68 B)", .{});
+         k.pool = try poolOf(gpa, &k.layout, o.tokens, k.rank, world);
+         errdefer k.pool.deinit();
+         k.slots = try gpa.alloc(*sessions.Slot, @max(o.slots, 1));
+@@ -500,7 +522,7 @@
+
+     fn gather(ptr: *anyopaque, base: u64, row_bytes: u32, phys: u64, n: u32, send: u64, _: tp.collective.Stream) anyerror!void {
+         const r = self(ptr).r;
+-        try r.kernels.others(r.stream).kvGather(base, row_bytes, phys, n, send);
++        try r.kernels.others(r.stream).nvkvGather(base, row_bytes, phys, n, send);
+     }
+
+     fn pack(ptr: *anyopaque, a: kv.split.PackArgs, _: tp.collective.Stream) anyerror!void {
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -345,6 +345,7 @@
+         try @import("cuda_format.zig").checkKnobs(&m.cfg, m.f.opts, (try l2pf_mod.settings(m.f.opts)).mode != .off, try ex_stacks.enabled(), try forms_inplace.enabled());
+         m.slots = try slots_mod.countFromEnv();
+         const pool_opts = try kvs.optionsFromEnv(@intCast(m.f.opts.limit), world);
++        try kvs.requireMxPool(pool_opts, world);
+         // TF_CUDA_CARVEOUT=1: the pool's family tensors in the display carveout first; refused without a pool
+         m.carve = try kvs.openCarveout(gpa, &m.driver, pool_opts != null, @import("sys").environment.Process{});
+         if (pool_opts) |ko_| {
+--- a/zig/src/families/deepseek_v41/kernels_ops.zig
++++ b/zig/src/families/deepseek_v41/kernels_ops.zig
+@@ -57,6 +57,7 @@
+     kv_dedup: ?[4]cuda.Function = null,
+     kv_hist: ?[2]cuda.Function = null,
+     kv_gather: cuda.Function,
++    nvkv_gather: cuda.Function,
+     glue: [10]cuda.Function, // glue.syms order
+     /// glue.cu's DSpark candidates (TF_DSV41_DRAFT_GRAPHS); null in a fatbin built before it (the host's candidates)
+     ds_cands: ?cuda.Function = null,
+@@ -156,6 +157,7 @@
+         f.add = try m_pw.function("_ZN15dsv41_pointwise10add_kernelEPfPKfx");
+         f.add_bf16 = try m_pw.function("_ZN15dsv41_pointwise15add_bf16_kernelEPKfS1_P13__nv_bfloat16x");
+         f.kv_dense = try m_kv.function("_ZN13dsv41_kvsplit12dense_kernelENS_9DenseArgsE");
++        f.nvkv_gather = try m_kv.function("nvkv_gather");
+         f.kv_gather = try m_kv.function("_ZN13dsv41_kvsplit13gather_kernelEPKhjPKjjPh");
+         f.kv_pack = m_kv.function("_ZN13dsv41_kvsplit11pack_kernelENS_8PackArgsE") catch null;
+         f.kv_dedup = kvsplit.dedupFns(m_kv) catch null;
+@@ -678,8 +680,18 @@
+         }
+     }
+
+-    /// kvsplit gather: send[i] = base row phys[i] (uint32 [n]).
++    /// Gather opaque rows verbatim, including the long-prefill selection keys.
+     pub fn kvGather(o: Ops, base: u64, row_bytes: u32, phys: u64, n: u32, send: u64) !void {
++        try o.gatherRows(o.f.kv_gather, base, row_bytes, phys, n, send);
++    }
++
++    /// Expand only the split pool's 288-byte compressed rows to the 584-byte wire layout.
++    pub fn nvkvGather(o: Ops, base: u64, row_bytes: u32, phys: u64, n: u32, send: u64) !void {
++        if (row_bytes != 584) return error.Shape;
++        try o.gatherRows(o.f.nvkv_gather, base, row_bytes, phys, n, send);
++    }
++
++    fn gatherRows(o: Ops, func: cuda.Function, base: u64, row_bytes: u32, phys: u64, n: u32, send: u64) !void {
+         if (row_bytes == 0 or row_bytes % 8 != 0) return error.Shape;
+         const words = @as(u64, n) * (row_bytes / 8);
+         if (words == 0) return;
+@@ -689,7 +701,7 @@
+         args.add(phys);
+         args.add(n);
+         args.add(send);
+-        try o.go(o.f.kv_gather, .{ kvsplit.grid(words), 1, 1 }, 256, 0, null, &args);
++        try o.go(func, .{ kvsplit.grid(words), 1, 1 }, 256, 0, null, &args);
+     }
+
+     pub const glueGo = glue_ops.glueGo;
+--- a/zig/src/families/deepseek_v41/kv/device.zig
++++ b/zig/src/families/deepseek_v41/kv/device.zig
+@@ -166,7 +166,7 @@
+         const split = f.split and p.pool.world > 1;
+         const tab = if (split) p.local else p.table;
+         const rows = f.pageRows(p.pool.page);
+-        const values: u64 = if (std.mem.startsWith(u8, f.name, "comp") and f.row_bytes == 584) 576 else f.row_bytes;
++        const values: u64 = if (std.mem.startsWith(u8, f.name, "comp") and f.row_bytes == 584) 576 else if (f.row_bytes == 288) 256 else f.row_bytes;
+         return .{ .cv = p.tensors[fam].ptr, .csc = p.tensors[fam].ptr + values, .cvs = f.row_bytes, .css = f.row_bytes, .pt = tab.ptr + @as(u64, slot) * p.pts * 4, .pts = p.pts, .psh = @intCast(std.math.log2_int(u32, rows)) };
+     }
+
+--- a/zig/src/families/deepseek_v41/kv/layout.zig
++++ b/zig/src/families/deepseek_v41/kv/layout.zig
+@@ -4,19 +4,21 @@
+ const sessions = @import("sessions");
+ const Family = sessions.Family;
+
+-pub const KvFormat = enum { fp8, fp4 };
+-pub const IndexFormat = enum { fp8, bf16 };
++pub const KvFormat = enum { fp8, fp4, nvfp4 };
++pub const IndexFormat = enum { fp8, bf16, mxfp4 };
+
+ pub fn compRowBytes(f: KvFormat) u32 {
+     return switch (f) {
+         .fp8 => 584,
+         .fp4 => 384,
++        .nvfp4 => 288,
+     };
+ }
+
+ pub fn indexRowBytes(f: IndexFormat) u32 {
+     return switch (f) {
+         .fp8 => 132,
++        .mxfp4 => 68,
+         .bf16 => 256,
+     };
+ }
+@@ -119,6 +121,10 @@
+     try std.testing.expectApproxEqAbs(@as(f64, 1790), s.bytesPerToken(1), 1e-9);
+     var f4 = try Layout.fromConfig(Release{}, .{ .kv = .fp4, .split = true });
+     try std.testing.expectApproxEqAbs(@as(f64, 810), f4.bytesPerToken(2), 1e-9); // A + FP4 comp
++    var mx = try Layout.fromConfig(Release{}, .{ .index = .mxfp4, .split = true });
++    try std.testing.expectApproxEqAbs(@as(f64, 900), mx.bytesPerToken(2), 1e-9);
++    var nv = try Layout.fromConfig(Release{}, .{ .kv = .nvfp4, .index = .mxfp4, .split = true });
++    try std.testing.expectApproxEqAbs(@as(f64, 530), nv.bytesPerToken(2), 1e-9);
+     var bf = try Layout.fromConfig(Release{}, .{ .index = .bf16 });
+     try std.testing.expectApproxEqAbs(@as(f64, 2100), bf.bytesPerToken(1), 1e-9);
+     try std.testing.expectEqual(@as(?u32, 6), l.compOf(20));
+--- a/zig/src/families/deepseek_v41/serve_knobs_apply.zig
++++ b/zig/src/families/deepseek_v41/serve_knobs_apply.zig
+@@ -72,7 +72,7 @@
+     // TF_DSV41_PF_4K: the forward's own options keep 2,048-row segments; 4,096-row ones use the prefill workspace
+     const big = try pf4k(&env);
+     if (try prefillRows(&env)) |r| if (!big) {
+-        f.opts.prefill_rows = r;
++        f.opts.setPrefillRows(r);
+     };
+     if (try indexBudget(&env)) |b| f.opts.index_budget = b;
+     pf.state(f).ahead = try prefetchAhead(&env);
+--- a/zig/src/families/deepseek_v41/session_identity.zig
++++ b/zig/src/families/deepseek_v41/session_identity.zig
+@@ -8,7 +8,7 @@
+     h.update(value);
+ }
+ pub fn bind(h: *std.crypto.hash.sha2.Sha256, checkpoint: [32]u8, layers: []const u32, pieces: []const Piece, semantic_bytes: []const u8) void {
+-    h.update("TF-DSV41-CUDA-SESSION-v2-fp8-584-132");
++    h.update("TF-DSV41-CUDA-SESSION-v9-splitmx-288-68");
+     h.update(&checkpoint);
+     bytes(h, std.mem.sliceAsBytes(layers));
+     bytes(h, semantic_bytes);

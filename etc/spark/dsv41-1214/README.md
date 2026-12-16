@@ -53,11 +53,191 @@ for serving after boot. Keep the 4 GiB hard floor, 5 GiB target and
 runtime memory guard. Check both ranks' post-boot estimates and actual
 available memory during long prompts.
 
-### FP8 on both Sparks
+### 4,202,496 shared tokens
+
+Use `POOL_TOKENS=4202496` with FP4 main KV and the MXFP4 index. The pool
+costs 530 bytes per token per rank, 2.07 GiB on each Spark. The four
+requests together can use at most 1.6M tokens. The remaining pages can
+hold conversation prefixes for later turns.
+
+Set these variables **on both ranks** in addition to the split settings.
+
+| Variable | Value | Purpose |
+| --- | ---: | --- |
+| `TF_DSV41_EX_STACKS` | `1` | Reuse the loaded expert weights. Saves 0.55 GiB per rank. |
+| `TF_DSV41_PREFILL_ROWS` | `1024` | Use 1,024-token prefill segments with the corresponding ring kernels. The patched EXL3 TP2 path sizes expert scratch for 512 rows. |
+| `TF_DSV41_GRAPHS_MAX` | `24` | Limit the CUDA graph cache. |
+| `TF_DSV41_SESSIONS` | `1` | Enable prefix reuse. |
+| `TF_DSV41_SESSION_SLOTS` | `1` | Allow that cache when multiple slots are live. The service still has four slots. |
+| `TF_DSV41_SESSION_RESIDENT` | `8` | Retain at most eight idle conversations. |
+| `TF_DSV41_SESSION_RAM_MIB` | `256` | Limit snapshot state separately from the pool pages. |
+
+Use the image entrypoint to unset `TF_DSV41_SESSION_DISK` before the
+engine starts. This overrides the recipe's default `/sessions` path.
+Keep separate runtime cache and session mounts for the new image.
+Existing disk sessions stay intact. Snapshots can be evicted and are
+lost on restart.
+
+### Verification on the two Sparks
+
+The first corrected run used `ramfixed-6cba1db5311c` and reported 4,202,496
+tokens on **both** ranks. The engine estimated 5.83 GiB available at the
+worst serving point on spark2 and 6.97 GiB on spark1.
+
+- Fresh prompts returned the exact codes on two simultaneous 267,035-token
+  requests in 324 s and four simultaneous 397,952-token requests in 1,126 s.
+  The four streams were active together. The engine serialized most prefill.
+- All 120 answers across 20 shuffled replays matched. Changing the last
+  instruction to a counting task gave four simultaneous requests with
+  397,952 prompt tokens and 2,048 reply tokens apiece. Each reached exactly
+  400,000, including the cached prefix. This checks capacity separately
+  from the fresh retrieval tests.
+- Tool round trips, vision, multi-turn chat, streaming progress and usage
+  passed. A 400,050-token request returned HTTP 400.
+
+### How the FP4 pool works
+
+This is a port of [DeepSeek's compressed KV](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/inference/model.py#L740)
+and [index quantization](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/1589ebaad349c28fa53ee02584ff0b48c1728522/inference/model.py#L526)
+to the Mia TensorFold engine. See [section 2.4.4 of the technical report](https://arxiv.org/pdf/2609.19969#page=14).
+
+- The compressor rounds pooled rows to BF16 before RMSNorm. After
+  rotation, the main cache holds 512 E2M1 values and 32 E4M3 scales.
+  Each group of 16 has its own scale. There is no global scale. Each
+  288-byte row lives on one Spark.
+- The MXFP4 index stores 128 E2M1 values and four E8M0 scales per key.
+  The ranks replicate these 68-byte records. Each query rounds to the
+  same grid before BF16 scoring. The sliding window keeps Mia's FP8
+  values and BF16 rotary channels.
+- Each token contributes 2.5 compressed rows across four source layers.
+  Each rank pays `2.5 × (288 / 2 + 68) = 530` bytes. For communication,
+  selected rows use the existing 584-byte exchange buffers. Each pair
+  of codes travels with its scale. The final 64 channels expand to BF16.
+  Both prefill and decode consume the values without requantizing them
+  to FP8.
+
+### Build the two-rank engine
+
+The engine and compiled kernels must change together. The launch flag
+`KFP8` still selects packed keys. An old kernel would write 132 bytes
+into a 68-byte record. Use a fresh directory for each build.
+
+1. Apply [segments.patch](segments.patch), then [engine.patch](engine.patch)
+   at the root of the pinned Mia-patched TensorFold tree. Copy the pinned
+   fatbins to a **new** directory and point `FATBINS` at that absolute path.
+   Compile from `zig/kernels/cuda/deepseek_v41` in the original recipe image.
+
+   ```sh
+   for f in kvsplit attn_cuda; do
+     nvcc -fatbin -O3 -std=c++17 -I. -gencode=arch=compute_121,code=sm_121 \
+       -o "$FATBINS/dsv41_${f%_cuda}.fatbin" "$f.cu"
+   done
+   ```
+
+   Use the [Zig command below](#streaming-prompt-progress) with the
+   updated fatbins and original mailbox. Keep **both** ARM binaries.
+2. In a separate test tree apply [host-qa.patch](host-qa.patch) after
+   the two runtime patches. It updates Mia's BF16 launch expectations,
+   short-index test settings, environment fixtures and the SM121 kernel
+   registry. It also adds a focused CED replay test target. Run the
+   host suites from the TensorFold root.
+
+   ```sh
+   zig build test-dsv41-ced-host test-dsv41-kv \
+     test-dsv41-device-host test-dsv41-cuda-host test-dsv41-state \
+     test-dsv41-startup-env-host test-dsv41-exl3-prompt-host \
+     test-dsv41-prefill-contract-host -j1
+   ```
+
+3. Build the native planner with `zig build dsv41-assets` in the
+   runtime tree. For each `TF_TP_RANK` run
+   `tf-dsv41-assets aot-needs sigs.json needs-r$TF_TP_RANK.json`
+   with the split serving settings and original signatures. Both ranks
+   enumerated 291,242 programs with 128 kernel signatures.
+4. Apply [index.patch](index.patch) to the original Triton reference
+   `c4646171`. Use `triton-tools-c2ff5c72` and SM121. Run
+   [check_mxfp4.py](check_mxfp4.py) with the patched Python sources and
+   `dsv41_zig_triton` on the import path on an idle Spark. Check the
+   packed bytes, paged stores, decoded keys, rotated queries, scores and
+   top 512 selections against the reference.
+5. Build 29 index variants, three additional window variants for
+   `RING=2048` and 27 main-cache variants. The latter cover 18
+   normalizers, four stores and five attention kernels. The two
+   plans require 128 signatures. The assembled manifest has 131
+   entries including three retained window variants.
+
+Use [index_assets.py](index_assets.py) with absolute paths. Set `BASE` to
+the original split FP8 assets, `PLANS` to the directory with the two new
+`needs-r*.json` files, `WORK` to a new directory, `REF` to the patched
+Triton checkout, and `TOOLS` to the pinned tool directory. Compile inside
+the recipe image. No GPU is required for the compilation.
+
+```sh
+python3 index_assets.py plan "$BASE" "$PLANS" "$WORK"
+for name in index ring main; do
+  python3 "$TOOLS/triton_fill.py" compile --py "$REF/src" \
+    --options "$TOOLS/dsv41_triton_options.json" --arch 121 \
+    --needs "$WORK/$name.json" --out "$WORK/$name"
+done
+python3 index_assets.py assemble "$BASE" "$PLANS" "$WORK"
+(cd "$WORK/assets" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) >"$WORK/assets.sha256"
+```
+
+The output is `$WORK/assets`. Check the file list and run
+`sha256sum -c` against the saved hashes on both Sparks before switching.
+
+Run the hardware check on an idle GB10 in the recipe image with the new
+KV fatbin. It compares the four compiled writers with the CUDA reference
+and an independent CPU calculation. The test checks 9,159 valid rows,
+rotations, ties, group closure, padding and noncontiguous page tables.
+
+```sh
+python3 check_nvfp4.py "$WORK/assets/aot" "$FATBINS/dsv41_kvsplit.fatbin"
+```
+
+The verified manifest SHA-256 is
+`33fac79f34bc61303d3772d242a229af114c8e94b565a9316848158a3749e835`.
+The image checks this digest before starting either rank. For a different
+build, verify the new manifest and set `AOT_SHA` to its digest in a fresh
+Dockerfile before deriving the new image tag.
+
+### Image and rollout
+
+Build on spark2 from [Dockerfile.mx](Dockerfile.mx). Copy it into a
+clean build directory as `Dockerfile` alongside the two new ARM binaries.
+Use the matching manifest and verify the full assets on both Sparks.
+The entrypoint checks the manifest again before the server and worker start.
+
+```sh
+set -eu
+sha() { sha256sum "$1" | cut -d' ' -f1; }
+id=$(sha256sum Dockerfile tensorfold-dsv41 tf-dsv41 | sha256sum | cut -c1-12)
+image="tensorfold-dsv41:ramfixed-$id"
+docker buildx build --network none --provenance=false --load \
+  --build-arg SOURCE_DATE_EPOCH=0 --build-arg IDENT="$id" \
+  --build-arg BINARY_SHA="$(sha tensorfold-dsv41)" \
+  --build-arg WORKER_SHA="$(sha tf-dsv41)" -t "$image" .
+```
+
+Both ranks use `tensorfold-dsv41:ramfixed-6cba1db5311c`. Verify the executable
+SHA-256 values inside the image on each host.
+
+- `tensorfold-dsv41` — `c2a94db61c7fa388524d4db15627c98359132e3ca0ec10aac12e97356d4b680a`
+- `tf-dsv41` — `e39a796a49ce8ea820b4dd2bb9fe8fd35707978a17bd5035f86dc04acdc4bff6`
+
+With the unit drained and stopped as described under [FP8 rollback](#fp8-rollback),
+run `bash keys/ramfixed/select-pool.sh candidate` from `~/dsv41-1214/mia`
+on spark2 to move from the 2,101,248-token pool to the FP4 configuration.
+Use `baseline` to go back. The selector checks the source and destination
+environments and prepared markers. Start `dsv41-1214-tensorfold.service`
+and verify the pool and session settings on both ranks before testing the
+gateway. The service can take about 14 minutes to read the model and boot.
+
+### FP8 rollback
 
 Use `tensorfold-dsv41:segments-c2967321fbbb` with `POOL_TOKENS=2101248`.
 Each rank reported 1,060 bytes per token and a 2.07 GiB pool with vision
-loaded. On the initial FP8 boot and the final rollback, the estimates for
+loaded. On two FP8 boots, the estimates for
 available memory at peak were 4.58 and 4.81 GiB on spark2 and 5.79 and
 5.83 GiB on spark1. Both spark2 estimates fell below the 5 GiB target
 and cleared the 4 GiB floor.
@@ -74,46 +254,65 @@ marker. Restart the unit and verify the pool size and bytes per token in
 both rank logs. Return to 524,288 tokens before rolling back the progress
 patch.
 
-### Long-context retrieval check
+### Long-context regression tests
 
-On an idle pair, send one request per case simultaneously. Each case
-contains the user message and its expected answer. Use
-`temperature=0`, `max_tokens=30`, `chat_template_kwargs.enable_thinking=false`,
-`stream=true`, `return_progress=true` and `stream_options.include_usage=true`.
-Check for the exact code alone, a normal stop and a final progress count
-matching prompt usage.
+**Start with the GPU merge test.** For prompts longer than 32,768 tokens,
+the ratio-two index can split a segment's search over several blocks
+of 16,384 keys. Each block produces 512 score and position pairs followed
+by scratch space. The merge copies 4,096 bytes per block. An earlier FP4
+port interpreted these records as 288-byte cache rows. That corrupted
+the selected positions and could terminate a request with
+`RowOutsideTable`. It also invalidated the earlier comparisons of FP4
+and FP8 retrieval quality.
 
-```python
-import random
+Keep the two operations separate. Only `nvkv_gather` expands selected
+compressed rows into 584-byte exchange records. The index merge uses
+`gather_kernel` to copy the score keys unchanged.
 
+Run [check_merge.cu](check_merge.cu) after changing either gather path.
+Set `KERNELS` to the patched `zig/kernels/cuda/deepseek_v41` directory.
+Use an idle GB10 with the recipe CUDA toolkit.
 
-def retrieval_case(i):
-    rng = random.Random(954957 + i)
-    records = [f"Box {j:05d} contains parcel {rng.randrange(1_000_000):06d}." for j in range(26_700)]
-    code = ("TEAL-7821", "LIME-3405")[i]
-    records.insert(8801 + 6400 * i, f"The fox's unique delivery code is {code}.")
-    question = "What is the fox's delivery code? Output only the code."
-    return "\n".join([f"Manifest {i}", *records, question]), code
-
-
-cases = [retrieval_case(i) for i in range(2)]
+```sh
+nvcc -O3 -std=c++17 -arch=sm_121 -I"$KERNELS" check_merge.cu -o check_merge
+./check_merge
 ```
 
-Each prompt used 267,035 tokens. Both FP8 runs reached two active
-requests and processed the prompts sequentially. The pair returned
-both exact codes in 243 seconds on the first run and 241 seconds after
-rollback. A separate test reached four active short streams.
-Four simultaneous 400,000-token requests remain untested.
+The test sends deterministic candidates through the engine's CUDA
+gather and position selection, then compares all keys and positions
+against a CPU sort. It covers six lengths from 32,770 through 400,000.
+The broken gather failed all six. The fixed version passed in 0.28–0.29 s
+on a GB10, or 2.01 s including compilation. Use the compiled writer
+and exchange test above for the FP4 conversion itself.
 
-| Split KV format tested | Shared tokens | Bytes per token per rank | Exact answers |
-| --- | ---: | ---: | ---: |
-| FP8 | 2,101,248 | 1,060 | 2/2 |
-| NVFP4 | 2,748,416 | 810 | 0/2 |
-| NVFP4 with two correction bits per non-rotary value | 2,342,912 | 950 | 0/2 |
+**Verify the running model.** Use a private head bound to
+`127.0.0.1:8891` on spark2 with no active clients. Keep the hosted fallback
+available during testing. With fresh prefixes, run the following commands
+in order. A restart, a change to the writer or attention kernels, or
+a change to the index requires fresh prefill.
 
-The experimental formats passed shorter retrieval probes. On the long
-prompts, neither returned a code even with a 768-token reply budget.
-Keep FP8 active and repeat the long test before changing cache precision.
+```sh
+python3 check_retrieval.py --short
+python3 check_retrieval.py
+python3 check_retrieval.py --near-limit
+python3 check_retrieval.py --reuse 20
+```
+
+The cold runs check four independent 33–35k controls, two simultaneous
+267,035-token prompts, then four simultaneous 397,952-token prompts.
+All use temperature zero, thinking off and a 2,048-token reply budget.
+Check exact code-only answers, normal stops, prompt progress, usage
+and the peak number of active streams. Prefill can serialize even
+when all four slots are occupied. Use `--budget 30` only to reproduce
+the original FP8 control.
+
+For rapid repeats on the **same build**, `--reuse` submits the same two
+groups of requests in shuffled order, requires all but at most 512 input
+tokens per prompt to be cached, and checks each generated answer.
+`--reuse 20` covers 120 answers. Add `--serial` to isolate concurrency
+effects. Run these checks before evicting the six histories. Warm runs
+exercise cache restoration and generation. Only cold runs exercise the
+full index search and cache construction.
 
 ## Streaming prompt progress
 
@@ -134,7 +333,7 @@ zig build dsv41-serve -Dtarget=aarch64-linux-gnu.2.39 -Dcpu=cortex_a725 \
   -Dsm=121 -Doptimize=ReleaseFast --prefix "$PWD/candidate" -j1
 ```
 
-The paired image is `tensorfold-dsv41:segments-c2967321fbbb`. Its rank 0
+The original FP8 image is `tensorfold-dsv41:segments-c2967321fbbb`. Its rank 0
 server SHA-256 is
 `8091b235f14ffb59d6f955dc0e1341f61afb66940b6d2cd531552d25d657215e`.
 To reproduce the image, copy `candidate/bin/tensorfold-dsv41` over
@@ -167,7 +366,7 @@ with `systemctl --user status` on spark2 and inspect both rank logs.
 Confirm the expected model on `/health` and `/v1/models`, then test a
 streamed request on each Grimoire name.
 
-For a rollback, disable and stop `dsv41-1214-tensorfold.service` on spark2,
+For a full checkpoint rollback, disable and stop `dsv41-1214-tensorfold.service` on spark2,
 then enable and start the [1017 service](../dsv41/README.md)
 `dsv41-tensorfold.service`. Verify port 8888. To expose the old service
 separately, read the 1214 registry entry and copy its remote settings
