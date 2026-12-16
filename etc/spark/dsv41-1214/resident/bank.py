@@ -72,6 +72,8 @@ class Owner:
         if KEY in os.environ:
             raise ValueError(f"{KEY} is private to the launcher")
         self.transfer = os.environ.pop("DSV41_WEIGHT_TRANSFER", "")
+        if os.environ.get("DSV41_STANDBY") == "1" and not self.transfer:
+            raise ValueError("standby requires an existing weight transfer")
         self.argv = argv
         self.source = identity(argv)
         self.fd = None
@@ -170,6 +172,10 @@ class Owner:
                 # Fail closed. A second cold allocation would exhaust unified memory.
                 self.fd, self.layout = handoff.transfer(self.transfer, identity(self.argv, portable=True))
                 self.from_child.close()
+                # A staged import can wait through an entire service stop. Check
+                # the mounts again before the new process maps the allocation.
+                if identity(self.argv) != self.source:
+                    raise ValueError("input changed while waiting for weights")
                 emit("imported", layout=self.layout, source=self.source)
             else:
                 sel.register(self.from_child, selectors.EVENT_READ)

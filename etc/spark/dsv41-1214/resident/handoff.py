@@ -49,7 +49,10 @@ def receive(sock, count):
 
 def transfer(ticket, identity, layout=None, fd=None):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as ch:
-        ch.settimeout(10)
+        # A staged receiver runs only the CPU wrapper until the old unit
+        # has stopped and the new unit has installed both memory guards.
+        standby = fd is None and os.environ.pop("DSV41_STANDBY", "") == "1"
+        ch.settimeout(90 if standby else 10)
         ch.connect("/sessions/" + directory(ticket) + "/socket")
         send(ch, {"identity": identity, "layout": layout}, fd)
         reply, new_fd = receive(ch, int(fd is None))
@@ -71,8 +74,8 @@ def image(tag):
     return obj["Id"], obj["Config"]["Labels"]
 
 
-def running(image_id, rank, path=None):
-    obj = json.loads(docker("inspect", NAME))[0]
+def running(image_id, rank, path=None, name=NAME):
+    obj = json.loads(docker("inspect", name))[0]
     require(obj["State"]["Running"] and obj["Image"] == image_id, "unexpected running image")
     require("TF_TP_RANK=" + rank in obj["Config"]["Env"], "wrong rank")
     mount, = [m for m in obj["Mounts"] if m["Destination"] == "/sessions" and m["RW"] and m["Type"] == "bind"]
@@ -91,7 +94,7 @@ def check_images(old, new):
 
 
 @contextlib.contextmanager
-def accept(listener, deadline, expected, rank, path):
+def accept(listener, deadline, expected, rank, path, name=NAME):
     ready = select.select([listener, sys.stdin], [], [], max(0, deadline - time.monotonic()))[0]
     if sys.stdin in ready:
         # The coordinator closes the pipe on --check and on early return.
@@ -101,13 +104,27 @@ def accept(listener, deadline, expected, rank, path):
     ch, _ = listener.accept()
     with ch:
         ch.settimeout(8)
-        pid, uid, _ = struct.unpack("3i", ch.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
-        require(uid == 0 and str(pid) in docker("top", NAME, "-eo", "pid").split()[1:], "wrong peer")
-        running(expected, rank, path)
+        check_peer(ch, expected, rank, path, name)
         yield ch
 
 
-def keep(listener, source, target, rank, path):
+def check_peer(ch, expected, rank, path, name):
+    pid, uid, _ = struct.unpack("3i", ch.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    require(uid == 0 and str(pid) in docker("top", name, "-eo", "pid").split()[1:], "wrong peer")
+    running(expected, rank, path, name)
+
+
+def activate(ch, target, rank, path, layout, deadline):
+    print("staged " + layout, flush=True)
+    if not select.select([sys.stdin], [], [], max(0, deadline - time.monotonic()))[0]:
+        raise TimeoutError("activation expired")
+    if sys.stdin.buffer.read(1) != b"+":
+        raise SystemExit(0)
+    # Verify that the same waiting process now owns the normal rank name.
+    check_peer(ch, target, rank, path, NAME)
+
+
+def keep(listener, source, target, rank, path, recipient=NAME):
     deadline = time.monotonic() + TTL
     print("ready", flush=True)
     with contextlib.ExitStack() as cleanup:
@@ -118,16 +135,23 @@ def keep(listener, source, target, rank, path):
                 require(re.fullmatch("[0-9a-f]{64}", str(msg.get(key))), "invalid export")
             send(ch, msg)
         print("held " + msg["layout"], flush=True)
-        with accept(listener, deadline, target, rank, path) as ch:
+        with accept(listener, deadline, target, rank, path, recipient) as ch:
             ask, _ = receive(ch, 0)
             require(ask == {"identity": msg["identity"], "layout": None}, "incompatible import")
+            if recipient != NAME:
+                activate(ch, target, rank, path, msg["layout"], deadline)
             send(ch, msg, fd)
     print("sent " + msg["layout"], flush=True)
 
 
-def relay(old, new, rank, ticket):
+def relay(old, new, rank, ticket, mode="normal"):
     require(rank in ("0", "1"), "bad rank")
     source, target = check_images(old, new)
+    require(mode in ("normal", "standby"), "unknown mode")
+    recipient = NAME
+    if mode == "standby":
+        require(image(new)[1].get("tf.bank.standby") == "1", "incompatible standby receiver")
+        recipient += "-" + ticket
     path = running(source, rank)
     # The full mount pathname exceeds Linux's sockaddr_un.sun_path.
     os.chdir(path)
@@ -139,7 +163,7 @@ def relay(old, new, rank, ticket):
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
             listener.bind(str(address))
             listener.listen(1)
-            keep(listener, source, target, rank, path)
+            keep(listener, source, target, rank, path, recipient)
     finally:
         address.unlink(missing_ok=True)
         Path(folder).rmdir()

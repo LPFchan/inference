@@ -1,0 +1,217 @@
+--- a/scripts/nodes.sh
++++ b/scripts/nodes.sh
+@@ -25,5 +25,8 @@
+   local i=$1; shift
+   [[ -z "${WORKER_DOWN[$i]:-}" ]] || return 255
+-  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" "$@"
++  local mux="${XDG_RUNTIME_DIR:-/run/user/$UID}/dsv41-1214-stage/ssh"
++  local -a reuse=()
++  if [[ -S "$mux" && "$i" == 1 && "$WORKER" == yeowool@192.168.100.2 ]]; then reuse=(-S "$mux"); fi
++  ssh "${reuse[@]}" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "$(worker_host "$i")" "$@"
+ }
+
+--- a/start.sh
++++ b/start.sh
+@@ -15,6 +15,15 @@
+ WAIT_TIMEOUT="${WAIT_TIMEOUT:-2400}"
+ MODE=start
++standby=
++stage_dir="${XDG_RUNTIME_DIR:-/run/user/$UID}/dsv41-1214-stage"
+ case "${1:-}" in
+   restart) MODE=restart; shift ;;
++  --standby)
++    [[ $# == 2 && "$2" =~ ^[a-f0-9]{32}$ && "${DRY_RUN:-0}" == 0 &&
++       "${PREPARE:-auto}" == 0 && "$API_KEY" != 1 && "$VISION" == 1 &&
++       -S "$SESSIONS_DIR/.bank-$2/socket" && -S "$stage_dir/ssh" ]] || die "Standby requires a live transfer"
++    standby=$2
++    shift 2
++    ;;
+   help|-h|--help) usage; exit 0 ;;
+ esac
+@@ -56,5 +65,9 @@
+ command -v docker >/dev/null || die "docker is not installed"
+ mkdir -p "$STATE_DIR" "$LOG_DIR" "$PREPARED_DIR" "$SESSIONS_DIR" "$RUNTIME_CACHE_DIR"
+-exec 8>"$STATE_DIR/start.lock"
++if [[ -n "$standby" ]]; then
++  exec 8>"$stage_dir/start.lock"
++else
++  exec 8>"$STATE_DIR/start.lock"
++fi
+ flock -n 8 || die "another ./start.sh is already running; wait for it to finish"
+ (( DRY )) && log "DRY_RUN=1: printing docker commands; nothing is stopped, started or prepared"
+@@ -67,5 +80,5 @@
+ exists_worker()  { worker "$1" docker inspect "$CONTAINER_NAME" >/dev/null 2>&1; }
+
+-if (( ! DRY )) && [[ "$MODE" == start ]] && running_here && running_worker 1; then
++if (( ! DRY )) && [[ -z "$standby" && "$MODE" == start ]] && running_here && running_worker 1; then
+   state=$(prepared_state) || die "cannot compute prepared_state"
+   [[ "$state" == "$(cat "$PREPARED_MARKER" 2>/dev/null)" ]] || \
+@@ -101,23 +114,12 @@
+ # ---------------------------------------------------------------- 2. checks
+ step 2 "Checks: link, previous server, port, memory"
+-detect_links
+-log "Link: rendezvous $MASTER_ADDR:$MASTER_PORT"
+-for r in 0 1; do
+-  log "  rank $r ($( (( r == 0 )) && echo this node || worker_host "$r")): RoCE ${NODE_HCAS[r]} (GID ${NODE_GID[r]})"
+-done
+-
+ bank_ticket=
+-if (( ! DRY )); then
+-  if exists_here || exists_worker 1; then ./stop.sh; fi
+-  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
+-  worker 1 "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1; true"
+-  if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
+-    die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
+-  fi
++encoder=
++if (( ! DRY )) && [[ -z "$standby" ]]; then
+   # One shot, created after both rank-local relays confirmed their sealed 99.3 GiB.
+   # Only credit the occupied whole GiB against the pre-launch free-memory check.
+   marker="${XDG_RUNTIME_DIR:-/run/user/$UID}/dsv41-1214-weight-transfer"
+   if [[ -f "$marker" ]]; then
+-    read -r bank_ticket bank_image deadline < "$marker"
++    read -r bank_ticket bank_image deadline encoder < "$marker"
+     rm -- "$marker"
+     [[ "$bank_ticket" =~ ^[a-f0-9]{32}$ && "$IMAGE" == "$bank_image" &&
+@@ -127,4 +129,20 @@
+     (( MIN_AVAIL_GIB > 99 )) || die "Unexpected memory threshold"
+     MIN_AVAIL_GIB=$((MIN_AVAIL_GIB - 99))
++  fi
++fi
++# The staged pair already used the freshly probed link and the full launch arguments.
++if [[ -z "$encoder" ]]; then
++  detect_links
++  log "Link: rendezvous $MASTER_ADDR:$MASTER_PORT"
++  for r in 0 1; do
++    log "  rank $r ($( (( r == 0 )) && echo this node || worker_host "$r")): RoCE ${NODE_HCAS[r]} (GID ${NODE_GID[r]})"
++  done
++fi
++if (( ! DRY )) && [[ -z "$standby" ]]; then
++  if exists_here || exists_worker 1; then ./stop.sh; fi
++  docker rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
++  worker 1 "docker rm -f '$CONTAINER_NAME' >/dev/null 2>&1; true"
++  if ss -ltn "sport = :$PORT" 2>/dev/null | grep -q LISTEN; then
++    die "port $PORT is already in use: $(ss -ltnp "sport = :$PORT" 2>/dev/null | tail -n +2)"
+   fi
+   if (( MIN_AVAIL_GIB > 0 )); then
+@@ -165,5 +183,27 @@
+ }
+
++if [[ -n "$encoder" ]]; then
++  [[ "$encoder" =~ ^[a-f0-9]{64}$ && -S "$stage_dir/ssh" && "$VISION" == 1 &&
++     "${FOREGROUND:-0}" == 1 && -n "${INVOCATION_ID:-}" ]] || die "Invalid staged launch"
++  [[ "$(docker inspect -f '{{.Id}}:{{.State.Running}}' "$VISION_CONTAINER")" == "$encoder:true" ]] || die "Encoder changed"
++  ss -H -ltn "sport = :$VISION_PORT" | grep -q LISTEN || die "Encoder unavailable"
++  # No engine has launched yet. Only publish readiness after both renames.
++  worker 1 "docker rename '$CONTAINER_NAME-$bank_ticket' '$CONTAINER_NAME'" &
++  rename_worker=$!
++  renamed=1
++  docker rename "$CONTAINER_NAME-$bank_ticket" "$CONTAINER_NAME" || renamed=0
++  wait "$rename_worker"
++  (( renamed )) || die "Failed to promote rank 0"
++  printf '%s %s\n' "$INVOCATION_ID" "$bank_ticket" > "$stage_dir/next"
++  mv "$stage_dir/next" "$stage_dir/active"
++  foreground
++fi
++
+ dsv41_engine_env ENGINE_ENV
++if [[ -n "$standby" ]]; then
++  CONTAINER_NAME="$CONTAINER_NAME-$standby"
++  ENGINE_ENV+=("DSV41_STANDBY=1")
++  bank_ticket=$standby
++fi
+ if [[ -n "$bank_ticket" ]]; then
+   ENGINE_ENV+=("DSV41_WEIGHT_TRANSFER=$bank_ticket")
+@@ -183,5 +223,7 @@
+   SECCOMP_ARG_LOCAL="--security-opt seccomp=$SECCOMP_LOCAL"
+   SECCOMP_ARG_WORKER="--security-opt seccomp=$SECCOMP_WORKER"
+-  if (( ! DRY )); then
++  if [[ -n "$standby" ]]; then
++    worker 1 "cmp -s - $SECCOMP_WORKER" < "$SECCOMP_LOCAL" || die "Worker policy changed"
++  elif (( ! DRY )); then
+     worker 1 "mkdir -p \$HOME/.local/state/dsv41-1214-tensorfold"
+     scp -q "$SECCOMP_LOCAL" "$(worker_host 1):.local/state/dsv41-1214-tensorfold/seccomp-io-uring.json"
+@@ -198,5 +240,8 @@
+ RANK_SECRET_FILE="$STATE_DIR/rank-secret"
+ WORKER_RANK_SECRET_FILE="\$HOME/.local/state/dsv41-1214-tensorfold/rank-secret"
+-if (( ! DRY )); then
++if [[ -n "$standby" ]]; then
++  [[ -s "$RANK_SECRET_FILE" ]] && worker 1 "cmp -s - $WORKER_RANK_SECRET_FILE" < "$RANK_SECRET_FILE" ||
++    die "Worker bootstrap file changed"
++elif (( ! DRY )); then
+   if [[ ! -s "$RANK_SECRET_FILE" ]]; then
+     ( umask 077; head -c 32 /dev/urandom | base64 > "$RANK_SECRET_FILE" )
+@@ -211,5 +256,5 @@
+ step 3 "Launch: container $CONTAINER_NAME, rank 1 on $(worker_host 1), then rank 0 here"
+
+-if [[ "${VISION:-1}" == 1 ]]; then
++if [[ -z "$standby" && "${VISION:-1}" == 1 ]]; then
+   if (( DRY )); then
+     log "[dry-run] vision sidecar $VISION_CONTAINER on 127.0.0.1:$VISION_PORT (max_images=$VISION_MAX_IMAGES, max_rows=$VISION_MAX_ROWS)"
+@@ -249,4 +294,7 @@
+ if (( DRY )); then
+   printf '[dry-run] rank 1 on %s:\n  %s\n' "$(worker_host 1)" "$remote"
++elif [[ -n "$standby" ]]; then
++  worker 1 "$remote" </dev/null >/dev/null &
++  launch_worker=$!
+ else
+   log "Rank 1 on $(worker_host 1): $cmd1"
+@@ -272,4 +320,11 @@
+ fi
+ log "Rank 0 here: ${SERVE[*]}"
++if [[ -n "$standby" ]]; then
++  here_ok=1
++  "${here[@]}" >/dev/null || here_ok=0
++  wait "$launch_worker"
++  (( here_ok )) || die "Failed to stage rank 0"
++  exit 0
++fi
+ "${here[@]}" >/dev/null
+ [[ "${FOREGROUND:-0}" != 1 ]] || foreground
+--- a/stop.sh
++++ b/stop.sh
+@@ -20,9 +20,22 @@
+ source ./scripts/nodes.sh
+
++stop_vision() {
++  # Only the coordinator can reserve the encoder for this invocation.
++  hold="${XDG_RUNTIME_DIR:-/run/user/$UID}/dsv41-1214-stage/hold"
++  if [[ -f "$hold" ]] && read -r owner vision until < "$hold" &&
++     [[ "$owner" == "${INVOCATION_ID:-}" && "$owner" =~ ^[a-f0-9]{32}$ &&
++        "$vision" =~ ^[a-f0-9]{64}$ && "$until" =~ ^[0-9]+$ && "$until" -gt "$EPOCHSECONDS" ]] &&
++     [[ "$(docker inspect -f '{{.Id}}:{{.State.Running}}' "$VISION_CONTAINER")" == "$vision:true" ]]; then
++    log "Keeping the verified vision encoder for this swap"
++  else
++    docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true
++  fi
++}
++
+ # Where the containers are: here (rank 0) and on the workers (rank i on worker i). A Spark whose containers could
+ # not be listed (ssh or docker ps failed) may still run its rank: unknown=1, and stop.sh fails (exit 1).
+ unknown=0
+ here=0
+-if names=$(docker ps -a --format '{{.Names}}'); then
++if names=$(docker ps -a --filter "name=$CONTAINER_NAME" --format '{{.Names}}'); then
+   grep -qxF -- "$CONTAINER_NAME" <<<"$names" && here=1
+ else
+@@ -45,5 +58,5 @@
+     warn "cannot reach the worker ($(worker_host "$i")) over ssh: rank $i was left alone"
+     unknown=1
+-  elif ! names=$(worker "$i" "docker ps -a --format '{{.Names}}'"); then
++  elif ! names=$(worker "$i" "docker ps -a --filter name='$CONTAINER_NAME' --format '{{.Names}}'"); then
+     warn "cannot list the containers on the worker ($(worker_host "$i")): rank $i was left alone"
+     unknown=1
+@@ -54,5 +67,5 @@
+ if (( here == 0 && any == 0 )); then
+   (( unknown == 0 )) || die "No container named $CONTAINER_NAME on the Sparks it could check; one it could not check may still run one"
+-  [[ "${DRY_RUN:-0}" == 1 ]] || { docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true; memguard_stop; }
++  [[ "${DRY_RUN:-0}" == 1 ]] || { stop_vision; memguard_stop; }
+   if (( nw <= 1 )); then log "No container named $CONTAINER_NAME on either Spark: nothing to stop"
+   else log "No container named $CONTAINER_NAME on any Spark: nothing to stop"; fi
+@@ -108,5 +121,5 @@
+ for i in $workers; do if (( there[i] )); then stop_worker "$i" & wpids+=($!); fi; done
+ if (( here )); then stop_here; fi
+-docker rm -f "${VISION_CONTAINER:-dsv41-vision}" >/dev/null 2>&1 || true
++stop_vision
+ failed=0
+ for p in "${wpids[@]}"; do wait "$p" || failed=1; done
