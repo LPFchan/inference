@@ -147,19 +147,29 @@ class E2ESmokeTestCase(unittest.TestCase):
         return response.json()["id"]
 
     @classmethod
-    def _chat(cls, model: str, messages: list[dict], conversation_id: str | None = None, max_tokens: int = 16):
+    def _chat(
+        cls,
+        model: str,
+        messages: list[dict],
+        conversation_id: str | None = None,
+        max_tokens: int = 16,
+        temperature: float | None = None,
+        chat_template_kwargs: dict | None = None,
+    ):
         """Send a chat completion request and return the parsed response + timings."""
         payload = {
             "model": model,
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "temperature": 0,
-            "chat_template_kwargs": {"enable_thinking": False},
             "max_tokens": max_tokens,
         }
         if conversation_id:
             payload["conversation_id"] = conversation_id
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if chat_template_kwargs is not None:
+            payload["chat_template_kwargs"] = chat_template_kwargs
 
         headers = cls._headers()
 
@@ -300,7 +310,11 @@ class VisionSmokeTests(E2ESmokeTestCase):
 
     @classmethod
     def _swatch_png_data_url(cls, red: int, green: int, blue: int) -> str:
-        # A white frame gives the vision encoder a reference even on a uniform swatch.
+        # Use a bordered 448x448 swatch instead of an edge-to-edge solid 32x32
+        # fill: DeepSeek-V4.1-Flash-1214 deterministically misidentifies
+        # uniform zero-contrast solid-color images without a contrasting frame
+        # (unlike 1017), while identifying bordered swatches and split-color
+        # images reliably.
         width = height = 448
         border = width // 8
         white = b"\xff" * (border * 3)
@@ -339,6 +353,8 @@ class VisionSmokeTests(E2ESmokeTestCase):
             VISION_SMOKE_MODEL,
             [{"role": "user", "content": content}],
             max_tokens=128,
+            temperature=0,
+            chat_template_kwargs={"enable_thinking": False},
         )
 
         self.assertEqual(result["status_code"], 200)
@@ -376,7 +392,13 @@ class VisionSmokeTests(E2ESmokeTestCase):
                 {"type": "image_url", "image_url": {"url": self._png_data_url(448, 448, rows)}},
                 {"type": "text", "text": "Name the two colors from left to right. Give just two English color names separated by one space."},
             ]
-            result = self._chat(VISION_SMOKE_MODEL, [{"role": "user", "content": content}], max_tokens=100)
+            result = self._chat(
+                VISION_SMOKE_MODEL,
+                [{"role": "user", "content": content}],
+                max_tokens=100,
+                temperature=0,
+                chat_template_kwargs={"enable_thinking": False},
+            )
             self.assertEqual(result["status_code"], 200)
             self.assertEqual(re.findall(r"[a-z]+", result["text"].lower()), expected, result["text"])
 
