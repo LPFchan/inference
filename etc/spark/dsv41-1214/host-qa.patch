@@ -1,0 +1,272 @@
+--- a/zig/build/dsv41_state.zig
++++ b/zig/build/dsv41_state.zig
+@@ -20,6 +20,8 @@
+             _ = check.getEmittedBin();
+             b.step("compile-dsv41-forward", "Emit Linux forward, graphs and prefill bodies").dependOn(&check.step);
+         } else {
++            const ced = b.addTest(.{ .root_module = root, .filters = &.{"CED:"} });
++            b.step("test-dsv41-ced-host", "Replay ring ordering and tail shapes").dependOn(&b.addRunArtifact(ced).step);
+             const fwd_step = b.step("test-dsv41-forward", "Host forward and prompt plan checks");
+             _ = @import("shard_helper.zig").attach(b, fwd_step, check, 4);
+         }
+--- /dev/null
++++ b/zig/src/core/contract/dsv41_mia_records.zig
+@@ -0,0 +1,84 @@
++//! Mia-patched GB10 symbols. SM121 resources from the same compiled fatbins used by both ranks.
++//! A zero thread count is an unresolved launch geometry and must still refuse qualification.
++const CudaRecord = @import("registry.zig").CudaRecord;
++fn item(comptime image: []const u8, comptime name: []const u8, threads: u32, bytes: u32, cluster: u32, opt_in: bool, regs: u32, static_bytes: u32, bound: u32, local: u32) CudaRecord {
++    const absent: @import("limits.zig").Usage = .{ .regs = 0, .static = 0 };
++    return .{
++        .launch = .{ .name = image ++ " " ++ name, .image = image, .symbol = name, .threads = threads, .dynamic = bytes, .cluster = cluster, .opt_in = opt_in, .min_sm = 121, .max_sm = 121 },
++        .usage = .{ absent, absent, absent, absent, .{ .regs = regs, .static = static_bytes, .bound = bound, .local = local } },
++        .geometry_pending = threads == 0,
++        .later_pending = true,
++    };
++}
++pub const records = [_]CudaRecord{
++    item("dsv41_kvsplit", "nvkv_gather", 256, 0, 1, false, 31, 0, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 126, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 128, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 128, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 128, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi2EEEvNS_4ArgsE", 256, 82432, 2, true, 128, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 146, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb0ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 146, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 148, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi2ELb1ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 148, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 146, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb0ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 146, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb0ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 147, 1024, 256, 0),
++    item("dsv41_attn", "_ZN10dsv41_attn12split_kernelILi4ELb1ELb1ELi18EEEvNS_4ArgsE", 256, 82432, 2, true, 147, 1024, 256, 0),
++    item("dsv41_glue", "dsv41_ds_cands_part", 0, 0, 1, false, 36, 2076, 256, 0),
++    item("dsv41_glue", "dsv41_ds_cands_part_anchor", 0, 0, 1, false, 38, 2076, 256, 0),
++    item("dsv41_glue", "dsv41_ds_markov_anchor_scores", 0, 0, 1, false, 42, 17472, 256, 0),
++    item("dsv41_glue", "dsv41_ds_markov_scores_full", 0, 0, 1, false, 35, 5136, 256, 0),
++    item("dsv41_glue", "dsv41_ds_markov_pack_fp8", 0, 0, 1, false, 23, 0, 256, 0),
++    item("dsv41_glue", "dsv41_ds_markov_scores_full_fp8", 0, 0, 1, false, 33, 5136, 256, 0),
++    item("dsv41_glue", "dsv41_vision_fill", 0, 0, 1, false, 40, 0, 256, 0),
++    item("dsv41_glue", "dsv41_image_keep", 0, 0, 1, false, 12, 0, 256, 0),
++    item("dsv41_glue", "dsv41_image_split", 0, 0, 1, false, 40, 0, 256, 0),
++    item("dsv41_glue", "dsv41_image_merge", 0, 0, 1, false, 40, 0, 256, 0),
++    item("dsv41_glue", "dsv41_ds_compact_final", 0, 0, 1, false, 40, 0, 256, 0),
++    item("dsv41_glue", "dsv41_ds_cands_merge", 0, 0, 1, false, 20, 17408, 512, 0),
++    item("dsv41_glue", "dsv41_ds_cands_merge_markov", 0, 0, 1, false, 40, 19456, 512, 0),
++    item("dsv41_glue", "dsv41_iota_vis", 0, 0, 1, false, 20, 0, 256, 0),
++    item("dsv41_pfdense_k10", "tf_exl3_pfd_quant_e4m3", 0, 0, 1, false, 32, 1152, 256, 0),
++    item("dsv41_pfdense_k10", "tf_exl3_pfd_rot_quant_e4m3", 0, 0, 1, false, 32, 1152, 256, 0),
++    item("dsv41_pfdense_k10", "tf_exl3_pfd_fp8_k10", 0, 43008, 1, true, 126, 1024, 256, 0),
++    item("dsv41_pfdense_k10", "tf_exl3_pfd_fp8_lanes_k10", 0, 43008, 1, true, 126, 1024, 256, 0),
++    item("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_k12", 0, 45056, 1, true, 128, 1024, 256, 0),
++    item("dsv41_pfdense_k12", "tf_exl3_pfd_fp8_lanes_k12", 0, 45056, 1, true, 126, 1024, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_max_fin", 0, 0, 1, false, 40, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_max_merge", 0, 0, 1, false, 48, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_gumbel_chunk", 0, 0, 1, false, 52, 1184, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_gumbel_fin", 0, 0, 1, false, 26, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_gumbel_merge", 0, 0, 1, false, 39, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_nucleus_choose", 0, 0, 1, false, 62, 33912, 256, 0),
++    item("dsv41_sampling", "dsv41_draft_chain", 0, 0, 1, false, 56, 6320, 128, 0),
++    item("dsv41_sampling", "dsv41_draft_chain_search", 0, 0, 1, false, 64, 13464, 256, 0),
++    item("dsv41_sampling", "dsv41_ds_gumbel_top2_chunk", 0, 0, 1, false, 60, 1344, 256, 0),
++    item("dsv41_sampling", "dsv41_ds_gumbel_top2_fin", 0, 0, 1, false, 41, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_ds_gumbel_top2_merge", 0, 0, 1, false, 38, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_ds_conf_finalize", 0, 0, 1, false, 35, 1056, 256, 0),
++    item("dsv41_sampling", "dsv41_ds_nuc64_chunk", 0, 0, 1, false, 74, 2540, 256, 0),
++    item("dsv41_sampling", "dsv41_ds_nuc64_fin", 0, 0, 1, false, 40, 17408, 512, 0),
++    item("dsv41_sampling", "dsv41_ds_nuc64_merge_v2", 0, 0, 1, false, 51, 3320, 128, 0),
++    item("dsv41_sampling", "dsv41_sampling_nuc_top_part", 0, 0, 1, false, 36, 2076, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_nuc_top_merge", 0, 0, 1, false, 22, 9216, 512, 0),
++    item("dsv41_sampling", "dsv41_sampling_stats_sum_fast", 0, 0, 1, false, 31, 1088, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_stats_fin_pack", 0, 0, 1, false, 40, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_nucleus_choose_packed", 0, 0, 1, false, 76, 33928, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_nuc_top_part_bf16", 0, 0, 1, false, 37, 2068, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_nuc_top_merge_bf16", 0, 0, 1, false, 18, 5120, 512, 0),
++    item("dsv41_sampling", "dsv41_sampling_top3_chunk", 0, 0, 1, false, 94, 1504, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_top3_fin", 0, 0, 1, false, 57, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_top3_merge", 0, 0, 1, false, 58, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_top3_mass_chunk", 0, 0, 1, false, 58, 1280, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_top3_mass_fin", 0, 0, 1, false, 46, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_top3_certify", 0, 0, 1, false, 80, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_emc_stats_max", 0, 0, 1, false, 39, 1056, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_emc_stats_sum", 0, 0, 1, false, 38, 1088, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_emc_stats_fin", 0, 0, 1, false, 42, 0, 32, 0),
++    item("dsv41_sampling", "dsv41_sampling_emc_gumbel_chunk", 0, 0, 1, false, 48, 2720, 256, 0),
++    item("dsv41_sampling", "dsv41_sampling_emc_nucleus_choose_packed", 0, 0, 1, false, 76, 35480, 256, 0),
++};
+--- a/zig/src/core/contract/registry_joins.zig
++++ b/zig/src/core/contract/registry_joins.zig
+@@ -241,6 +241,7 @@
+     @import("nvfp4_tile_pending.zig").records ++
+     @import("nvfp4_fact128_pending.zig").records ++
+     landed_cuda ++
++    @import("dsv41_mia_records.zig").records ++
+     dsv41_pending ++
+     @import("dsv41_release_records.zig").cuda ++
+     @import("inc4_pending.zig").trees ++
+--- a/zig/src/families/deepseek_v41/block_test.zig
++++ b/zig/src/families/deepseek_v41/block_test.zig
+@@ -207,19 +207,24 @@
+     for (program) |call| try std.testing.expect(!call.side and !call.fork and !call.join);
+ }
+
+-/// Every `_plain` launch of a float projection (`<prefix>.plain`), by its weight's name.
++/// Check the packaged BF16 projection path including input and output strides.
+ fn plainLaunches(a: std.mem.Allocator, cs: []const calls.Call) !std.StringArrayHashMapUnmanaged(calls.Call) {
+     var out: std.StringArrayHashMapUnmanaged(calls.Call) = .empty;
+     for (cs) |call| {
+-        if (!std.mem.eql(u8, call.name, "_plain")) continue;
+-        const name = call.args[2].arg.t.role.weight;
++        if (!std.mem.eql(u8, call.name, "tf_dsv41_plain_bf16.gemm")) continue;
++        const name = call.args[1].arg.t.role.weight;
+         if (!std.mem.endsWith(u8, name, ".plain")) continue;
+         try out.put(a, name, call);
+-        // N is the row stride `_plain` stores with, and the grid's second dimension gives the outputs
+-        try t.expectEqual(call.args[4].arg.t.stride[0], call.args[6].arg.i);
+-        try t.expectEqual(@as(i64, 256), call.args[7].arg.i);
+-        try t.expect(!call.args[8].arg.b and call.args[9].arg.b);
+-        try t.expectEqual(call.args[4].arg.t.shape[1], call.grid[1]);
++        const x = call.args[0].arg.t;
++        const w = call.args[1].arg.t;
++        const y = call.args[2].arg.t;
++        try t.expect(x.dt == .bf16 and w.dt == .bf16 and y.dt == .bf16);
++        try t.expectEqual(y.shape[0], call.args[3].arg.i);
++        try t.expectEqual(y.shape[1], call.args[4].arg.i);
++        try t.expectEqual(w.shape[0], call.args[4].arg.i);
++        try t.expectEqual(w.shape[1], call.args[5].arg.i);
++        try t.expectEqual(x.stride[0], call.args[6].arg.i);
++        try t.expectEqual(y.stride[0], call.args[7].arg.i);
+     }
+     return out;
+ }
+@@ -245,7 +250,7 @@
+             try t.expect(std.mem.endsWith(u8, name, ".plain"));
+ }
+
+-test "a float projection runs on `_plain` into its own columns, in a decode window and in a prompt segment" {
++test "a float projection runs on BF16 GEMM into its own columns, in a decode window and in a prompt segment" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -254,18 +259,18 @@
+     const hd: i64 = c.head_dim;
+     // layer 2 is a ratio-2 KV and index source, so its block holds all five projections names.plainOf covers
+     for (@import("float_linear.zig").projections) |proj| try w.dense.put(a, try std.fmt.allocPrint(a, "L2.attn.{s}", .{proj}), 0);
+-    const window_calls = try block.emit(a, &c, &w, .{}, &.{2}, 8, 0, false);
++    const window_calls = try block.emit(a, &c, &w, .{ .short_idx_skip = false }, &.{2}, 8, 0, false);
+     const window = try plainLaunches(a, window_calls);
+     try t.expectEqual(@as(usize, 5), window.count());
+     const gate = window.get("L2.attn.comp_wgate.plain").?;
+     // the compressor's two projections share one row: the gate's half starts at its own column, with the row's stride
+-    try t.expectEqual(2 * hd, gate.args[6].arg.i);
+-    try t.expectEqual(2 * hd, gate.args[4].arg.t.offset);
+-    try t.expectEqual(hd, gate.grid[1]);
+-    try t.expectEqual(@as(i64, 0), window.get("L2.attn.comp_wkv.plain").?.args[4].arg.t.offset);
++    try t.expectEqual(2 * hd, gate.args[7].arg.i);
++    try t.expectEqual(2 * hd, gate.args[2].arg.t.offset);
++    try t.expectEqual(hd, gate.args[4].arg.i);
++    try t.expectEqual(@as(i64, 0), window.get("L2.attn.comp_wkv.plain").?.args[2].arg.t.offset);
+     try t.expectEqual(@as(i64, c.hidden), window.get("L2.attn.wq_a.plain").?.args[5].arg.i);
+     try w.gm.put(a, 2, .{ (1 << 4) | (1 << 6) | (1 << 8), (1 << 4) | (1 << 10) });
+-    const segment_calls = try @import("block_prefill.zig").emitPrefill(a, &c, &w, .{}, &.{2}, 64, 0, false);
++    const segment_calls = try @import("block_prefill.zig").emitPrefill(a, &c, &w, .{ .short_idx_skip = false }, &.{2}, 64, 0, false);
+     const segment = try plainLaunches(a, segment_calls);
+     for ([_][]const u8{ "L2.attn.wq_a.plain", "L2.attn.comp_wkv.plain", "L2.attn.comp_wgate.plain", "L2.attn.ix_wq_b.plain" }) |name|
+         try t.expect(segment.get(name) != null);
+@@ -275,7 +280,7 @@
+     try t.expectEqual(@as(usize, 0), kept.count());
+ }
+
+-test "a float projection's L2 prefetch source is its fp32 matrix whole, never its EXL3 parts" {
++test "a float projection's L2 prefetch source is its BF16 matrix whole, never its EXL3 parts" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+     const a = arena.allocator();
+@@ -286,10 +291,10 @@
+     const srcs = try e.l2pfSources(2, .x);
+     // the x and q groups' float members; ix_wk has no prefetch site
+     const want = [_]struct { []const u8, u64 }{
+-        .{ "L2.attn.wq_a", @as(u64, 4) * c.hidden * c.q_lora },
+-        .{ "L2.attn.comp_wkv", @as(u64, 4) * c.hidden * c.head_dim },
+-        .{ "L2.attn.comp_wgate", @as(u64, 4) * c.hidden * c.head_dim },
+-        .{ "L2.attn.ix_wq_b", @as(u64, 4) * c.q_lora * c.index_heads * c.index_dim },
++        .{ "L2.attn.wq_a", @as(u64, 2) * c.hidden * c.q_lora },
++        .{ "L2.attn.comp_wkv", @as(u64, 2) * c.hidden * c.head_dim },
++        .{ "L2.attn.comp_wgate", @as(u64, 2) * c.hidden * c.head_dim },
++        .{ "L2.attn.ix_wq_b", @as(u64, 2) * c.q_lora * c.index_heads * c.index_dim },
+     };
+     for (want) |x| {
+         var found = false;
+@@ -312,15 +317,47 @@
+     // RMS_FOLD hands the indexer unnormed rows, and no rot_in is in a float projection's path to norm them
+     var normed: ?[]const u8 = null;
+     var plain_x: ?[]const u8 = null;
+-    for (try block.emit(a, &c, &w, .{ .r1 = true }, &.{2}, 8, 0, false)) |call| {
++    for (try block.emit(a, &c, &w, .{ .r1 = true, .short_idx_skip = false }, &.{2}, 8, 0, false)) |call| {
+         if (std.mem.eql(u8, call.name, "_rms") and std.mem.eql(u8, call.args[2].arg.t.role.weight, "L2.attn.q_norm")) {
+             try t.expectEqualStrings("L.qa", call.args[0].arg.t.role.buf);
+             normed = call.args[3].arg.t.role.buf;
+         }
+-        if (std.mem.eql(u8, call.name, "_plain") and std.mem.eql(u8, call.args[2].arg.t.role.weight, "L2.attn.ix_wq_b.plain")) {
++        if (std.mem.eql(u8, call.name, "tf_dsv41_plain_bf16.gemm") and std.mem.eql(u8, call.args[1].arg.t.role.weight, "L2.attn.ix_wq_b.plain")) {
+             try t.expect(normed != null);
+             plain_x = call.args[0].arg.t.role.buf;
+         }
+     }
+     try t.expectEqualStrings(normed orelse return error.TestUnexpectedResult, plain_x orelse return error.TestUnexpectedResult);
+ }
++
++test "split NVFP4 pages keep the packed writer separate from the attention wire and SWA" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const cfg: Config = .{};
++    const w: block.Widths = .{};
++    const p: block.Pool = .{ .comp_pages = 8192, .ik_pages = 16384, .pts = 2048, .split = true };
++    for ([_]i64{ 1, 2 }) |ratio| {
++        const layer: u32 = if (ratio == 1) 20 else 2;
++        for ([_]i64{ 1, 16, 128 }) |n| {
++            var e: block.Emitter = .{ .a = a, .cfg = &cfg, .w = &w, .o = .{ .world = 2, .pool = p }, .n = n, .start = 2048 };
++            const data = try e.pool(layer, ratio);
++            const pg = try e.paging(ratio, true);
++            try t.expectEqual(288, pg.vs);
++            try t.expectEqual(288, pg.ss);
++            try t.expectEqual(256, data[0].t.shape[1]);
++            try t.expectEqual(32, data[1].t.shape[1]);
++            try t.expectEqual(256, data[1].t.offset);
++            for (data) |v| try t.expectEqual(288, v.t.stride[0]);
++            const ix = try e.indexKeys(layer);
++            try t.expectEqual(68, ix.t.stride[0]);
++            const sel = try e.buf("ix.test", .{}, .i32, &.{ n, cfg.index_topk });
++            const received = try e.exchange(layer, ratio, sel);
++            try t.expectEqual(584, received.cv.t.stride[0]);
++            try t.expectEqual(576, received.cs.t.offset);
++            const swa = try e.pool(layer, 0);
++            try t.expectEqual(576, swa[0].t.stride[0]);
++            try t.expectEqual(8, swa[1].t.stride[0]);
++        }
++    }
++}
+--- a/zig/src/families/deepseek_v41/catalog_geometry.zig
++++ b/zig/src/families/deepseek_v41/catalog_geometry.zig
+@@ -35,7 +35,7 @@
+     for (f.segments) |fun| note(fun, 256, 0, 1);
+     note(f.topk_keys, 1024, 0, 1);
+     note(f.topk_keys_wide, 1024, 0, 1);
+-    inline for (.{ "swiglu", "add", "add_bf16", "kv_dense", "kv_gather" }) |name| note(@field(f, name), 256, 0, 1);
++    inline for (.{ "swiglu", "add", "add_bf16", "kv_dense", "kv_gather", "nvkv_gather" }) |name| note(@field(f, name), 256, 0, 1);
+     if (f.kv_pack) |fun| note(fun, 256, 0, 1);
+     if (f.kv_dedup) |row| for (row) |fun| {
+         note(fun, 256, 0, 1);
+--- a/zig/src/families/deepseek_v41/env_validate_test.zig
++++ b/zig/src/families/deepseek_v41/env_validate_test.zig
+@@ -50,6 +50,6 @@
+         try t.expect(std.mem.startsWith(u8, r.name, "TF_DSV41_") or std.mem.eql(u8, r.name, "TF_EXPERIMENTAL") or std.mem.eql(u8, r.name, "TF_TP_KERNEL_IMAGE") or std.mem.eql(u8, r.name, "TF_SESSIONS_DISK_URING"));
+         counts[@backingInt(group(r))] += 1;
+     };
+-    try t.expectEqual([4]usize{ 94, 51, 34, 51 }, counts);
++    try t.expectEqual([4]usize{ 123, 72, 45, 54 }, counts);
+     try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
+ }
