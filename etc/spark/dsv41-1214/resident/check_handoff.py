@@ -1,16 +1,18 @@
 """Linux-only tests for single-use weight transfers. No CUDA or Docker needed."""
 import contextlib
 import hashlib
+import io
 import os
 from pathlib import Path
 import socket
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import bank
 import handoff
 import image_swap
+import standby
 
 
 def digest(data):
@@ -18,7 +20,7 @@ def digest(data):
 
 
 class TransferTest(unittest.TestCase):
-    def exchange(self, change):
+    def exchange(self, change, activation=None):
         identity, layout = digest(b"snapshot"), digest(b"layout")
         message = dict(identity=identity, layout=layout)
         with contextlib.ExitStack() as stack:
@@ -32,8 +34,20 @@ class TransferTest(unittest.TestCase):
             finally:
                 os.close(weight_fd)
             handoff.send(receiver, dict(identity=identity if not change else digest(b"another"), layout=None))
-            with patch.object(handoff, "accept", side_effect=[old, new]):
-                handoff.keep(None, "old", "new", "0", None)
+            name = handoff.NAME
+            if activation is not None:
+                name += "-" + "1"*32
+                r, w = os.pipe()
+                pipe = stack.enter_context(os.fdopen(r, "r"))
+                with os.fdopen(w, "wb") as writer:
+                    writer.write(activation)
+                stack.enter_context(patch.object(handoff.sys, "stdin", pipe))
+                peer = stack.enter_context(patch.object(handoff, "check_peer"))
+            with patch.object(handoff, "accept", side_effect=[old, new]) as accept:
+                handoff.keep(None, "old", "new", "0", None, name)
+                self.assertEqual(accept.call_args.args[-1], name)
+                if activation is not None:
+                    peer.assert_called_once_with(new, "new", "0", None, handoff.NAME)
             sender.close()
             response, imported = handoff.receive(receiver, 1)
             try:
@@ -45,6 +59,65 @@ class TransferTest(unittest.TestCase):
 
     def test_no_publisher_needed_after_export(self):
         self.exchange(False)
+
+    def test_standby_rechecks_renamed_peer_and_closes_on_cancel(self):
+        self.exchange(False, b"+")
+        for cancel in (b"", b"-"):
+            count = len(os.listdir("/proc/self/fd"))
+            with self.assertRaises(SystemExit):
+                self.exchange(False, cancel)
+            self.assertEqual(count, len(os.listdir("/proc/self/fd")))
+
+    def test_standby_must_never_start_cold(self):
+        with patch.dict(os.environ, {"DSV41_STANDBY": "1"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "standby requires"):
+                bank.Owner(["engine"])
+
+    def test_changed_inputs_while_the_receiver_waits_never_reach_the_engine(self):
+        count = len(os.listdir("/proc/self/fd"))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
+            control = Path(tmp) / "control"
+            st.enter_context(patch.multiple(bank, CONTROL=control, SOCKET=control / "rank"))
+            st.enter_context(patch.dict(os.environ, {"DSV41_WEIGHT_TRANSFER": "a"*32}, clear=True))
+            st.enter_context(patch.object(bank, "identity", side_effect=["before", "portable", "after"]))
+            st.enter_context(patch.object(bank.signal, "signal"))
+            spawn = st.enter_context(patch.object(bank.Owner, "spawn"))
+            st.enter_context(patch.object(handoff, "transfer", return_value=(os.memfd_create("weights"), "0"*64)))
+            with self.assertRaisesRegex(ValueError, "input changed"):
+                bank.Owner(["engine"]).run()
+            spawn.assert_not_called()
+            self.assertFalse(control.exists())
+        self.assertEqual(count, len(os.listdir("/proc/self/fd")))
+
+    def test_both_wrappers_wait_for_the_new_invocation_and_ticket(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            holders = [Mock(stdin=io.BytesIO()) for _ in range(2)]
+            for bad in ("old ticket", "new other"):
+                (folder / "active").write_text(bad)
+                with self.assertRaisesRegex(RuntimeError, "wrong activation"):
+                    standby.release(folder, "new", "ticket", holders)
+                self.assertTrue(all(p.stdin.getvalue() == b"" for p in holders))
+            (folder / "active").write_text("new ticket\n")
+            standby.release(folder, "new", "ticket", holders)
+            self.assertTrue(all(p.stdin.getvalue() == b"+" for p in holders))
+
+    def test_standby_requires_compatible_vision_and_live_receivers(self):
+        base = dict(Id=standby.BASE_ID, RootFS=dict(Layers=["pytorch"]))
+        labels = {"tf.bank.standby": "1", "tf.changeset": "splitmx-resident-v2", "tf.bank.snapshot": "abc"}
+
+        def image(layer="pytorch", env="VISION=1", **changes):
+            return dict(RootFS=dict(Layers=[layer] + ["tf"]*5),
+                        Config=dict(Labels={**labels, **changes}, Env=[env, "TF_SSE_PACE=1"]))
+
+        standby.vision_compatible(base, image(), image())
+        for bad in (image("other"), image(env="VISION=0"), image(**{"tf.bank.standby": "0"}),
+                    image(**{"tf.bank.snapshot": "changed"})):
+            with self.assertRaises(RuntimeError):
+                standby.vision_compatible(base, image(), bad)
+        with patch.object(standby.subprocess, "check_output", side_effect=["target:true", "target:false"]):
+            with self.assertRaisesRegex(RuntimeError, "receiver unavailable"):
+                standby.confirm_waiting(["ssh"], "id", "target", [])
 
     def test_mismatch_releases_all_references(self):
         count = len(os.listdir("/proc/self/fd"))
@@ -120,6 +193,11 @@ class TransferTest(unittest.TestCase):
                 bank.identity(args, portable=True)
 
     def test_busy_after_export_releases_handles_without_stopping(self):
+        for fast in (False, True):
+            with self.subTest(fast=fast):
+                self.busy_after_export(fast)
+
+    def busy_after_export(self, fast):
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
             def replace(obj, name, **kwargs):
                 return st.enter_context(patch.object(obj, name, **kwargs))
@@ -131,10 +209,18 @@ class TransferTest(unittest.TestCase):
             replace(image_swap, "channels")
             replace(image_swap.time, "sleep")
             replace(image_swap, "export", return_value=["layout0", "layout1"])
+            replace(standby, "connection")
+            replace(standby, "stage")
+            replace(standby, "encoder", return_value="e"*64)
+            replace(image_swap, "confirm")
+            discard = replace(standby, "discard")
+            reserve = replace(standby, "reserve")
             cancel = replace(image_swap, "both")
             stop = replace(image_swap, "stop")
             with self.assertRaisesRegex(RuntimeError, "busy"):
-                image_swap.swap("invocation", "old", "new", True, False)
+                image_swap.swap("invocation", "old", "new", True, False, fast)
+            self.assertEqual(discard.call_count, int(fast))
+            reserve.assert_not_called()
             self.assertEqual(cancel.call_args.args[1], "cancel")
             holders.return_value.__exit__.assert_called_once()
             stop.assert_not_called()
@@ -161,6 +247,38 @@ class TransferTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "configuration changed"):
                     image_swap.install(("old", "stamp"), ("new", "changed"))
                 self.assertEqual(stamp.read_text(), "other")
+
+    def test_failed_promotion_restores_the_previous_image_before_cold_start(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as st:
+            folder = Path(tmp)
+            env, stamp, marker = (folder / f for f in ("keys.env", "prepared", "ticket"))
+            env.write_text("old")
+            stamp.write_text("before")
+            unit = dict(InvocationID="a"*32, ActiveState="active", NRestarts="0")
+            starts = []
+
+            def run(cmd, timeout=15):
+                if cmd[0] == "ss":
+                    return ""
+                self.assertEqual(cmd, image_swap.SYSTEM + ["start", image_swap.UNIT])
+                starts.append((env.read_text(), stamp.read_text(), marker.exists()))
+                unit.update(InvocationID="b"*32, ActiveState="active")
+
+            recovery = Mock()
+            st.enter_context(patch.object(image_swap.reload, "verify"))
+            st.enter_context(patch.multiple(image_swap, ENV=env, STAMP=stamp, MARKER=marker, STAGE=folder,
+                field=unit.__getitem__, run=run, stop=lambda *_: unit.update(ActiveState="inactive"),
+                configuration=Mock(return_value=(("old", "before"), ("new", "after"))),
+                relays=lambda *_: contextlib.nullcontext([]),
+                channels=contextlib.nullcontext, confirm=Mock(), both=Mock(), idle=Mock(), healthy=Mock(),
+                export=Mock(return_value=["a", "b"]), wait_ready=recovery))
+            st.enter_context(patch.multiple(standby, connection=contextlib.nullcontext, stage=Mock(),
+                discard=Mock(), confirm_waiting=Mock(), encoder=Mock(return_value="e"*64),
+                release=Mock(side_effect=RuntimeError("promotion failed"))))
+            with self.assertRaisesRegex(RuntimeError, "promotion failed"):
+                image_swap.swap(unit["InvocationID"], "old", "new", False, False, True)
+            self.assertEqual(starts, [("new", "after", True), ("old", "before", False)])
+            recovery.assert_called_once_with(unit["InvocationID"], 420)
 
 
 if __name__ == "__main__":

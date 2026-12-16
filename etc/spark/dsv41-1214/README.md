@@ -61,7 +61,7 @@ costs 530 bytes per token per rank, 2.07 GiB on each Spark. The four
 requests together can use at most 1.6M tokens. The remaining pages can
 hold conversation prefixes for later turns.
 
-Both ranks use `tensorfold-dsv41:mia14b-ac2f1faec6ce` with the
+Both ranks use `tensorfold-dsv41:mia14d-f17a7a3ade11` with the
 [resident loader](resident/README.md). Changing a compatible image keeps
 the sealed weights on each Spark. The new processes start with empty KV
 state. The first start on a machine still reads the prepared weights.
@@ -89,18 +89,20 @@ lost on restart.
 
 ### Verification on the two Sparks
 
-The Mia 0078 deployment reported 4,202,496 tokens on each Spark
-after the [cross-image transfer](resident/README.md#measurements).
-The engine estimated 4.87 GiB free on spark2 and 6.93 GiB on spark1 at
-the worst serving point. The head cleared the 4 GiB floor but fell
-short of the 5 GiB target.
+The [staged image transfer](resident/README.md#measurements) kept the
+vision process and 4,202,496-token split pool configuration. Both ranks
+confirmed weight reuse. At peak load the engine estimated 4.77 GiB
+free on spark2 and 6.91 GiB on spark1. The head cleared the 4 GiB
+floor but fell short of the 5 GiB target.
+
+The following checks passed on `mia14d` after the switch.
 
 - The two fresh 267,035-token prompts returned exactly `TEAL-7821`
   and `LIME-3405`. Both reported zero cached tokens and finished in
-  350 s together on the public service with other traffic. The two
+  316.58 s together, with 263 and 264 progress events. The two
   requests overlapped, but large prompt prefills ran one at a time.
 - Two 640-token replies continued streaming during a 16,222-token
-  vision prefill. Both emitted 213 content chunks during that prefill.
+  vision prefill. Both emitted 212 content chunks during that prefill.
   A fourth request finished in 1.1 s, before the vision answer.
 - Reversing a two-color image and then restoring it reused 5,328 of
   5,545 tokens on each hit. The answers followed both image changes.
@@ -303,16 +305,21 @@ SHA-256 values inside the image on each host.
 
 ### Rollout and reloads
 
-For a compatible upgrade or rollback between the current image and
-`tensorfold-dsv41:bridge-d427db572128`, use the
-[image handoff](resident/README.md#switch-compatible-images) on spark2.
+Use the [image handoff](resident/README.md#switch-compatible-images)
+on spark2. The `--fast` flag stages both rank containers before stopping
+the old pair. Use it for compatible receivers such as `mia14c` and
+`mia14d`. Omit it to roll back to `tensorfold-dsv41:mia14b-ac2f1faec6ce`
+or `tensorfold-dsv41:bridge-d427db572128`.
 The bridge runs the previous 74-patch binaries with the new owner. It
 uses the same FP4 kernels and prepared weights.
 Confirm an actual response from the hosted fallback and drain requests
 before taking the engine down.
 
 The following legacy selectors require the exact prior environment.
-To return to the original `ramhot` setup from the bridge, first run
+To return to the original `ramhot` setup from the bridge, reverse only
+[standby.patch](resident/standby.patch) in the recipe first. Verify
+`recipe/start.sh` matches `keys/mia-resident.HeLVV2ZP/start.candidate`
+and that no swap is in progress. Then run
 `python3 -B keys/mia-resident.HeLVV2ZP/bootstrap.py rollback "$inv"` from
 `~/dsv41-1214/mia` on spark2, using the bridge's current invocation ID
 after the idle and fallback checks. This restores the old launcher,
@@ -345,7 +352,7 @@ seconds to check that the engine stays idle.
 ```sh
 cd ~/dsv41-1214/mia
 inv=$(systemctl --user show dsv41-1214-tensorfold -p InvocationID --value)
-python3 keys/mia-resident.HeLVV2ZP/coordinator/reload.py "$inv" tensorfold-dsv41:mia14b-ac2f1faec6ce --public --check
+python3 keys/swap-fast.cxcaA5Wz/coordinator4/reload.py "$inv" tensorfold-dsv41:mia14d-f17a7a3ade11 --public --check
 ```
 
 ### FP8 rollback

@@ -6,9 +6,11 @@ processes with empty KV caches and new NCCL connections.
 
 - [reload.py](reload.py) replaces the processes inside the same two
   containers. The vision sidecar keeps running.
-- [image_swap.py](image_swap.py) replaces the containers and vision
-  sidecar. A temporary process on each Spark holds its own allocation
-  until the new image imports it.
+- [image_swap.py](image_swap.py) replaces both rank containers. With
+  `--fast` it prepares the new containers while the old ones serve and
+  keeps the vision encoder running. The ordinary path also replaces vision.
+  A temporary process on each Spark holds its own allocation until the
+  new image imports it.
 - An ordinary service restart, reboot, changed layout or different
   checkpoint needs a cold load. See [deployment and rollback](../README.md).
 
@@ -60,8 +62,11 @@ off. The target runs new binaries with both flags on. Each pair uses the
 same session and runtime mounts with the `-mia14` suffix. The image wrapper
 disables disk sessions.
 
-Apply [launcher.patch](launcher.patch) once on the local recipe's
-`start.sh` in the stopped state. This change is already installed.
+Apply [launcher.patch](launcher.patch) to the local recipe first. Then
+apply [standby.patch](standby.patch) to that tree. Both patches are
+installed on spark2. For a rebuild, check each patch with
+`git apply --check` before applying it to the stopped recipe. Keep
+`start.sh`, `stop.sh` and `scripts/nodes.sh` executable.
 The launcher consumes a one-use 60-second marker created after the
 coordinator confirms that both hosts are holding a sealed allocation.
 It checks the image, deadline and both local sockets. Credit only 99
@@ -73,16 +78,17 @@ check. An ordinary launch gets no credit. The runtime floor stays at 4 GiB.
 Verify both images, model and asset pins on both hosts. Check the
 gateway registry, hosted response and idle state as for an in-place
 reload. Run the commands from the coordinator directory on spark2.
-These examples use the public listener. Replace `next` with the bridge
-tag to go in the opposite direction.
+These examples use the public listener. Set `next` to a verified, already
+installed image other than the running one. The example switches to
+the previous standby-capable receiver.
 
 ```sh
-cd ~/dsv41-1214/mia/keys/mia-resident.HeLVV2ZP/coordinator
+cd ~/dsv41-1214/mia/keys/swap-fast.cxcaA5Wz/coordinator4
 inv=$(systemctl --user show dsv41-1214-tensorfold -p InvocationID --value)
 old=$(docker inspect -f '{{.Config.Image}}' dsv41-1214-exl3-tf)
-next=tensorfold-dsv41:mia14b-ac2f1faec6ce
-python3 -B image_swap.py "$inv" "$old" "$next" --public --check
-python3 -B image_swap.py "$inv" "$old" "$next" --public
+next=tensorfold-dsv41:mia14c-16a6e151b7e8
+python3 -B image_swap.py "$inv" "$old" "$next" --public --fast --check
+python3 -B image_swap.py "$inv" "$old" "$next" --public --fast
 ```
 
 The check sends both handles to the local relays and releases them
@@ -90,6 +96,41 @@ without changing the service. The second command checks idle again,
 stops the unit, replaces only `IMAGE` and the prepared image identity
 and starts the unit. Keep the command running until verification
 finishes. Run under a transient user service when connected over SSH.
+
+### Fast path
+
+Use the matching [standby.py](standby.py), [handoff.py](handoff.py),
+[reload.py](reload.py) and [image_swap.py](image_swap.py) together on
+spark2. Both hosts must have the new image. Only the receiver needs
+`tf.bank.standby=1`. Omit `--fast` from both commands for older
+receivers such as `mia14b` or `bridge`, or to replace the vision runtime.
+Keep all of the normal compatibility checks.
+
+1. The coordinator opens one temporary SSH connection for recipe
+   commands. The launcher probes both links and verifies the worker's
+   bootstrap and container policy files. It starts both replacement
+   containers in parallel under temporary names. Only the CPU wrappers
+   run. They cannot start a second engine while waiting for the allocation.
+2. The coordinator verifies the encoder's pinned base layers, image
+   settings, read-only mounts, code timestamps and listener. The public
+   idle check runs again. A cancelled rehearsal or a busy service releases
+   both handles and removes the temporary containers without stopping the
+   running pair.
+3. The stop script keeps the encoder only for the recorded service
+   invocation and exact container ID, for up to 60 seconds. The new
+   launcher checks memory, starts both memory guards, verifies vision
+   and promotes the waiting containers to the regular rank names.
+4. Both relays wait for the new invocation and matching transfer ticket
+   before checking the socket peers under their new names. Only then do
+   the receivers get the handles. The coordinator checks that both
+   imports succeeded and the same vision container is still available.
+
+If the coordinator is interrupted, check the service, both ranks and any
+temporary containers before retrying. Inspect `dsv41-1214-stage` in
+`$XDG_RUNTIME_DIR` on spark2. Never remove a live coordinator's socket
+or give a fresh launch memory credit by creating a marker manually.
+
+### Verification and recovery
 
 Each host uses a private Unix socket on the sessions mount. The
 coordinator sends instructions over SSH. CUDA descriptors never cross
@@ -110,6 +151,31 @@ taken over or a listener exists, check its state before intervening.
 Never edit the prepared weights to force a match.
 
 ## Measurements
+
+The 2026-12-17 public swap from `mia14c-16a6e151b7e8` to
+`mia14d-f17a7a3ade11` took **7.878 s from stop to health**. Both
+images used the same inference binaries. Each Spark reused its
+106,657,896,448-byte allocation and original layout. The vision
+container, PID and start time stayed unchanged.
+
+| Phase | Seconds |
+| --- | ---: |
+| Preflight, stage both receivers and recheck idle while serving | 9.174 |
+| Stop the old ranks and verify removal | 2.718 |
+| Start the unit, verify the guards and hand off both allocations | 1.290 |
+| Recreate local engine state and reach health | 3.870 |
+| Verify imports and finish cleanup | 1.117 |
+| Full coordinator command | 18.169 |
+
+A separate local probe sampled `/health` every 30 ms. The gap between
+successful responses was 7.708 s. The earlier staged rollout to
+`mia14c` took 9.343 s from stop to health. That version listed every
+Docker container twice on the head. Both checks now filter by rank
+name and retain the exact name comparison. These timings are single
+observations. They exclude building and distributing images, the
+external fallback check and any wait for active work to finish.
+
+### Earlier full image swap
 
 The cold migration to `bridge-d427db572128` took 186.77 s from the
 start of the stop through health. Switching from the bridge to
@@ -218,17 +284,14 @@ generate a new pin just to work around a mismatch.
    ```
 
 4. Build from the verified local base. Choose a new tag for every
-   change, including wrapper changes. The coordinator now treats a
-   cancelled rehearsal as a clean exit. This host-only change to
-   `handoff.py` also changes the image input hash on a rebuild. Run
-   with Bash.
+   change, including wrapper changes. Run with Bash.
 
    ```sh
    set -eu
    file_sha() { sha256sum "$1" | cut -d' ' -f1; }
    id=$(sha256sum Dockerfile tensorfold-dsv41 tf-dsv41 bank.py pin.py handoff.py \
        snapshot/{pack,rank0,rank1,abi} | sha256sum | cut -c1-12)
-   image="tensorfold-dsv41:mia14b-$id"
+   image="tensorfold-dsv41:mia14d-$id"
    snapshot=$(cd snapshot && sha256sum pack rank0 rank1 | sha256sum | cut -d' ' -f1)
    docker buildx build --network none --provenance=false --load \
      --build-arg SOURCE_DATE_EPOCH=0 --build-arg IDENT="$id" \

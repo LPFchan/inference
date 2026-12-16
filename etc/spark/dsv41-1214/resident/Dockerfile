@@ -16,7 +16,7 @@ RUN set -eu; test -n "$IDENT"; cd /opt/tensorfold/snapshot; \
     cd /opt/tensorfold/bin; \
     printf '%s  %s\n' "$BINARY_SHA" tensorfold-dsv41 "$WORKER_SHA" tf-dsv41 | sha256sum --quiet -c -; \
     printf '%s  /assets/aot/aot.json\n' "$AOT_SHA" >/opt/tensorfold/index.sha256
-LABEL tf.bank.abi=$ABI tf.bank.snapshot=$SNAPSHOT
+LABEL tf.bank.standby=1 tf.bank.abi=$ABI tf.bank.snapshot=$SNAPSHOT
 LABEL tf.hash=$IDENT tf.rank0.sha256=$BINARY_SHA tf.rank1.sha256=$WORKER_SHA \
     tf.aot.sha256=$AOT_SHA tf.split.kv=nvfp4-index-mxfp4 tf.changeset=splitmx-resident-v2
 ENV TF_DSV41_PREFILL_PIECES=$PACING TF_SSE_PACE=$PACING
