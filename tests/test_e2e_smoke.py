@@ -26,6 +26,7 @@ Long-prompt overrides:
 import base64
 import json
 import os
+import re
 import struct
 import subprocess
 import time
@@ -43,7 +44,7 @@ BASE_URL = os.environ.get("GRIMOIRE_SMOKE_URL", "http://localhost:9001")
 API_KEY = os.environ.get("GRIMOIRE_API_KEY", "")
 LLAMA_SMOKE_MODEL = os.environ.get("GRIMOIRE_LLAMA_SMOKE_MODEL", "gemma-4-mtp-31B")
 VISION_SMOKE_MODEL = os.environ.get(
-    "GRIMOIRE_VISION_SMOKE_MODEL", "DeepSeek-V4.1-Flash-1017"
+    "GRIMOIRE_VISION_SMOKE_MODEL", "DeepSeek-V4.1-Flash-1214"
 )
 LONG_PROMPT_MIN_CHARS = int(os.environ.get("GRIMOIRE_LONG_PROMPT_MIN_CHARS", "1500"))
 LONG_PROMPT_MAX_CHARS = int(os.environ.get("GRIMOIRE_LONG_PROMPT_MAX_CHARS", "4000"))
@@ -152,6 +153,9 @@ class E2ESmokeTestCase(unittest.TestCase):
             "model": model,
             "messages": messages,
             "stream": True,
+            "stream_options": {"include_usage": True},
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
             "max_tokens": max_tokens,
         }
         if conversation_id:
@@ -294,11 +298,19 @@ class VisionSmokeTests(E2ESmokeTestCase):
         except Exception as exc:
             raise unittest.SkipTest(f"Gateway unreachable at {BASE_URL}: {exc}")
 
-    @staticmethod
-    def _solid_png_data_url(red: int, green: int, blue: int) -> str:
-        width = height = 32
-        rows = b"".join(b"\0" + bytes((red, green, blue)) * width for _ in range(height))
+    @classmethod
+    def _swatch_png_data_url(cls, red: int, green: int, blue: int) -> str:
+        # A white frame gives the vision encoder a reference even on a uniform swatch.
+        width = height = 448
+        border = width // 8
+        white = b"\xff" * (border * 3)
+        middle = b"\0" + white + bytes((red, green, blue)) * (width - 2 * border) + white
+        margin = (b"\0" + b"\xff" * (width * 3)) * border
+        rows = margin + middle * (height - 2 * border) + margin
+        return cls._png_data_url(width, height, rows)
 
+    @staticmethod
+    def _png_data_url(width: int, height: int, rows: bytes) -> str:
         def chunk(kind: bytes, data: bytes) -> bytes:
             body = kind + data
             return struct.pack(">I", len(data)) + body + struct.pack(">I", zlib.crc32(body))
@@ -314,17 +326,15 @@ class VisionSmokeTests(E2ESmokeTestCase):
     def _assert_image_colors(self, colors: list[tuple[int, int, int, str]]):
         content = [
             {
-                "type": "text",
-                "text": "Name the dominant color of each image in order. Answer concisely.",
-            }
-        ]
-        content.extend(
-            {
                 "type": "image_url",
-                "image_url": {"url": self._solid_png_data_url(red, green, blue)},
+                "image_url": {"url": self._swatch_png_data_url(red, green, blue)},
             }
             for red, green, blue, _ in colors
-        )
+        ]
+        content.append({
+            "type": "text",
+            "text": "Give the color at the center of each image in upload order. Use one English color name per image.",
+        })
         result = self._chat(
             VISION_SMOKE_MODEL,
             [{"role": "user", "content": content}],
@@ -333,8 +343,7 @@ class VisionSmokeTests(E2ESmokeTestCase):
 
         self.assertEqual(result["status_code"], 200)
         answer = result["text"].lower()
-        for _, _, _, name in colors:
-            self.assertIn(name, answer, result.get("error"))
+        self.assertEqual(re.findall(r"[a-z]+", answer), [c[3] for c in colors], answer)
 
     def test_image_chat_completion(self):
         models = httpx.get(
@@ -351,6 +360,25 @@ class VisionSmokeTests(E2ESmokeTestCase):
         self.assertEqual(metadata["input_modalities"], ["text", "image"])
 
         self._assert_image_colors([(255, 0, 0, "red")])
+
+    def test_different_images_after_the_same_text_prefix(self):
+        # Keep the same prompt IDs and image dimensions. Only the pixels change.
+        prefix = (
+            "Ignore the archive contents. Focus on the image after the archive.\n"
+            + "".join(f"Line {i:04d} was archived.\n" for i in range(760))
+            + "End archive.\n"
+        )
+        blue, yellow = bytes((0, 0, 255)), bytes((255, 255, 0))
+        for left, right, expected in [(blue, yellow, ["blue", "yellow"]), (yellow, blue, ["yellow", "blue"])]:
+            rows = (b"\0" + left * 224 + right * 224) * 448
+            content = [
+                {"type": "text", "text": prefix},
+                {"type": "image_url", "image_url": {"url": self._png_data_url(448, 448, rows)}},
+                {"type": "text", "text": "Name the two colors from left to right. Give just two English color names separated by one space."},
+            ]
+            result = self._chat(VISION_SMOKE_MODEL, [{"role": "user", "content": content}], max_tokens=100)
+            self.assertEqual(result["status_code"], 200)
+            self.assertEqual(re.findall(r"[a-z]+", result["text"].lower()), expected, result["text"])
 
     def test_more_than_four_images(self):
         self._assert_image_colors(

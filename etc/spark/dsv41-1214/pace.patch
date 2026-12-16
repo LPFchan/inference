@@ -1,0 +1,24 @@
+--- a/zig/src/server/chat_generation.zig
++++ b/zig/src/server/chat_generation.zig
+@@ -334,4 +334,6 @@
+                 m.cond.waitTimeout(m.io, &m.mutex, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }) catch {};
+             }
++            // A finished or backlogged producer needs immediate draining, not a paced replay.
++            const caught_up = !m.finished and g.chunk_index == m.chunks.items.len;
+             const progress = if (g.return_progress) m.progress else null; // read with the chunk: it precedes its tokens
+             m.mutex.unlock(m.io);
+@@ -374,9 +376,12 @@
+                 const now_p = nowNs(g.srv.io);
+                 const pcfg = paceCfg();
+-                const can_pace = pcfg.enabled and tokens.len > 1 and g.sink != null and g.sink.?.tokens == null and
++                // Preserve engine boundaries for the first visible chunk, token/logprob
++                // streams and tool parsers. Splitting DSML can drop or duplicate calls.
++                const can_pace = pcfg.enabled and caught_up and g.pace_started and g.tools.len == 0 and
++                    tokens.len > 1 and g.sink != null and g.sink.?.tokens == null and
+                     g.liveRows() == null and g.srv.text.vtable.format != .kimi and !@import("chat_inkling2.zig").enabled(g.srv);
+                 if (g.pace_last_ns) |prev| {
+                     const step_ms = std.math.clamp(@as(f64, @floatFromInt(@max(0, now_p - prev))) / 1e6, 5.0, 200.0);
+-                    const per_tok = step_ms / @as(f64, @floatFromInt(tokens.len));
++                    const per_tok = step_ms / @as(f64, @floatFromInt(@max(tokens.len, 1)));
+                     g.pace_ema_ms = std.math.clamp(0.75 * g.pace_ema_ms + 0.25 * per_tok, pcfg.min_ms, pcfg.max_ms);
+                 }

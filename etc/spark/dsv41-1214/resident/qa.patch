@@ -4,6 +4,159 @@
          counts[@backingInt(group(r))] += 1;
      };
 -    try t.expectEqual([4]usize{ 123, 72, 45, 54 }, counts);
-+    try t.expectEqual([4]usize{ 123, 72, 45, 55 }, counts);
++    try t.expectEqual([4]usize{ 123, 73, 45, 55 }, counts);
      try t.expectEqual(e.Kind.path, e.rule("TF_DSV41_LAYER_HASH").kind);
  }
+--- a/zig/src/families/deepseek_v41/kv/sched_test.zig
++++ b/zig/src/families/deepseek_v41/kv/sched_test.zig
+@@ -225,4 +225,5 @@
+     var p = sched.Planner.init(gpa, .{
+         .rows = S.rows,
++        .decode_rows = 0, // The recorded batch.py vectors predate the mixed-round cap.
+         .short = S.short,
+         .share = S.share,
+--- a/zig/src/families/deepseek_v41/kv/sched.zig
++++ b/zig/src/families/deepseek_v41/kv/sched.zig
+@@ -602,2 +602,24 @@
+     _ = @import("sched_crash_test.zig");
+ }
++
++test "mixed rounds protect decode and recover full prefill on the last decoder's exit" {
++    var p = Planner.init(std.testing.allocator, .{ .rows = 2048 });
++    defer p.deinit();
++    try p.seqs.append(p.gpa, .{ .key = 1, .n = 256, .submitted = 0, .done = 255, .save_at = null, .decoding = true });
++    try p.seqs.append(p.gpa, .{ .key = 2, .n = 9000, .submitted = 1, .done = 0, .save_at = null });
++    var out: std.ArrayList(Piece) = .empty;
++    defer out.deinit(p.gpa);
++    var finals: std.ArrayList(usize) = .empty;
++    defer finals.deinit(p.gpa);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(u64, 512), out.items[0].end);
++    p.after(0.020, 0.0);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(usize, 0), out.items.len);
++    p.after(0, 0.025);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(u64, 1024), out.items[0].end);
++    p.ended(1);
++    try p.plan(null, &out, &finals);
++    try std.testing.expectEqual(@as(u64, 3072), out.items[0].end);
++}
+--- a/zig/src/server/chat_ocr_test.zig
++++ b/zig/src/server/chat_ocr_test.zig
+@@ -68,5 +68,5 @@
+ }
+
+-test "ocr chat: image_bytes: an 11 MiB limit accepts a 10.5 MiB data URL that chat's default refuses in its own words" {
++test "ocr chat: image_bytes: a 33 MiB limit accepts a 32.5 MiB data URL that chat's default refuses in its own words" {
+     var arena = std.heap.ArenaAllocator.init(t.allocator);
+     defer arena.deinit();
+@@ -75,5 +75,5 @@
+     var dummy: u8 = 0;
+     const v: api.Vision = .{ .ctx = &dummy, .prepare = framed, .image_token = 9, .image_tokens = 64, .max_images = 4 };
+-    const image = try a.alloc(u8, (21 << 20) / 2);
++    const image = try a.alloc(u8, (65 << 20) / 2);
+     @memset(image, 'a');
+     @memcpy(image[0..3], "\xff\xd8\xff");
+@@ -85,19 +85,19 @@
+     try t.expectError(error.Refused, images.expand(v, null, images.MarkText.text(), &cx, msgs, &ids, 0));
+     try t.expectEqualStrings("image data URL exceeds the encoded byte limit", cx.message);
+-    const x = (try images.expandWith(v, null, images.MarkText.text(), &cx, msgs, &ids, 0, .{ .each = 11 << 20, .total = 11 << 20 }, null)).?;
++    const x = (try images.expandWith(v, null, images.MarkText.text(), &cx, msgs, &ids, 0, .{ .each = 33 << 20, .total = 33 << 20 }, null)).?;
+     try t.expectEqual(@as(u64, image.len), x.images[0].hash);
+-    // the request's total binds as well: a 10 MiB total refuses the same image under an 11 MiB per-image limit
+-    try t.expectError(error.Refused, images.expandWith(v, null, images.MarkText.text(), &cx, msgs, &ids, 0, .{ .each = 11 << 20, .total = 10 << 20 }, null));
+-    try t.expectEqualStrings("image data URL exceeds the encoded byte limit of 10 MB", cx.message);
+-}
+-
+-test "ocr chat: image_bytes: chat's default limits refuse a request past 20 MB with images.py's words" {
+-    var arena = std.heap.ArenaAllocator.init(t.allocator);
+-    defer arena.deinit();
+-    const a = arena.allocator();
+-    var cx: Cx = .{ .a = a };
+-    var dummy: u8 = 0;
+-    const v: api.Vision = .{ .ctx = &dummy, .prepare = framed, .image_token = 9, .image_tokens = 64, .max_images = 4 };
+-    const image = try a.alloc(u8, 7 << 20); // each under chat's 10 MB; three pass its 20 MB request total
++    // the request's total binds as well: a 32 MiB total refuses the same image under a 33 MiB per-image limit
++    try t.expectError(error.Refused, images.expandWith(v, null, images.MarkText.text(), &cx, msgs, &ids, 0, .{ .each = 33 << 20, .total = 32 << 20 }, null));
++    try t.expectEqualStrings("image data URL exceeds the encoded byte limit of 32 MB", cx.message);
++}
++
++test "ocr chat: image_bytes: chat's default limits refuse a request past 128 MiB with images.py's words" {
++    var arena = std.heap.ArenaAllocator.init(t.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    var cx: Cx = .{ .a = a };
++    var dummy: u8 = 0;
++    const v: api.Vision = .{ .ctx = &dummy, .prepare = framed, .image_token = 9, .image_tokens = 64, .max_images = 5 };
++    const image = try a.alloc(u8, 26 << 20); // five under the individual 32 MiB cap, 130 MiB in total
+     @memset(image, 'a');
+     @memcpy(image[0..3], "\xff\xd8\xff");
+@@ -105,6 +105,12 @@
+     _ = std.base64.standard.Encoder.encode(encoded, image);
+     const part = try std.fmt.allocPrint(a, "{{\"type\": \"image_url\", \"image_url\": {{\"url\": \"data:image/jpeg;base64,{s}\"}}}}", .{encoded});
+-    const msgs = try parse(a, try std.fmt.allocPrint(a, "[{{\"role\": \"user\", \"content\": [{s}, {s}, {s}]}}]", .{ part, part, part }));
+-    try t.expectError(error.Refused, images.expand(v, null, images.MarkText.text(), &cx, msgs, &[_]u32{ 1, 9, 9, 9, 2 }, 0));
++    const item = try parse(a, part);
++    var content: [5]json.Value = @splat(item);
++    const msg = try json.newObject(a);
++    try msg.put(a, "role", .{ .string = "user" });
++    try msg.put(a, "content", .{ .array = &content });
++    var values = [_]json.Value{.{ .object = msg }};
++    const msgs: json.Value = .{ .array = &values };
++    try t.expectError(error.Refused, images.expand(v, null, images.MarkText.text(), &cx, msgs, &[_]u32{ 1, 9, 9, 9, 9, 9, 2 }, 0));
+     try t.expectEqualStrings("the request's images exceed 20 MB encoded", cx.message);
+ }
+@@ -194,5 +200,5 @@
+     defer arena.deinit();
+     const a = arena.allocator();
+-    const payload = try a.alloc(u8, (30 << 20) + 1);
++    const payload = try a.alloc(u8, images.max_image_bytes * 3 + 1);
+     @memset(payload, 'x');
+     const url = try std.fmt.allocPrint(a, "data:image/png,{s}", .{payload});
+--- a/zig/src/server/http_limits_test.zig
++++ b/zig/src/server/http_limits_test.zig
+@@ -549,5 +549,5 @@
+ }
+
+-test "HTTP limits: strict decoded pixels admit exactly 32 MiPixels and refuse the third preparation" {
++test "HTTP limits: strict decoded pixels admit exactly 320 MiPixels and refuse the third preparation" {
+     const name = strict_name;
+     const saved = if (std.c.getenv(name)) |v| try std.testing.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+@@ -559,5 +559,5 @@
+     defer arena.deinit();
+     const a = arena.allocator();
+-    const url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAIAAAAAgACAIAAAABmir1"; // signature and CRC-valid IHDR: 8192 x 2048
++    const url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAQAAAACgACAIAAACe84VR"; // signature and CRC-valid IHDR: 16384 x 10240
+     const turn = "{\"role\":\"user\",\"content\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ url ++ "\"}}]}";
+     const msgs = (try json.parse(a, "[" ++ turn ++ "," ++ turn ++ "," ++ turn ++ "]")).ok;
+--- a/zig/src/server/keepalive_test.zig
++++ b/zig/src/server/keepalive_test.zig
+@@ -52,5 +52,5 @@
+     const chat = try d.request(a, io, port, "POST", "/v1/chat/completions", try d.chatBody(a, "@wait", true));
+     try testing.expectEqual(@as(u16, 200), chat.status);
+-    const first_token = std.mem.indexOf(u8, chat.body, "\" ok\"") orelse {
++    const first_token = std.mem.indexOf(u8, chat.body, "\"ok\"") orelse {
+         std.debug.print("{s}\n", .{chat.body[0..@min(chat.body.len, 1500)]});
+         return error.NoToken;
+@@ -102,5 +102,5 @@
+     const chat = try d.request(a, io, port, "POST", "/v1/chat/completions", try d.chatBody(a, "@wait", true));
+     try testing.expectEqual(@as(u16, 200), chat.status);
+-    const first_token = std.mem.indexOf(u8, chat.body, "\" ok\"") orelse return error.NoToken;
++    const first_token = std.mem.indexOf(u8, chat.body, "\"ok\"") orelse return error.NoToken;
+     const before = chat.body[0..first_token];
+     try testing.expect(std.mem.count(u8, before, "\"delta\": {\"content\": \"\"}, \"finish_reason\": null") >= 3);
+--- a/zig/src/server/status_routes.zig
++++ b/zig/src/server/status_routes.zig
+@@ -478,5 +478,10 @@
+         try std.testing.expect(!flags.get("vision").?.bool);
+         inline for (@typeInfo(api.Info).@"struct".field_names) |name| if (@FieldType(api.Info, name) == bool) {
+-            try std.testing.expectEqual(@field(info, name), flags.get(name).?.bool);
++            // Mia 0072 added a copy-drafting control outside the public Capability enum.
++            if (comptime std.mem.eql(u8, name, "prediction")) {
++                try std.testing.expect(flags.get(name) == null);
++            } else {
++                try std.testing.expectEqual(@field(info, name), flags.get(name).?.bool);
++            }
+         };
+     }

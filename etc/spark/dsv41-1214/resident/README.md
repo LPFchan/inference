@@ -1,15 +1,16 @@
 # Reloading the two Spark ranks
 
-Use the resident loader to restart **the same build on the same weights**
-between tests. Each container keeps a handle to one 99.3 GiB allocation.
-Both TensorFold processes exit before their replacements start. The new
-processes reconstruct the tensor addresses, open fresh NCCL connections
-and begin with empty KV state. The vision sidecar stays running. The
-handle cannot survive stopping the container or switching models.
+Each Spark holds a sealed, read-only 99.3 GiB CUDA allocation. Choose the
+operation that matches the change. Both operations restart the inference
+processes with empty KV caches and new NCCL connections.
 
-Expect a cold read for the first launch, a new image, a changed model
-or a restart of the systemd unit. Use the ordinary loader for development
-with a changing checkpoint. See [deployment and rollback](../README.md).
+- [reload.py](reload.py) replaces the processes inside the same two
+  containers. The vision sidecar keeps running.
+- [image_swap.py](image_swap.py) replaces the containers and vision
+  sidecar. A temporary process on each Spark holds its own allocation
+  until the new image imports it.
+- An ordinary service restart, reboot, changed layout or different
+  checkpoint needs a cold load. See [deployment and rollback](../README.md).
 
 ## Before a reload
 
@@ -48,15 +49,87 @@ its owner exits. Check the service invocation and restart count. Once
 both ranks are down, use the cold service start or the verified fallback
 image. Never start a second pair on the same GPUs.
 
+## Switch compatible images
+
+The previous `ramhot` owner cannot export weights. It needs one cold
+start into a transfer-capable image. On spark2 the migration directory is
+`~/dsv41-1214/mia/keys/mia-resident.HeLVV2ZP`. It contains the verified
+`bridge` and `mia14b` bundles, including launch environments and prepared
+markers. The bridge runs the previous binaries with both pacing flags
+off. The target runs new binaries with both flags on. Each pair uses the
+same session and runtime mounts with the `-mia14` suffix. The image wrapper
+disables disk sessions.
+
+Apply [launcher.patch](launcher.patch) once on the local recipe's
+`start.sh` in the stopped state. This change is already installed.
+The launcher consumes a one-use 60-second marker created after the
+coordinator confirms that both hosts are holding a sealed allocation.
+It checks the image, deadline and both local sockets. Credit only 99
+whole GiB of held memory toward the launcher's initial free-memory
+check. An ordinary launch gets no credit. The runtime floor stays at 4 GiB.
+
+### Preflight and transfer
+
+Verify both images, model and asset pins on both hosts. Check the
+gateway registry, hosted response and idle state as for an in-place
+reload. Run the commands from the coordinator directory on spark2.
+These examples use the public listener. Replace `next` with the bridge
+tag to go in the opposite direction.
+
+```sh
+cd ~/dsv41-1214/mia/keys/mia-resident.HeLVV2ZP/coordinator
+inv=$(systemctl --user show dsv41-1214-tensorfold -p InvocationID --value)
+old=$(docker inspect -f '{{.Config.Image}}' dsv41-1214-exl3-tf)
+next=tensorfold-dsv41:mia14b-ac2f1faec6ce
+python3 -B image_swap.py "$inv" "$old" "$next" --public --check
+python3 -B image_swap.py "$inv" "$old" "$next" --public
+```
+
+The check sends both handles to the local relays and releases them
+without changing the service. The second command checks idle again,
+stops the unit, replaces only `IMAGE` and the prepared image identity
+and starts the unit. Keep the command running until verification
+finishes. Run under a transient user service when connected over SSH.
+
+Each host uses a private Unix socket on the sessions mount. The
+coordinator sends instructions over SSH. CUDA descriptors never cross
+the network. Each relay checks the sending and receiving containers,
+process IDs, rank, mount, image labels and matching transfer identity.
+This requires trusted images and trusted host and Docker operators.
+The receiver maps the same memory and verifies the original layout.
+The relay releases its handle after transfer, cancellation or timeout
+(120 seconds). Any later start needs the cold path.
+
+Confirm `imported` and `dsv41 resident: reused` on **both** ranks, the
+original layout digests, new Docker image IDs and zero service restarts.
+Then check a real request, tools, vision, usage and streaming through
+Grimoire. Inspect both logs if recovery is needed. The coordinator can
+cold-start the previous image after a failed transfer if the unit and
+files still match and no listener is up. If another invocation has
+taken over or a listener exists, check its state before intervening.
+Never edit the prepared weights to force a match.
+
 ## Measurements
+
+The cold migration to `bridge-d427db572128` took 186.77 s from the
+start of the stop through health. Switching from the bridge to
+`mia14b-ac2f1faec6ce` took **31.37 s** on the public listener from the
+same starting point. Including handle transfer and the idle recheck,
+it took 34.79 s. This was one live measurement with the images already
+present. The unit restarted both ranks, the sidecar and the links.
+Each new process reported `reused 106657896448 bytes, read-only` with
+its original tensor layout. The initial image build, transfer to the
+other host and gateway fallback checks were separate.
+
+### Earlier same-image measurements
 
 On the same pair, a fresh start of the original FP4 image took about
 763 s from rank startup through calibration. Most of the time went into
 reading and hashing the source checkpoint on each rank. With pinned
 prepared weights the new image took 161 s on its first run, including
 calibration. On the public launch with calibration cached, 135 s elapsed
-from rank 0 spawn to the first successful health check. A machine reboot
-or container replacement still needs a cold read. The one-time snapshot
+from rank 0 spawn to the first successful health check. A reboot or uncoordinated
+container replacement still needs a cold read. The one-time snapshot
 build and image transfer are separate.
 
 We then restarted both idle rank processes eight times. The last five
@@ -77,20 +150,27 @@ traffic drain or subsequent prompt evaluation.
 
 ## Build a verified snapshot
 
-Use the [FP4 build inputs](../README.md#build-the-two-rank-engine).
-Apply [resident.patch](resident.patch) **after** the progress and FP4
-patches and **before** building either ARM executable. It adds the
-opt-in resident path and leaves the ordinary reader available when
-`TF_DSV41_WEIGHT_BANK` is absent. The entrypoint sets this private
-variable for its child process only. Use the same CUDA kernels, AOT
-manifest and settings as the ordinary FP4 image.
+Apply the [runtime patches](../README.md#rebuild-the-resident-image-with-mia-0075-0078)
+before building either ARM executable. The bridge build stops at 0074,
+then applies the local progress, FP4 and resident patches. Both builds
+use the same FP4 kernels, AOT manifest and weight loader. The wrapper
+sets the private `TF_DSV41_WEIGHT_BANK` only for its child process.
 
 For host tests, apply [host-qa.patch](../host-qa.patch) and then
-[qa.patch](qa.patch) in a separate copy of the patched runtime tree.
-The latter counts the new environment setting. Run the suites in the build
-instructions. Run `python3 -B check_owner.py` on Linux with Python 3.11+
-to exercise the handoff, changed inputs, cancelled reloads and manifest
-parsing without CUDA.
+[qa.patch](qa.patch) to a separate copy of the current runtime tree.
+Include the upstream `packaging/grafana/tensorfold-engine.json` from the
+pinned TensorFold commit. The test patches align the fixtures with Mia's
+limits, private prediction control, keepalives and mixed scheduling.
+In addition to the [FP4 host suites](../README.md#build-the-two-rank-engine)
+run the following from the test tree.
+
+```sh
+zig build test-lanes-host test-dsv41-serve-host test-server-keepalive-host test-server-cpu -j2
+```
+
+Run `python3 -B check_owner.py` and `python3 -B check_handoff.py` here
+on Linux with Python 3.11 or newer. These use local file descriptors
+and need neither CUDA nor Docker.
 
 Start from trusted prepared directories produced by the ordinary loader
 on these exact Keys weights. Require each rank's log to show 44 files
@@ -99,7 +179,9 @@ generate a new pin just to work around a mismatch.
 
 1. Copy [pin.py](pin.py) to both hosts. Use a **new** image build
    directory on spark2 with this [Dockerfile](Dockerfile), [bank.py](bank.py),
-   `pin.py` and the two new binaries. Define `MODEL_DIR` as the verified
+   [handoff.py](handoff.py), [abi.sh](abi.sh), `pin.py` and the two new
+   binaries. Set `TF_SOURCE` to the absolute root of the patched
+   TensorFold build tree. Define `MODEL_DIR` as the verified
    Keys model tree and `SUMS` as `~/dsv41-1214/mia/keys/model.sha256`.
    The latter names the 41 edited or retained shards, relative to the
    model root. The following scan checks every shard and calculates the
@@ -108,6 +190,7 @@ generate a new pin just to work around a mismatch.
    ```sh
    set -euC
    mkdir snapshot
+   bash abi.sh "$TF_SOURCE" >snapshot/abi
    python3 -IB pin.py "$MODEL_DIR" --sums "$SUMS" >snapshot/pack
    ```
 
@@ -129,23 +212,29 @@ generate a new pin just to work around a mismatch.
    55a4b018a86152d4e600fad8af8917114b60cd1d8eb3a0685fe13fb4a87c7b72  snapshot/pack
    986735213455c14ceeda7abd4272b817a04fc91b7b13f905576bec2c60afba83  snapshot/rank0
    0bed60813d51d9d3eb44f8b22b5a3e1732c4d34bb55fa0b4cb30980d6f82c419  snapshot/rank1
-   9281341c3a8f21a836076dddb5bbcaafd0d86970c8a46ada52cda785649902bb  tensorfold-dsv41
-   0b273730b143e6927bb3580b1e0c0e0d239803f53cf50ec32a99094919f9876a  tf-dsv41
+   c2b6835d5b9581febcbff15273b4f8fd10f8beec2010513307a7022da59b35ab  snapshot/abi
+   b6d00e2b1fc6f3708401c8a79680b25ee9782fe4867db02de598efd5b563f472  tensorfold-dsv41
+   ea9c060201e70b59bc0a332407a8161ba020050cc0877088878a2cc56dc053b0  tf-dsv41
    ```
 
-4. Build from the verified local base. The tag covers both executables,
-   the wrapper, the Dockerfile and the three pins.
+4. Build from the verified local base. Choose a new tag for every
+   change, including wrapper changes. The coordinator now treats a
+   cancelled rehearsal as a clean exit. This host-only change to
+   `handoff.py` also changes the image input hash on a rebuild. Run
+   with Bash.
 
    ```sh
    set -eu
-   sha() { sha256sum "$1" | cut -d' ' -f1; }
-   id=$(sha256sum Dockerfile tensorfold-dsv41 tf-dsv41 bank.py pin.py \
-       snapshot/pack snapshot/rank0 snapshot/rank1 | sha256sum | cut -c1-12)
-   image="tensorfold-dsv41:ramhot-$id"
+   file_sha() { sha256sum "$1" | cut -d' ' -f1; }
+   id=$(sha256sum Dockerfile tensorfold-dsv41 tf-dsv41 bank.py pin.py handoff.py \
+       snapshot/{pack,rank0,rank1,abi} | sha256sum | cut -c1-12)
+   image="tensorfold-dsv41:mia14b-$id"
+   snapshot=$(cd snapshot && sha256sum pack rank0 rank1 | sha256sum | cut -d' ' -f1)
    docker buildx build --network none --provenance=false --load \
      --build-arg SOURCE_DATE_EPOCH=0 --build-arg IDENT="$id" \
-     --build-arg BINARY_SHA="$(sha tensorfold-dsv41)" \
-     --build-arg WORKER_SHA="$(sha tf-dsv41)" -t "$image" .
+     --build-arg ABI="$(cat snapshot/abi)" --build-arg SNAPSHOT="$snapshot" \
+     --build-arg PACING=1 --build-arg BINARY_SHA="$(file_sha tensorfold-dsv41)" \
+     --build-arg WORKER_SHA="$(file_sha tf-dsv41)" -t "$image" .
    ```
 
 5. Transfer the image to spark1. Compare the layer digests, image config,
@@ -165,8 +254,11 @@ does not rescan the original 41 weight payloads. Keep that tree immutable.
 The owner passes the CUDA virtual memory handle over an inherited Unix
 socket and retains the file descriptor. The child maps the allocation
 read-only, checks the offsets, names, shapes and in-place forms against
-the original layout digest, then rebuilds private runtime state. Warm
-restarts require the same executable, launch arguments and unchanged
-read-only model, asset and Engram mounts. The KV cache, graphs and
+the original layout digest, then rebuilds private runtime state. The
+command line and read-only model, asset and Engram mounts must match.
+In-place reloads also require an unchanged executable. For a
+cross-image swap, the loader source fingerprint, snapshot, layout,
+rank settings and AOT pins must match. Only the prefill and pacing
+controls are exempt from the environment comparison. The KV cache, graphs and
 connections belong to the new processes. The server reuses its measured
 calibration table on disk.
