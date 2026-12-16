@@ -41,10 +41,14 @@ def request(message, budget, stream):
     return json.dumps(payload).encode()
 
 
-def case(i, near_limit, budget):
+def case(i, near_limit, budget, *, fill=False):
     code, offset = (FOUR if near_limit else PAIR)[i]
     seed = (80244720 if near_limit else 954957) + i
     body = manifest(seed, 39791 if near_limit else 26700, code, offset, at_limit=near_limit)
+    if fill:
+        # Same rendered length as the retrieval question with the pinned tokenizer.
+        body = body.rsplit("\n", 1)[0] + "\nCount from 1 to 5000. List every number."
+        code = None
     return code, request(f"Manifest {i}\n{body}", budget, True)
 
 
@@ -129,16 +133,25 @@ def run(job, start, tokens, *, reuse=False):
                 finish = choice.get("finish_reason") or finish
     answer = "".join(parts).strip()
     good_stream = (
-        complete and finish == "stop" and usage.get("prompt_tokens") == processed == total == tokens
+        complete and usage.get("prompt_tokens") == processed == total == tokens
         and usage["total_tokens"] <= 400000 and (reuse or progress > 3)
         and usage["prompt_tokens_details"]["cached_tokens"] == cached
     )
+    if expected is None:
+        full = (
+            good_stream and finish == "length" and usage["completion_tokens"] == 2048
+            and usage["total_tokens"] == 400000
+            and answer.replace(",", " ").split()[:10] == [str(n) for n in range(1, 11)]
+        )
+        print(json.dumps(dict(full=full, finish=finish, progress=progress, cached=cached, usage=usage,
+                              seconds=round(time.monotonic() - t0, 2))), flush=True)
+        return full
     print(json.dumps(dict(
         expected=expected, answer=answer, exact=answer == expected, contains=expected in answer,
         finish=finish, done=complete, progress=progress, cached=cached, usage=usage,
         seconds=round(time.monotonic() - t0, 2),
     )), flush=True)
-    return good_stream and answer == expected
+    return good_stream and finish == "stop" and answer == expected
 
 
 def batch(jobs, length, *, reuse=False):
@@ -158,11 +171,33 @@ def batch(jobs, length, *, reuse=False):
     return all(passed) and peak == len(jobs)
 
 
+def turnover():
+    # Different first lines force six new prefixes after the original six.
+    jobs = []
+    for i, (code, offset) in enumerate((
+        ("SAGE-1725", 13610), ("GOLD-7506", 30830), ("GOLD-8319", 409),
+        ("PLUM-2879", 20000), ("SAGE-8437", 27113), ("ROSE-2951", 39503),
+    )):
+        body = manifest(12719216 + i, 39791, code, offset, at_limit=True)
+        jobs.append((code, request(f"Manifest {i + 4}\n{body}", 2048, True)))
+    if not batch(jobs[:2], 397952) or not batch(jobs[2:], 397952):
+        return False
+    for job in jobs:
+        idle()
+        if not run(job, threading.Barrier(1), 397952, reuse=True):
+            return False
+    return True
+
+
 def main():
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--near-limit", action="store_true", help="four concurrent 397,952-token streams")
+    mode.add_argument("--fill", action="store_true",
+                      help="reuse the four near-limit prefixes and fill all 400,000 positions each")
+    mode.add_argument("--turnover", action="store_true",
+                      help="after --fill, add six new conversations and verify their cached answers")
     mode.add_argument("--short", action="store_true", help="four sequential short, non-streaming controls")
     mode.add_argument("--reuse", nargs="?", const=1, metavar="ROUNDS", type=int,
                       help="repeat the same two and four requests from RAM after both cold runs")
@@ -171,7 +206,14 @@ def main():
     args = parser.parse_args()
     if args.serial and args.reuse is None:
         parser.error("--serial requires --reuse")
+    if (args.fill or args.turnover) and args.budget != 2048:
+        parser.error("--fill and --turnover require a 2,048-token reply budget")
     idle()
+    if args.turnover:
+        return 0 if turnover() else 1
+    if args.fill:
+        jobs = [case(i, True, args.budget, fill=True) for i in range(4)]
+        return 0 if batch(jobs, 397952, reuse=True) else 1
     if args.reuse is not None:
         if args.reuse < 1:
             parser.error("--reuse requires at least one round")

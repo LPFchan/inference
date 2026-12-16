@@ -60,6 +60,12 @@ costs 530 bytes per token per rank, 2.07 GiB on each Spark. The four
 requests together can use at most 1.6M tokens. The remaining pages can
 hold conversation prefixes for later turns.
 
+Use `tensorfold-dsv41:ramhot-8c68003ee423` on both ranks for the
+[resident loader](resident/README.md). The two new processes reattach
+to read-only weights in the running containers. Replacing both ranks
+and verifying the first reply took 6.81–6.90 seconds from the private
+command line on spark2. A cold start still reads the prepared weights.
+
 Set these variables **on both ranks** in addition to the split settings.
 
 | Variable | Value | Purpose |
@@ -84,16 +90,24 @@ The first corrected run used `ramfixed-6cba1db5311c` and reported 4,202,496
 tokens on **both** ranks. The engine estimated 5.83 GiB available at the
 worst serving point on spark2 and 6.97 GiB on spark1.
 
-- Fresh prompts returned the exact codes on two simultaneous 267,035-token
-  requests in 324 s and four simultaneous 397,952-token requests in 1,126 s.
-  The four streams were active together. The engine serialized most prefill.
-- All 120 answers across 20 shuffled replays matched. Changing the last
-  instruction to a counting task gave four simultaneous requests with
-  397,952 prompt tokens and 2,048 reply tokens apiece. Each reached exactly
-  400,000, including the cached prefix. This checks capacity separately
-  from the fresh retrieval tests.
-- Tool round trips, vision, multi-turn chat, streaming progress and usage
-  passed. A 400,050-token request returned HTTP 400.
+We repeated the same tests after eight warm reloads of
+`ramhot-8c68003ee423`. The two ranks reported the same pool size. A
+sample during four-way generation showed 4.60 GiB available on spark2,
+above the 4 GiB hard floor and below the 5 GiB target.
+
+| Check | Ordinary load | After eight reloads |
+| --- | ---: | ---: |
+| Two fresh 267,035-token prompts | 2/2 exact in 324 s | 2/2 exact in 320 s |
+| Four fresh 397,952-token prompts | 4/4 exact in 1,126 s | 4/4 exact in 1,116 s |
+| Twenty shuffled replays of all six prompts | 120/120 exact in 98 s | 120/120 exact in 68 s |
+| Four simultaneous 400,000-token requests | 4/4 full in 51 s | 4/4 full in 50 s |
+
+The engine serialized most prefill even with four active streams. To
+test capacity separately from fresh retrieval, we changed the last
+instruction to a counting task. Each request used 397,952 prompt tokens
+including the cached prefix, then generated 2,048 reply tokens. Tool
+round trips, vision, multi-turn chat, streaming progress and usage also
+passed. A 400,050-token request returned HTTP 400.
 
 ### How the FP4 pool works
 
@@ -201,9 +215,9 @@ The image checks this digest before starting either rank. For a different
 build, verify the new manifest and set `AOT_SHA` to its digest in a fresh
 Dockerfile before deriving the new image tag.
 
-### Image and rollout
+### Ordinary image
 
-Build on spark2 from [Dockerfile.mx](Dockerfile.mx). Copy it into a
+For the cold fallback, build on spark2 from [Dockerfile.mx](Dockerfile.mx). Copy it into a
 clean build directory as `Dockerfile` alongside the two new ARM binaries.
 Use the matching manifest and verify the full assets on both Sparks.
 The entrypoint checks the manifest again before the server and worker start.
@@ -219,19 +233,47 @@ docker buildx build --network none --provenance=false --load \
   --build-arg WORKER_SHA="$(sha tf-dsv41)" -t "$image" .
 ```
 
-Both ranks use `tensorfold-dsv41:ramfixed-6cba1db5311c`. Verify the executable
+Both fallback ranks use `tensorfold-dsv41:ramfixed-6cba1db5311c`. Verify the executable
 SHA-256 values inside the image on each host.
 
 - `tensorfold-dsv41` — `c2a94db61c7fa388524d4db15627c98359132e3ca0ec10aac12e97356d4b680a`
 - `tf-dsv41` — `e39a796a49ce8ea820b4dd2bb9fe8fd35707978a17bd5035f86dc04acdc4bff6`
 
-With the unit drained and stopped as described under [FP8 rollback](#fp8-rollback),
-run `bash keys/ramfixed/select-pool.sh candidate` from `~/dsv41-1214/mia`
-on spark2 to move from the 2,101,248-token pool to the FP4 configuration.
-Use `baseline` to go back. The selector checks the source and destination
-environments and prepared markers. Start `dsv41-1214-tensorfold.service`
-and verify the pool and session settings on both ranks before testing the
-gateway. The service can take about 14 minutes to read the model and boot.
+### Rollout and reloads
+
+For the resident image, follow the [build instructions](resident/README.md#build-a-verified-snapshot)
+using the same FP4 kernels. Keep the original prepared weights unchanged.
+Confirm an actual response from the hosted fallback and drain requests
+before taking the engine down.
+
+Stop the unit and verify both ranks have exited as described under
+[FP8 rollback](#fp8-rollback). Run the following from `~/dsv41-1214/mia`
+on spark2. Each selector checks the current environment and prepared
+marker before changing either.
+
+| Transition | Command |
+| --- | --- |
+| FP8 to resident FP4 | `bash keys/ramhot/select-pool.sh candidate` |
+| Resident FP4 to FP8 | `bash keys/ramhot/select-pool.sh baseline` |
+| FP8 to ordinary FP4 | `bash keys/ramfixed/select-pool.sh candidate` |
+| Ordinary FP4 to FP8 | `bash keys/ramfixed/select-pool.sh baseline` |
+
+To switch between the FP4 images, return the settings to FP8 while
+stopped, then select the other image. Start
+`dsv41-1214-tensorfold.service` once. Verify the image, 530 bytes per
+token, shared pool size and session settings on both FP4 ranks. Check
+the local model names, 400,000-token limit and real gateway traffic.
+
+To check a drained public resident pair without restarting, run the
+following on spark2. See [reload.py usage](resident/README.md#before-a-reload)
+for a coordinated replacement. The public command waits two extra
+seconds to check that the engine stays idle.
+
+```sh
+cd ~/dsv41-1214/mia
+inv=$(systemctl --user show dsv41-1214-tensorfold -p InvocationID --value)
+python3 keys/ramhot/reload.py "$inv" tensorfold-dsv41:ramhot-8c68003ee423 --public --check
+```
 
 ### FP8 rollback
 
@@ -296,6 +338,7 @@ python3 check_retrieval.py --short
 python3 check_retrieval.py
 python3 check_retrieval.py --near-limit
 python3 check_retrieval.py --reuse 20
+python3 check_retrieval.py --fill
 ```
 
 The cold runs check four independent 33–35k controls, two simultaneous
@@ -313,6 +356,20 @@ tokens per prompt to be cached, and checks each generated answer.
 effects. Run these checks before evicting the six histories. Warm runs
 exercise cache restoration and generation. Only cold runs exercise the
 full index search and cache construction.
+
+Run `--fill` after the shuffled replays. It changes the final question
+on each of the four near-limit prompts to a counting task of the same
+token length. It
+requires four simultaneous streams, cached prefixes, 2,048 generated
+tokens each, a length stop and an exact total of 400,000 per request.
+
+For a longer check, run `python3 check_retrieval.py --turnover` next.
+It adds six distinct 397,952-token prompts in groups of two and four,
+then checks each new answer from its cached prefix. The twelve fresh
+prompts span 4,513,590 input tokens in sequence. Only eight idle
+conversations can stay resident. On the resident build all six new
+retrievals passed, then all six replays matched with 397,936 cached
+tokens each. Allow about 30 minutes for this step.
 
 ## Streaming prompt progress
 

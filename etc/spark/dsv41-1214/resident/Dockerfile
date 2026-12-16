@@ -1,0 +1,41 @@
+# Build on spark2 from the verified split FP8 rollback image. Supply both
+# ARM binaries compiled with segments.patch and engine.patch in the context.
+FROM tensorfold-dsv41:segments-c2967321fbbb
+ARG IDENT
+ARG BINARY_SHA
+ARG WORKER_SHA
+ARG AOT_SHA=33fac79f34bc61303d3772d242a229af114c8e94b565a9316848158a3749e835
+COPY --chmod=444 snapshot/ /opt/tensorfold/snapshot/
+COPY --chmod=444 bank.py pin.py /opt/tensorfold/bin/
+COPY --chmod=755 tensorfold-dsv41 tf-dsv41 /opt/tensorfold/bin/
+RUN set -eu; test -n "$IDENT"; cd /opt/tensorfold/bin; \
+    printf '%s  %s\n' "$BINARY_SHA" tensorfold-dsv41 "$WORKER_SHA" tf-dsv41 | sha256sum --quiet -c -; \
+    printf '%s  /assets/aot/aot.json\n' "$AOT_SHA" >/opt/tensorfold/index.sha256
+LABEL tf.hash=$IDENT tf.rank0.sha256=$BINARY_SHA tf.rank1.sha256=$WORKER_SHA \
+    tf.aot.sha256=$AOT_SHA tf.split.kv=nvfp4-index-mxfp4 tf.changeset=splitmx-resident-v1
+ENV TF_DSV41_PREFILL_ROWS=1024 TF_DSV41_EX_STACKS=1 TF_DSV41_GRAPHS_MAX=24 \
+    TF_DSV41_SESSION_SLOTS=1 TF_DSV41_SESSION_RESIDENT=8
+
+# The recipe sets a disk session path and mounts /assets on each rank.
+# Reject stale writers before they see the 288-byte KV and 68-byte index allocations.
+COPY --chmod=755 <<'CHECK' /opt/tensorfold/bin/start-mx
+#!/bin/sh
+set -eu
+unset TF_DSV41_SESSION_DISK
+case ${2-} in
+    serve|follow) test "${TF_DSV41_ASSETS:-}" = /assets ;;
+esac
+if [ -n "${TF_DSV41_ASSETS:-}" ] || [ -d /assets/aot ]; then
+    test "${TF_DSV41_ASSETS:-/assets}" = /assets
+    sha256sum --quiet -c /opt/tensorfold/index.sha256
+fi
+case "${1-}:${2-}" in
+    tensorfold-dsv41:serve|tf-dsv41:follow)
+        bin=/opt/tensorfold/bin/"$1"
+        shift
+        exec /opt/nvidia/nvidia_entrypoint.sh /usr/bin/python3 -I -B /opt/tensorfold/bin/bank.py "$bin" "$@"
+        ;;
+esac
+exec /opt/nvidia/nvidia_entrypoint.sh "$@"
+CHECK
+ENTRYPOINT ["/opt/tensorfold/bin/start-mx"]

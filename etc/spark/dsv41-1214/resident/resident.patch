@@ -1,0 +1,664 @@
+--- a/zig/src/families/deepseek_v41/cuda_model.zig
++++ b/zig/src/families/deepseek_v41/cuda_model.zig
+@@ -246,7 +246,16 @@
+         const blocks = if (o.drafts) try std.mem.concat(a, u32, &.{ backbone, dspark_emit.blocks(&m.cfg, &ds) }) else backbone;
+         const float_linear = try @import("serve_knobs.zig").floatLinear(&@import("serve_knobs.zig").env);
+         m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
+-        try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
++        const bank = @import("weight_bank.zig");
++        const shared = try bank.Request.parse(@import("sys").environment.rawText("TF_DSV41_WEIGHT_BANK"));
++        const warm = if (shared) |req| req.expected != null else false;
++        if (shared != null and (cuda_stage.isStaged(o) or so.disk != null or o.bound != null)) return error.IncompatibleWeightBank;
++        if (warm) {
++            // Parent retains the original read-only allocation after admission.
++            // Do not re-read payloads from the pack, including scalar codebooks.
++            try m.cfg.validateRelease();
++            if (m.pl.leftovers.len != 0 or m.pack.missing != 0) return error.UnclaimedTensor;
++        } else try load.admitPlan(io, &m.cfg, &m.pack, &m.pl);
+         const engram_wkv_shard = world > 1 and try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_WKV_SHARD", true);
+         m.weights = .{
+             .gpa = gpa,
+@@ -256,8 +265,20 @@
+         }; // no weights check reads the digests here (load.zig)
+         if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
+         // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
+-        var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
++        var cache: ?prepared.Cache = if (cuda_stage.isStaged(o) or warm) null else slot: {
++            const key = try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts);
++            if (shared != null) break :slot try prepared.Cache.pinned(gpa, io, key);
++            break :slot try prepared.Cache.fromEnv(gpa, io, &m.pack, key);
++        };
+         defer if (cache) |*c| c.deinit();
++        if (shared) |req| {
++            var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
++            defer schema.deinit();
++            for (m.pl.layers) |*l| try schema.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
++            try schema.top(&m.pl);
++            try schema.dspark(&m.pl);
++            m.weights.bank = try bank.Bank.init(&m.driver, m.ctx.device, req, try m.weights.reserveFor(&schema), m.tcfg.rank, world);
++        }
+         var t_build: i96 = 0;
+         var t_upload: i96 = 0;
+         const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
+@@ -272,8 +293,8 @@
+             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+             var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
+             defer schema.deinit();
+-            if (cache != null) try schema.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
+-            if (cache == null or !try cache.?.get(&b, tag, schema.out.items)) {
++            if (warm or cache != null) try schema.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
++            if (!warm and (cache == null or !try cache.?.get(&b, tag, schema.out.items))) {
+                 reading = try @import("cuda_load_prefetch.zig").begin(gpa, io, &m.pack, &m.cfg, l.index, readers);
+                 try b.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
+                 _ = try reading.check();
+@@ -285,7 +306,7 @@
+                 var next_buf: [16]u8 = undefined;
+                 c.willNeed(if (i + 1 < m.pl.layers.len) std.fmt.bufPrint(&next_buf, "L{d}", .{i + 1}) catch "" else "top");
+             }
+-            try m.weights.upload(&m.driver, &b);
++            try m.weights.upload(&m.driver, if (warm) &schema else &b);
+             t_build += t1 - t0;
+             t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+         }
+@@ -295,27 +316,29 @@
+             const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
+             var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
+             defer schema.deinit();
+-            if (cache != null) {
++            if (warm or cache != null) {
+                 try schema.top(&m.pl);
+                 try schema.dspark(&m.pl);
+             }
+-            if (cache == null or !try cache.?.get(&b, "top", schema.out.items)) {
++            if (!warm and (cache == null or !try cache.?.get(&b, "top", schema.out.items))) {
+                 try b.top(&m.pl);
+                 try b.dspark(&m.pl);
+                 if (cache) |*c| c.put(&b, "top") catch |e| if (!quiet) std.log.warn("dsv41 prepared: top not written ({t})", .{e});
+             }
+             const t1 = std.Io.Clock.awake.now(io).toNanoseconds();
+-            try m.weights.upload(&m.driver, &b);
++            try m.weights.upload(&m.driver, if (warm) &schema else &b);
+             t_build += t1 - t0;
+             t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
+         }
+-        @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
++        if (!warm) @import("core").checkpoint.cache.files(io, m.pack.dir, m.pack.files.items);
+         const ms = struct {
+             fn of(ns: i96) f64 {
+                 return @as(f64, @floatFromInt(ns)) / 1e6;
+             }
+         }.of;
+-        if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
++        if (warm) {
++            std.log.info("dsv41 resident: rebuilt weight map in {d:.0} ms", .{ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load)});
++        } else if (cache) |c| std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images, {d:.0} ms upload + digest), {d:.1} GiB; prepared {s}: {d} read ({d:.1} GiB in {d:.0} ms), {d} built, {d} written ({d:.0} ms)", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30), c.root, c.stats.hits, @as(f64, @floatFromInt(c.stats.read_bytes)) / (1 << 30), ms(c.stats.read_ns), c.stats.misses, c.stats.written, ms(c.stats.write_ns) }) else std.log.info("dsv41 load: weights {d:.0} ms ({d:.0} ms images from the pack, {d:.0} ms upload + digest), {d:.1} GiB; TF_DSV41_PREPARED unset", .{ ms(std.Io.Clock.awake.now(io).toNanoseconds() - t_load), ms(t_build), ms(t_upload), @as(f64, @floatFromInt(m.weights.bytes)) / (1 << 30) });
+         tr.step("weights", cuda.usage(false));
+         m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
+         try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
+@@ -394,13 +417,17 @@
+         try m.runner.bind(&bp);
+         tr.step("buffer plan", cuda.usage(false));
+         const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
+-        for (bp.sizes.keys()) |role| {
++        for (bp.sizes.keys(), bp.sizes.values()) |role, extent| {
+             if (buffers.scopeOf(role) != .persistent) continue;
++            if (m.weights.bank) |*held| {
++                if (m.runner.addressOf(role)) |addr| if (try held.retained(role, addr, extent)) continue;
++            }
+             var ra = std.heap.ArenaAllocator.init(gpa);
+             defer ra.deinit();
+             const bytes = (try forms.build(ra.allocator(), &src, role)) orelse continue;
+             try m.f.upload(m.runner.addressOf(role).?, bytes);
+         }
++        if (m.weights.bank) |*held| try held.seal(&m.driver);
+         tr.step("forms", cuda.usage(false));
+         // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
+         m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+--- a/zig/src/families/deepseek_v41/cuda_weights.zig
++++ b/zig/src/families/deepseek_v41/cuda_weights.zig
+@@ -27,6 +27,29 @@
+     poisoned: bool = false,
+     engram_shard_rank: u32 = 0,
+     engram_shard_world: u32 = 1,
++    bank: ?@import("weight_bank.zig").Bank = null,
++
++    fn reusing(w: *const Weights) bool {
++        return if (w.bank) |*bank| bank.expected != null else false;
++    }
++
++    fn sizeOf(n: named.Named) !usize {
++        if (n.rank > n.shape.len) return error.InvalidTensor;
++        var size = n.kind.size();
++        for (n.shape[0..n.rank]) |dim| size = try std.math.mul(usize, size, dim);
++        return size;
++    }
++
++    // Allow one alignment gap for each item, even when two share an allocation.
++    pub fn reserveFor(w: *const Weights, schema: *const named.Builder) !usize {
++        var bytes: usize = 0;
++        for (schema.out.items) |n| {
++            const len = try w.devLen(n, true);
++            bytes = try std.math.add(usize, bytes, try std.math.add(usize, len, 511));
++        }
++        return bytes;
++    }
++
+     fn finish(w: *Weights) !void {
+         if (w.dirty) try w.driver.?.synchronize();
+         w.dirty = false;
+@@ -37,6 +60,7 @@
+         try w.finish();
+         for (w.bufs.items) |*buf| buf.free();
+         w.bufs.deinit(w.gpa);
++        if (w.bank) |*bank| bank.close();
+         var keys = w.map.keyIterator();
+         while (keys.next()) |key| w.gpa.free(key.*);
+         w.map.deinit(w.gpa);
+@@ -61,7 +85,7 @@
+             defer w.gpa.free(lengths);
+             for (b.out.items, names, lengths) |n, *name, *len| {
+                 name.* = n.name;
+-                len.* = n.bytes.len;
++                len.* = if (w.reusing()) try sizeOf(n) else n.bytes.len;
+             }
+             const pairs = try stacks.pairs(w.gpa, names, lengths);
+             defer w.gpa.free(pairs);
+@@ -85,25 +109,27 @@
+         byte_len: usize,
+         rows: usize,
+     };
+-    fn plainSlice(w: *const Weights, n: named.Named) !?PlainSlice {
++    fn plainSlice(w: *const Weights, n: named.Named, schema: bool) !?PlainSlice {
+         if (w.engram_shard_world <= 1) return null;
+         if (!isPlainF32(n) or n.rank != 2) return null;
+         if (!std.mem.endsWith(u8, n.name, ".engram.wkv.plain")) return null;
+         const part = try @import("partition.zig").share(@intCast(n.shape[0]), w.engram_shard_rank, w.engram_shard_world);
+         const row_bytes = n.shape[1] * 4;
+-        if (n.bytes.len != n.shape[0] * row_bytes) return null;
++        if ((if (schema) try sizeOf(n) else n.bytes.len) != n.shape[0] * row_bytes) return null;
+         return .{ .byte_lo = @as(usize, part.lo) * row_bytes, .byte_len = @as(usize, part.len) * row_bytes, .rows = part.len };
+     }
+-    fn devLen(w: *const Weights, n: named.Named) !usize {
+-        if (try w.plainSlice(n)) |sl| return sl.byte_len / 2;
+-        return if (isPlainF32(n)) n.bytes.len / 2 else n.bytes.len;
++    fn devLen(w: *const Weights, n: named.Named, schema: bool) !usize {
++        if (try w.plainSlice(n, schema)) |sl| return sl.byte_len / 2;
++        const len = if (schema) try sizeOf(n) else n.bytes.len;
++        return if (isPlainF32(n)) len / 2 else len;
+     }
+     fn transfer(w: *Weights, d: *const cuda.Driver, items: []const named.Named) !void {
+         var total: usize = 0;
+         for (items, 0..) |n, i| {
+             if (w.map.contains(n.name)) return error.DuplicateWeight;
+             for (items[0..i]) |old| if (std.mem.eql(u8, old.name, n.name)) return error.DuplicateWeight;
+-            total = try std.math.add(usize, total, try w.devLen(n));
++            if (w.bank != null and !w.reusing() and n.bytes.len != try sizeOf(n)) return error.InvalidTensor;
++            total = try std.math.add(usize, total, try w.devLen(n, w.reusing()));
+         }
+         const held = try std.math.add(usize, w.bytes, total);
+         try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
+@@ -118,27 +144,31 @@
+             keys[i] = try w.gpa.dupe(u8, n.name);
+             made += 1;
+         }
+-        const buf = try cuda.DeviceBuffer.alloc(d, total);
++        const buf = if (w.bank) |*bank| try bank.buffer(d, total) else try cuda.DeviceBuffer.alloc(d, total);
+         w.bufs.appendAssumeCapacity(buf);
+         var offset: usize = 0;
+         for (items, 0..) |n, i| {
+             var sha: [32]u8 = @splat(0);
+-            const sl = try w.plainSlice(n);
+-            const src_bytes = if (sl) |s| n.bytes[s.byte_lo .. s.byte_lo + s.byte_len] else n.bytes;
+-            if (w.digest) std.crypto.hash.sha2.Sha256.hash(src_bytes, &sha, .{});
+-            const dlen = try w.devLen(n);
++            const sl = try w.plainSlice(n, w.reusing());
++            if (w.digest) {
++                const src_bytes = if (sl) |s| n.bytes[s.byte_lo .. s.byte_lo + s.byte_len] else n.bytes;
++                std.crypto.hash.sha2.Sha256.hash(src_bytes, &sha, .{});
++            }
++            const dlen = try w.devLen(n, w.reusing());
+             const dkind: named.Kind = if (isPlainF32(n)) .bf16 else n.kind;
+             var shape = n.shape;
+             if (sl) |s| shape[0] = s.rows;
+             w.map.putAssumeCapacity(keys[i], .{ .ptr = buf.ptr + offset, .len = dlen, .kind = dkind, .sha256 = sha, .shape = shape, .rank = n.rank });
++            if (w.bank) |*bank| bank.tensor(n.name, w.map.get(n.name).?);
+             offset += dlen;
+         }
+         w.bytes = held;
+         published = true;
++        if (w.reusing()) return;
+         offset = 0;
+         for (items) |n| {
+             if (isPlainF32(n)) {
+-                const sl = try w.plainSlice(n);
++                const sl = try w.plainSlice(n, w.reusing());
+                 const src = if (sl) |s| n.bytes[s.byte_lo .. s.byte_lo + s.byte_len] else n.bytes;
+                 const chunk = std.mem.alignBackward(usize, @import("host_stage.zig").upload_chunk, 4);
+                 var from: usize = 0;
+--- a/zig/src/families/deepseek_v41/prepared.zig
++++ b/zig/src/families/deepseek_v41/prepared.zig
+@@ -1,5 +1,6 @@
+ //! Prepared weight folders (TF_DSV41_PREPARED, _WRITE, _VERIFY): built layer images cached on disk for a fast boot.
+ const std = @import("std");
++const sealed = @import("sealed_images.zig");
+ const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
+ const named = @import("named.zig");
+ const pack_mod = @import("pack.zig");
+@@ -55,6 +56,17 @@
+     /// The pack's content identity the key holds, for the other owners that need it (``packDigest`` reads every byte)
+     pack_digest: [32]u8,
+     stats: Stats = .{},
++    catalog: ?sealed.Catalog = null,
++
++    /// A separate, authoritative input. The model-specific image pins the
++    /// pack identity, rank key, every ordered header and every payload hash.
++    pub fn pinned(gpa: Allocator, io: Io, key: Key) !Cache {
++        if (key.world != 2 or key.rank > 1 or key.format != .exl3) return error.WrongPreparedKey;
++        var c = try open(gpa, io, "/prepared", try sealed.source(io), key, false, true);
++        errdefer c.deinit();
++        c.catalog = try sealed.Catalog.open(io, key.rank, c.root);
++        return c;
++    }
+
+     /// The cache TF_DSV41_PREPARED names, or null when unset.
+     pub fn fromEnv(gpa: Allocator, io: Io, p: *const pack_mod.Pack, key: Key) !?Cache {
+@@ -86,6 +98,7 @@
+     }
+
+     pub fn deinit(c: *Cache) void {
++        if (c.catalog) |*cat| cat.lib.close();
+         c.gpa.free(c.root);
+     }
+
+@@ -110,13 +123,17 @@
+     pub fn get(c: *Cache, b: *named.Builder, tag: []const u8, expected: []const named.Named) !bool {
+         var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+         const t0 = Io.Clock.awake.now(c.io).toNanoseconds();
+-        const file = Io.Dir.cwd().openFile(c.io, try c.path(&pbuf, tag, ""), .{}) catch {
++        const file = Io.Dir.cwd().openFile(c.io, try c.path(&pbuf, tag, ""), .{}) catch |e| {
++            if (c.catalog != null) return e;
+             c.stats.misses += 1;
+             return false;
+         };
+         defer file.close(c.io);
+         defer @import("core").checkpoint.cache.drop(file);
+-        const got = readInto(b.gpa, c.io, file, b, c.verify, expected) catch |e| {
++        var pin: ?sealed.Layer = if (c.catalog) |*cat| .{ .catalog = cat, .expected = try cat.header(tag) } else null;
++        defer if (pin) |*layer| layer.items.deinit(b.gpa);
++        const got = readInto(b.gpa, c.io, file, b, c.verify, expected, if (pin) |*layer| layer else null) catch |e| {
++            if (c.catalog != null) return e;
+             if (!quiet) std.log.warn("dsv41 prepared: {s} unusable ({t}); building it from the pack", .{ pbuf[0 .. c.root.len + tag.len + 5], e });
+             c.stats.misses += 1;
+             return false;
+@@ -226,11 +243,12 @@
+ }
+
+ /// Reads every tensor of a file into `b` (each into its own buffer); returns payload bytes. On error `b` gets nothing.
+-fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bool, expected: []const named.Named) !u64 {
++fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bool, expected: []const named.Named, pin: ?*sealed.Layer) !u64 {
+     var fixed: [16]u8 = undefined;
+     if (try file.readPositionalAll(io, &fixed, 0) != 16) return error.Truncated;
+     if (!std.mem.eql(u8, fixed[0..8], magic)) return error.BadMagic;
+     if (std.mem.readInt(u32, fixed[8..12], .little) != version) return error.BadVersion;
++    if (pin) |layer| layer.header.update(&fixed);
+     const count = std.mem.readInt(u32, fixed[12..16], .little);
+     const total = try file.length(io);
+     if (count != expected.len or count > 1_000_000 or total < 16 or count > (total - 16) / (@sizeOf(Entry) + 1)) return error.BadEntry;
+@@ -278,17 +296,24 @@
+         }
+         const data = try gpa.alignedAlloc(u8, .@"16", e.len);
+         errdefer gpa.free(data);
+-        if (try file.readPositionalAll(io, data, e.offset) != data.len) return error.Truncated;
+-        if (verify) {
+-            var sha: [32]u8 = undefined;
+-            std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
+-            if (!std.mem.eql(u8, &sha, &e.sha256)) return error.DigestMismatch;
++        if (pin) |layer| {
++            layer.header.update(std.mem.asBytes(&e));
++            layer.header.update(name);
++            try layer.items.append(gpa, .{ .offset = e.offset, .data = data, .sha = e.sha256 });
++        } else {
++            if (try file.readPositionalAll(io, data, e.offset) != data.len) return error.Truncated;
++            if (verify) {
++                var sha: [32]u8 = undefined;
++                std.crypto.hash.sha2.Sha256.hash(data, &sha, .{});
++                if (!std.mem.eql(u8, &sha, &e.sha256)) return error.DigestMismatch;
++            }
+         }
+         var n: named.Named = .{ .name = name, .kind = @fromBackingInt(@intCast(e.kind)), .shape = undefined, .rank = e.rank, .bytes = data };
+         for (&n.shape, e.shape) |*d, s| d.* = @intCast(s);
+         bytes = std.math.add(u64, bytes, e.len) catch return error.BadEntry;
+         try got.append(gpa, n);
+     }
++    if (pin) |layer| try layer.fill(file.handle);
+     try b.out.appendSlice(b.gpa, got.items);
+     got.deinit(gpa);
+     return bytes;
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/sealed_images.zig
+@@ -0,0 +1,142 @@
++//! Optional, image-pinned prepared rank. Header digests include every tensor's
++//! name, dtype, shape, byte range and SHA-256. Read all bytes from these files
++//! and verify each payload. A single miss aborts this boot, with no mixed source.
++const std = @import("std");
++const linux = std.os.linux;
++const Io = std.Io;
++const Sha = std.crypto.hash.sha2.Sha256;
++const Digest = [32]u8;
++const Reader = *const fn ([*]const u8, usize, *Digest) callconv(.c) ?[*]u8;
++pub const Item = struct { data: []u8, offset: u64, sha: Digest };
++
++pub const Catalog = struct {
++    // Valid for this boot only. Manifest files live in the image.
++    root: Digest,
++    headers: [44]Digest,
++    lib: std.DynLib,
++    sha: Reader,
++
++    pub fn open(io: Io, rank: u32, dir: []const u8) !Catalog {
++        const file = try Io.Dir.cwd().openFile(io, if (rank == 0) "/opt/tensorfold/snapshot/rank0" else "/opt/tensorfold/snapshot/rank1", .{});
++        defer file.close(io);
++        var c: Catalog = undefined;
++        var bytes: [45 * 32]u8 = undefined;
++        if (try file.length(io) != bytes.len or try file.readPositionalAll(io, &bytes, 0) != bytes.len) return error.InvalidCatalog;
++        c.root = bytes[0..32].*;
++        @memcpy(std.mem.asBytes(&c.headers), bytes[32..]);
++        if (!std.mem.eql(u8, &std.fmt.bytesToHex(c.root, .lower), std.fs.path.basename(std.fs.path.dirname(dir) orelse return error.InvalidCatalog))) return error.WrongPreparedKey;
++        c.lib = try std.DynLib.open("libcrypto.so.3");
++        errdefer c.lib.close();
++        c.sha = c.lib.lookup(Reader, "SHA256") orelse return error.NoSHA256;
++        return c;
++    }
++
++    pub fn header(c: *const Catalog, tag: []const u8) !Digest {
++        if (std.mem.eql(u8, tag, "top")) return c.headers[43];
++        if (tag.len < 2 or tag[0] != 'L') return error.InvalidTag;
++        const i = try std.fmt.parseInt(usize, tag[1..], 10);
++        if (i >= 43) return error.InvalidTag;
++        return c.headers[i];
++    }
++};
++
++pub fn source(io: Io) !Digest {
++    var pack: [64]u8 = undefined;
++    const file = try Io.Dir.cwd().openFile(io, "/opt/tensorfold/snapshot/pack", .{});
++    defer file.close(io);
++    if (try file.length(io) != pack.len or try file.readPositionalAll(io, &pack, 0) != pack.len) return error.InvalidCatalog;
++    return pack[0..32].*;
++}
++
++pub const Layer = struct {
++    catalog: *const Catalog,
++    expected: Digest,
++    header: Sha = Sha.init(.{}),
++    items: std.ArrayList(Item) = .empty,
++
++    pub fn fill(l: *Layer, fd: linux.fd_t) !void {
++        var check = l.header;
++        if (!std.mem.eql(u8, &check.finalResult(), &l.expected)) return error.InvalidPreparedHeader;
++        var job: Loader = .{ .items = l.items.items, .fd = fd, .sha = l.catalog.sha };
++        // Three wide expert stacks per layer. A short read or worker failure
++        // must join all siblings before the builder may discard any buffer.
++        {
++            var threads: [2]std.Thread = undefined;
++            var count: usize = 0;
++            defer for (threads[0..count]) |thread| thread.join();
++            for (&threads) |*thread| {
++                thread.* = try std.Thread.spawn(.{}, Loader.run, .{&job});
++                count += 1;
++            }
++            job.run();
++        }
++        if (job.failed.load(.acquire)) return error.PreparedPayloadMismatch;
++    }
++};
++
++const Loader = struct {
++    items: []const Item,
++    fd: linux.fd_t,
++    sha: Reader,
++    next: std.atomic.Value(usize) = .init(0),
++    failed: std.atomic.Value(bool) = .init(false),
++
++    fn run(self: *Loader) void {
++        while (!self.failed.load(.acquire)) {
++            const i = self.next.fetchAdd(1, .monotonic);
++            if (i >= self.items.len) return;
++            if (!self.load(self.items[i])) {
++                self.failed.store(true, .release);
++                return;
++            }
++        }
++    }
++
++    fn load(self: *Loader, item: Item) bool {
++        var at: usize = 0;
++        while (at < item.data.len) {
++            const n = linux.pread(self.fd, item.data.ptr + at, @min(8 << 20, item.data.len - at), @intCast(item.offset + at));
++            switch (linux.errno(n)) {
++                .SUCCESS => if (n == 0) return false,
++                .INTR => continue,
++                else => return false,
++            }
++            at += n;
++        }
++        var digest: Digest = undefined;
++        return self.sha(item.data.ptr, item.data.len, &digest) != null and std.mem.eql(u8, &digest, &item.sha);
++    }
++};
++
++test "pinned rank: validate header before reading and every tensor after reading" {
++    const t = std.testing;
++    var tmp = t.tmpDir(.{});
++    defer tmp.cleanup();
++    const f = try tmp.dir.createFile(t.io, "bundle", .{ .read = true });
++    defer f.close(t.io);
++    try f.writePositionalAll(t.io, "abcdefgh", 0);
++    var cat: Catalog = undefined;
++    var lib = try std.DynLib.open("libcrypto.so.3");
++    defer lib.close();
++    cat.sha = lib.lookup(Reader, "SHA256") orelse return error.NoSHA256;
++    var h = Sha.init(.{});
++    h.update("header");
++    var l: Layer = .{ .catalog = &cat, .expected = h.finalResult() };
++    defer l.items.deinit(t.allocator);
++    var out: [8]u8 = @splat(0);
++    for (0..out.len) |i| {
++        var dg: Digest = undefined;
++        Sha.hash("abcdefgh"[i..][0..1], &dg, .{});
++        try l.items.append(t.allocator, .{ .data = out[i..][0..1], .offset = i, .sha = dg });
++    }
++    try t.expectError(error.InvalidPreparedHeader, l.fill(f.handle));
++    try t.expectEqual(@as(u8, 0), out[0]);
++    l.header.update("header");
++    try l.fill(f.handle);
++    try t.expectEqualSlices(u8, "abcdefgh", &out);
++    try f.writePositionalAll(t.io, "X", 5);
++    try t.expectError(error.PreparedPayloadMismatch, l.fill(f.handle));
++    try f.setLength(t.io, 3);
++    try t.expectError(error.PreparedPayloadMismatch, l.fill(f.handle));
++    try t.expectError(error.InvalidTag, cat.header("L43"));
++}
+--- /dev/null
++++ b/zig/src/families/deepseek_v41/weight_bank.zig
+@@ -0,0 +1,160 @@
++//! An explicitly inherited, rank-local CUDA allocation. Only the parent of this
++//! exact serve/follow command keeps the export alive. No path to a stale snapshot.
++const std = @import("std");
++const cuda = @import("cuda");
++const linux = std.os.linux;
++const Sha = std.crypto.hash.sha2.Sha256;
++const Vmm = cuda.arena.Vmm;
++
++pub const Request = struct {
++    fd: c_int,
++    expected: ?[32]u8 = null,
++
++    pub fn parse(raw: ?[]const u8) !?Request {
++        var parts = std.mem.splitScalar(u8, raw orelse return null, ':');
++        const verb = parts.next().?;
++        const fd = try std.fmt.parseInt(c_int, parts.next() orelse return error.InvalidBank, 10);
++        if (fd < 3) return error.InvalidBank;
++        var req: Request = .{ .fd = fd };
++        if (std.mem.eql(u8, verb, "reuse")) {
++            var id: [32]u8 = undefined;
++            const hex = parts.next() orelse return error.InvalidBank;
++            if (hex.len != 64) return error.InvalidBank;
++            _ = try std.fmt.hexToBytes(&id, hex);
++            req.expected = id;
++        } else if (!std.mem.eql(u8, verb, "publish")) return error.InvalidBank;
++        if (parts.next() != null) return error.InvalidBank;
++        return req;
++    }
++};
++
++pub const Bank = struct {
++    mem: Vmm,
++    used: usize = 0,
++    sock: ?c_int = null,
++    fd: ?c_int = null,
++    expected: ?[32]u8,
++    hasher: Sha = Sha.init(.{}),
++
++    /// One range for the immutable weights, rounded to the driver's granularity.
++    /// KV, graph state, pointers and all execution scratch stay private to a run.
++    pub fn init(d: *const cuda.Driver, device: c_int, req: Request, bytes: usize, rank: u32, world: u32) !Bank {
++        if (bytes == 0) return error.InvalidBank;
++        var mem = try Vmm.open(d, device, bytes);
++        errdefer mem.close();
++        var b = Bank{ .mem = mem, .expected = req.expected };
++        if (req.expected != null) {
++            defer _ = linux.close(req.fd);
++            _ = try b.mem.mapSlice(req.fd, mem.va_len);
++            errdefer b.mem.unmapSlice(mem.va, mem.va_len);
++            try b.readOnly();
++        } else {
++            // The allocation is for local loads, never registered with the NIC.
++            const Export = *const fn (*c_int, u64, c_int, c_ulonglong) callconv(.c) c_int;
++            const share = mem.lib.lookup(Export, "cuMemExportToShareableHandle") orelse return error.MissingSymbol;
++            const prop = Vmm.Prop{ .handle_types = 1, .loc_id = device };
++            var h: u64 = 0;
++            if (mem.api.create(&h, mem.va_len, &prop, 0) != 0) return error.WeightAllocationFailed;
++            defer _ = mem.api.release(h);
++            if (mem.api.map(mem.va, mem.va_len, 0, h, 0) != 0) return error.WeightMappingFailed;
++            errdefer mem.unmapSlice(mem.va, mem.va_len);
++            if (mem.api.setAccess(mem.va, mem.va_len, &.{ .loc_id = device }, 1) != 0) return error.WeightAccessFailed;
++            var fd: c_int = -1;
++            if (share(&fd, h, 1, 0) != 0) return error.WeightExportFailed;
++            b.fd = fd;
++            b.sock = req.fd;
++        }
++        b.hasher.update("TF-DSV41-RESIDENT-1");
++        b.hasher.update(std.mem.asBytes(&[_]u64{ rank, world, bytes, mem.va_len }));
++        return b;
++    }
++
++    pub fn close(b: *Bank) void {
++        if (b.fd) |fd| _ = linux.close(fd);
++        if (b.sock) |sock| _ = linux.close(sock);
++        b.mem.unmapSlice(b.mem.va, b.mem.va_len);
++        b.mem.close();
++        b.* = undefined;
++    }
++
++    fn readOnly(b: *Bank) !void {
++        if (b.mem.api.setAccess(b.mem.va, b.mem.va_len, &.{ .loc_id = b.mem.device, .flags = 1 }, 1) != 0) return error.WeightProtectionFailed;
++    }
++
++    fn alloc(ctx: *anyopaque, len: usize) ?u64 {
++        const b: *Bank = @ptrCast(@alignCast(ctx));
++        const offset = std.mem.alignForward(usize, b.used, 512);
++        b.used = offset + len;
++        return b.mem.va + offset;
++    }
++
++    fn release(_: *anyopaque, _: u64) bool {
++        return true; // the full range lives until close
++    }
++
++    pub fn buffer(b: *Bank, d: *const cuda.Driver, len: usize) !cuda.DeviceBuffer {
++        const start = std.mem.alignForward(usize, b.used, 512);
++        if (start > b.mem.va_len or len > b.mem.va_len - start) return error.WeightRangeFull;
++        return cuda.DeviceBuffer.allocVia(d, len, .{ .ctx = b, .alloc = alloc, .free = release });
++    }
++
++    pub fn tensor(b: *Bank, name: []const u8, t: anytype) void {
++        b.hasher.update(std.mem.asBytes(&[_]u64{ name.len, t.ptr -% b.mem.va, t.len, @backingInt(t.kind), t.rank }));
++        b.hasher.update(name);
++        b.hasher.update(std.mem.sliceAsBytes(t.dims()));
++    }
++
++    /// Some roles occupy the trellises they replace. Bind them again, but
++    /// never transform the already converted bytes a second time.
++    pub fn retained(b: *Bank, role: []const u8, ptr: u64, len: usize) !bool {
++        const offset = ptr -% b.mem.va;
++        if (offset >= b.mem.va_len) return false;
++        if (offset > b.used or len > b.used - offset) return error.InvalidResidentForm;
++        b.hasher.update(std.mem.asBytes(&[_]u64{ role.len, offset, len }));
++        b.hasher.update(role);
++        return b.expected != null;
++    }
++
++    pub fn seal(b: *Bank, d: *const cuda.Driver) !void {
++        const layout = b.hasher.finalResult();
++        if (b.expected) |id| {
++            if (!std.mem.eql(u8, &id, &layout)) return error.WeightLayoutMismatch;
++        } else {
++            try d.synchronize();
++            try b.readOnly();
++            try publish(b.sock.?, b.fd.?, &layout);
++            _ = linux.close(b.fd.?);
++            _ = linux.close(b.sock.?);
++            b.fd = null;
++            b.sock = null;
++        }
++        std.log.info("dsv41 resident: {s} {d} bytes, read-only, layout {x}", .{ if (b.expected != null) "reused" else "published", b.used, &layout });
++    }
++};
++
++fn publish(sock: c_int, fd: c_int, layout: *const [32]u8) !void {
++    var control: [32]u8 align(linux.cmsg_align) = @splat(0);
++    const header: *linux.cmsghdr = @ptrCast(&control);
++    const off = @sizeOf(linux.cmsghdr);
++    header.* = .{ .len = off + @sizeOf(c_int), .level = linux.SOL.SOCKET, .type = linux.SCM.RIGHTS };
++    @memcpy(control[off..][0..@sizeOf(c_int)], std.mem.asBytes(&fd));
++    var vec = [_]std.posix.iovec_const{.{ .base = layout, .len = layout.len }};
++    const msg: linux.msghdr_const = .{
++        .name = null,
++        .namelen = 0,
++        .iov = &vec,
++        .iovlen = 1,
++        .control = &control,
++        .controllen = std.mem.alignForward(usize, header.len, linux.cmsg_align),
++        .flags = 0,
++    };
++    if (linux.sendmsg(sock, &msg, linux.MSG.NOSIGNAL) != layout.len) return error.WeightHandoffFailed;
++}
++
++test "inherited weight bank: no external names or incomplete layouts" {
++    const t = std.testing;
++    try t.expect(try Request.parse(null) == null);
++    try t.expectEqual(@as(c_int, 7), (try Request.parse("publish:7")).?.fd);
++    try t.expectEqual(@as([32]u8, @splat(171)), (try Request.parse("reuse:5:abababababababababababababababababababababababababababababababab")).?.expected.?);
++    for ([_][]const u8{ "publish:1", "reuse:5", "reuse:4:aa", "publish:3:0", "bad:3" }) |s| try t.expectError(error.InvalidBank, Request.parse(s));
++}
+--- a/zig/src/platform/environment_deepseek.zig
++++ b/zig/src/platform/environment_deepseek.zig
+@@ -10,6 +10,7 @@
+             .{ .name = "TF_DSV41_GRAMMAR_TOKENIZER", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_ACCEPT_LOG", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_PHASES_OUT", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
++            .{ .name = "TF_DSV41_WEIGHT_BANK", .scope = .dsv41, .kind = .path, .forms = "publish:fd or reuse:fd:layout from the local launcher" },
+             .{ .name = "TF_DSV41_PREPARED", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+             .{ .name = "TF_DSV41_TRACE_TOKENS", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+--- a/zig/src/platform/environment_deepseek_test.zig
++++ b/zig/src/platform/environment_deepseek_test.zig
+@@ -30,6 +30,7 @@
+         .{ "TF_DSV41_GRAMMAR_TOKENIZER", "relative/path with space" },
+         .{ "TF_DSV41_ACCEPT_LOG", "relative/path with space" },
+         .{ "TF_DSV41_PHASES_OUT", "relative/path with space" },
++        .{ "TF_DSV41_WEIGHT_BANK", "publish:4" },
+         .{ "TF_DSV41_PREPARED", "relative/path with space" },
+         .{ "TF_DSV41_PROFILE", "relative/path with space" },
+         .{ "TF_DSV41_TRACE_TOKENS", "relative/path with space" },
