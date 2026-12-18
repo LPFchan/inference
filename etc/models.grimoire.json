@@ -928,19 +928,6 @@
       },
       "added": "2026-12-15T13:07:52.757403+00:00"
     },
-    "GLM-5.3": {
-      "backend": "vllm-remote",
-      "remote-url": "https://opencode.ai/zen/go",
-      "remote-api-key-env": "OPENCODE_GO_API_KEY",
-      "remote-session-header": "x-opencode-session",
-      "backend-model-id": "glm-5.3",
-      "capabilities": [
-        "completion"
-      ],
-      "ctx-size": 1000000,
-      "family": "glm",
-      "added": "2026-12-06T11:10:41.354993+00:00"
-    },
     "Inkling-2-Small": {
       "backend": "vllm-remote",
       "remote-url": "http://spark2.tail.lost.plus:8889",
