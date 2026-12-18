@@ -1012,6 +1012,18 @@
       "chat-template-kwargs": {
         "enable_thinking": false
       }
+    },
+    "Mistral-5-Flash-Preview": {
+      "backend": "vllm-remote",
+      "family": "mistral",
+      "remote-url": "http://spark2.tail.lost.plus:8892",
+      "backend-model-id": "Mistral-5-Flash-Preview",
+      "capabilities": [
+        "completion"
+      ],
+      "ctx-size": 262144,
+      "startup-timeout": 2,
+      "added": "2026-12-18T22:25:00+00:00"
     }
   },
   "fixed": {
@@ -1076,6 +1088,14 @@
         "high"
       ],
       "vllm-default-effort": "medium"
+    },
+    "mistral": {
+      "vllm-reasoning-efforts": [
+        "low",
+        "high",
+        "max"
+      ],
+      "vllm-default-effort": "high"
     }
   }
 }
