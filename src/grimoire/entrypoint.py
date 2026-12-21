@@ -306,13 +306,13 @@ async def _with_fallback(model_name, request, attempt, replica=None, *, evict=No
     return await attempt(ActiveModel(model_name, backend, port=None, gpu=None))
 
 
-async def _run_default_route(attempt_for_target, *, include_loading=True):
-    """Resolve 'default' to an online completion model and run ``attempt_for_target(target)``.
+async def _run_default_route(attempt_for_target, *, include_loading=False):
+    """Resolve 'default' to an online loaded completion model and run ``attempt_for_target(target)``.
 
     If no completion model is marked online, or if a selected backend is
     unreachable before a response starts (e.g. an external remote service was
-    swapped), refresh remote statuses once and try the next online completion
-    model. Never cold-loads or evicts models.
+    swapped), refresh remote statuses once and try the next online loaded
+    completion model. Never cold-loads, evicts, or restarts loading models.
     """
     tried: set[str] = set()
     refreshed = False

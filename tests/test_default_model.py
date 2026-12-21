@@ -448,6 +448,33 @@ class DefaultModelSlugTests(unittest.TestCase):
             self.assertEqual(c_resp.status_code, 200)
             self.assertEqual(c_resp.headers.get("x-grimoire-resolved-model"), "Step-5-Preview")
 
+            # A loading-only remote model is advertised as loading on /v1/models,
+            # but inference/props autoload do not select or restart it.
+            mgr.active.clear()
+            mgr.active["Mistral-5-Flash-Preview"] = self._make_remote_active(
+                "Mistral-5-Flash-Preview",
+                reg.get("Mistral-5-Flash-Preview"),
+                status=config.MODEL_STATUS_LOADING,
+                started=t0,
+            )
+            with (
+                patch.object(mgr, "refresh_remote_statuses", new=AsyncMock(return_value={})),
+                patch.object(mgr, "start_model", new=AsyncMock()) as start_spy,
+            ):
+                loading_chat = client.post(
+                    "/v1/chat/completions",
+                    headers=auth,
+                    json={"model": "default", "messages": [{"role": "user", "content": "hi"}]},
+                )
+                loading_props = client.get("/props", params={"model": "default"}, headers=auth)
+                v1_loading = client.get("/v1/models", headers=auth)
+            self.assertEqual(loading_chat.status_code, 503)
+            self.assertEqual(loading_props.status_code, 503)
+            start_spy.assert_not_called()
+            default_loading = {item["id"]: item for item in v1_loading.json()["data"]}["default"]
+            self.assertEqual(default_loading["status"]["value"], config.MODEL_STATUS_LOADING)
+            self.assertEqual(default_loading["resolved_model"], "Mistral-5-Flash-Preview")
+
             # When nothing is online even after remote refresh, returns 503 without cold-loading.
             mgr.active.clear()
             with patch.object(mgr, "refresh_remote_statuses", new=AsyncMock(return_value={})):

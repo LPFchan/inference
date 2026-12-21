@@ -578,10 +578,10 @@ async def props(request: Request):
     manager = _get_manager()
     is_default = not resolved and is_default_slug(model_name)
     if is_default:
-        resolved = manager.resolve_default_model(include_loading=True)
+        resolved = manager.resolve_default_model(include_loading=not autoload)
         if not resolved and autoload:
             await manager.refresh_remote_statuses()
-            resolved = manager.resolve_default_model(include_loading=True)
+            resolved = manager.resolve_default_model(include_loading=False)
         if not resolved:
             if not autoload:
                 preferred = registry.get_default_target()
