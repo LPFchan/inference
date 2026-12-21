@@ -1006,7 +1006,8 @@
       "remote-url": "http://spark2.tail.lost.plus:8892",
       "backend-model-id": "Mistral-5-Flash-Preview",
       "capabilities": [
-        "completion"
+        "completion",
+        "multimodal"
       ],
       "ctx-size": 262144,
       "startup-timeout": 2,

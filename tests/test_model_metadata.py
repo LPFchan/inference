@@ -128,6 +128,8 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
                 "mandatory": False,
             },
         )
+        self.assertEqual(model["capabilities"], ["completion", "multimodal"])
+        self.assertEqual(model["input_modalities"], ["text", "image"])
 
     def test_malformed_or_conflicting_reasoning_configuration_is_unknown(self):
         registry = self.make_registry(
