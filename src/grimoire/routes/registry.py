@@ -17,8 +17,10 @@ from grimoire.ingest import parse_hf_url, download_model_file_with_progress, _Do
 from grimoire.registry import (
     BACKEND_LLAMA,
     BACKEND_VLLM_REMOTE,
+    DEFAULT_MODEL_SLUG,
     MODELS_DIR,
     _valid_remote_base_url,
+    is_default_slug,
     registry,
 )
 
@@ -218,6 +220,7 @@ async def get_registry(request: Request):
     return {
         "models": snapshot.get("models", {}),
         "fixed": snapshot.get("fixed", {}),
+        "default": snapshot.get("default"),
         "family_defaults": snapshot.get("family_defaults", {}),
         "active": manager.list_active(),
         "gpu_count": manager.gpu_count,
@@ -231,6 +234,42 @@ async def get_registry(request: Request):
                 ))
         ],
         "gguf_dir": os.path.join(MODELS_DIR, "gguf"),
+    }
+
+
+@router.get("/registry/default")
+async def get_registry_default(request: Request):
+    """Return the configured preferred default target and currently resolved online model."""
+    require_api(request)
+    manager = _get_manager()
+    resolve_default = getattr(manager, "resolve_default_model", None)
+    return {
+        "preferred": registry.get_default_target(),
+        "resolved": resolve_default(include_loading=True) if callable(resolve_default) else None,
+    }
+
+
+@router.put("/registry/default")
+async def put_registry_default(request: Request):
+    """Set or clear the preferred target for the automatic 'default' model slug."""
+    require_admin(request)
+    try:
+        data = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not isinstance(data, dict) or "model" not in data:
+        raise HTTPException(status_code=400, detail="Body must be a JSON object with a 'model' key")
+    try:
+        preferred = registry.set_default_target(data.get("model"))
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    manager = _get_manager()
+    resolve_default = getattr(manager, "resolve_default_model", None)
+    return {
+        "preferred": preferred,
+        "resolved": resolve_default(include_loading=True) if callable(resolve_default) else None,
     }
 
 
@@ -248,6 +287,11 @@ async def get_registry_model(name: str, request: Request):
 async def put_registry_model(name: str, request: Request):
     """Upsert a model entry."""
     require_admin(request)
+    if is_default_slug(name):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model name '{DEFAULT_MODEL_SLUG}' is reserved for automatic routing",
+        )
     try:
         data = await request.json()
     except Exception:

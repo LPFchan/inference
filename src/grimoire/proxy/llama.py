@@ -359,13 +359,15 @@ async def _forward_chat(
     history_conversation_id=None,
     record_usage=True,
     request=None,
+    resolved_model=None,
+    response_model=None,
 ):
     """Proxy chat completions while keeping the upstream client open."""
     # Local imports avoid circular dependency with entrypoint.
     from grimoire.entrypoint import _record_response_stream
 
     active_cfg = active.cfg
-    requested_name = registry.resolve(requested_model) or requested_model
+    requested_name = resolved_model or registry.resolve(requested_model) or requested_model
     model_cfg = active_cfg if requested_name == active.name else (registry.get(requested_name) or active_cfg)
 
     log = logging.getLogger(__name__)
@@ -446,9 +448,13 @@ async def _forward_chat(
     async def body_iter():
         stream = upstream.aiter_raw()
         stream = plugin_manager.wrap_response_stream(stream, requested_name, model_cfg)
-        # Echo explicit compatibility aliases. Fuzzy matches still use the catalog name.
-        aliases = model_cfg.get("aliases") or ()
-        response_name = requested_model if requested_model in aliases else requested_name
+        # Echo explicit compatibility aliases (or a virtual slug like 'default').
+        # Fuzzy matches still use the catalog name.
+        if response_model is not None:
+            response_name = response_model
+        else:
+            aliases = model_cfg.get("aliases") or ()
+            response_name = requested_model if requested_model in aliases else requested_name
         stream = _rewrite_stream_model(stream, response_name)
         if user_hash:
             stream = _record_response_stream(

@@ -1019,6 +1019,7 @@
     "eastself-embedder-0.6B": 0,
     "eastself-reranker-0.6B": 0
   },
+  "default": "Mistral-5-Flash-Preview",
   "family_defaults": {
     "gemma4": {
       "chat-template-file": "/templates/gemma-4-31B-it-chat_template.jinja"
