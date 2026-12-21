@@ -920,6 +920,7 @@
       ],
       "ctx-size": 400000,
       "startup-timeout": 2,
+      "api-only": true,
       "fallback": {
         "remote-url": "https://opencode.ai/zen/go",
         "remote-api-key-env": "OPENCODE_GO_API_KEY",

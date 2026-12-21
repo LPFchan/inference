@@ -113,6 +113,85 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
                 "mandatory": False,
             },
         )
+        self.assertTrue(model["api_only"])
+        self.assertEqual(registry.resolve("DeepSeek-V4.1-Flash-1017"), "DeepSeek-V4.1-Flash-1214")
+
+    def test_api_only_metadata_validation_and_v1_models_visibility(self):
+        import asyncio
+        from unittest.mock import patch
+
+        from fastapi import HTTPException
+
+        from grimoire.config import MODEL_STATUS_LOADED, MODEL_STATUS_UNLOADED
+        from grimoire.routes import models as models_route
+        from grimoire.routes.registry import _validate_model_config
+
+        registry = self.make_registry(
+            {
+                "public-model": {
+                    "backend": "vllm-remote",
+                    "remote-url": "http://spark2.tail.lost.plus:8892",
+                },
+                "hidden-model": {
+                    "aliases": ["hidden-alias"],
+                    "backend": "vllm-remote",
+                    "remote-url": "http://spark2.tail.lost.plus:8891",
+                    "api-only": True,
+                    "fallback": {"remote-url": "https://opencode.ai/zen/go"},
+                },
+                "bad-api-only": {
+                    "backend": "vllm-remote",
+                    "remote-url": "http://spark2.tail.lost.plus:8893",
+                    "api-only": "yes",
+                },
+            }
+        )
+        self.assertFalse(registry.model_metadata("public-model")["api_only"])
+        self.assertTrue(registry.model_metadata("hidden-model")["api_only"])
+        self.assertEqual(registry.resolve("hidden-alias"), "hidden-model")
+        self.assertEqual(registry.validate("hidden-model"), (True, "OK"))
+        valid, reason = registry.validate("bad-api-only")
+        self.assertFalse(valid)
+        self.assertIn("'api-only'", reason)
+        with self.assertRaises(HTTPException) as exc:
+            _validate_model_config(
+                {
+                    "backend": "vllm-remote",
+                    "remote-url": "http://spark2.tail.lost.plus:8893",
+                    "api-only": "yes",
+                }
+            )
+        self.assertEqual(exc.exception.status_code, 400)
+
+        class _FakeManager:
+            def get_active(self, name):
+                return object() if name == "public-model" else None
+
+            def get_status(self, name):
+                return MODEL_STATUS_LOADED if name == "public-model" else MODEL_STATUS_UNLOADED
+
+        api_req = type("Req", (), {"headers": {"user-agent": "curl/8.0"}})()
+        chat_app_req = type("Req", (), {"headers": {"user-agent": "LostPlusChat/0.1"}})()
+
+        with (
+            patch.object(models_route, "require_api", return_value=None),
+            patch.object(models_route, "registry", registry),
+            patch.object(models_route, "_get_manager", return_value=_FakeManager()),
+        ):
+            api_resp = asyncio.run(models_route.get_v1_models(api_req))
+            chat_resp = asyncio.run(models_route.get_v1_models(chat_app_req))
+
+        api_by_id = {item["id"]: item for item in api_resp["data"]}
+        self.assertFalse(api_by_id["public-model"]["api_only"])
+        self.assertEqual(api_by_id["public-model"]["status"]["value"], MODEL_STATUS_LOADED)
+        self.assertTrue(api_by_id["hidden-model"]["api_only"])
+        self.assertEqual(api_by_id["hidden-model"]["status"]["value"], MODEL_STATUS_LOADED)
+
+        chat_by_id = {item["id"]: item for item in chat_resp["data"]}
+        self.assertEqual(chat_by_id["public-model"]["status"]["value"], MODEL_STATUS_LOADED)
+        self.assertTrue(chat_by_id["hidden-model"]["api_only"])
+        self.assertFalse(chat_by_id["hidden-model"]["active"])
+        self.assertEqual(chat_by_id["hidden-model"]["status"]["value"], MODEL_STATUS_UNLOADED)
 
     def test_mistral_5_flash_advertises_native_efforts(self):
         path = Path(__file__).resolve().parents[1] / "etc/models.grimoire.json"

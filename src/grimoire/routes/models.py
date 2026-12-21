@@ -152,15 +152,25 @@ async def get_v1_models(request: Request, refresh_remote: bool = False):
     if refresh_remote:
         await manager.refresh_remote_statuses()
     data = registry.list_metadata()
+    headers = getattr(request, "headers", None) or {}
+    legacy_chat_app = str(headers.get("user-agent") or "").startswith("LostPlusChat/0.1")
     for item in data:
         name = item["id"]
         cfg = registry.get(name) or {}
+        is_api_only = bool(cfg.get("api-only", False))
         item["active"] = manager.get_active(name) is not None
         status = manager.get_status(name)
         # A fallback is always up, so the model answers even while its own
         # backend is down and nothing is loaded for it.
         if status == MODEL_STATUS_UNLOADED and cfg.get("fallback"):
             status = MODEL_STATUS_LOADED
+        # Legacy native Chat.app binaries (<= v2.4.0) derive picker visibility
+        # solely from status.value/active and drop unknown JSON fields like
+        # api_only. Keep the entry for metadata lookups while marking it
+        # unloaded so api-only models stay hidden without a native rebuild.
+        if legacy_chat_app and is_api_only:
+            item["active"] = False
+            status = MODEL_STATUS_UNLOADED
         item["status"] = {"value": status}
         item["in_cache"] = True
         # llama backends carry `file`.

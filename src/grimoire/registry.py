@@ -332,6 +332,7 @@ class ModelRegistry:
             "reasoning": reasoning,
             "cost": cfg.get("cost", {"input": 0, "output": 0}),
             "backend": _get_backend(cfg),
+            "api_only": bool(cfg.get("api-only", False)),
             "pinned_gpu": self.get_fixed_gpu(model_name),
             "gpu_ids": copy.deepcopy(cfg.get("gpu-ids")),
         }
@@ -526,6 +527,10 @@ class ModelRegistry:
         budget = cfg.get("vram-budget-mib")
         if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0):
             return False, f"'vram-budget-mib' for '{model_name}' must be a positive integer, got {budget!r}"
+
+        api_only = cfg.get("api-only")
+        if api_only is not None and not isinstance(api_only, bool):
+            return False, f"'api-only' for '{model_name}' must be a boolean"
 
         return True, "OK"
 
