@@ -199,6 +199,9 @@ def _validate_model_config(data: dict, gpu_count=None) -> None:
     if spec_type == "mtp":
         if not data.get("mtp-head"):
             raise HTTPException(status_code=400, detail="'mtp-head' is required when speculative-type is 'mtp'")
+    api_only = data.get("api-only")
+    if api_only is not None and not isinstance(api_only, bool):
+        raise HTTPException(status_code=400, detail="'api-only' must be a boolean")
 
 
 # ---------------------------------------------------------------------------
