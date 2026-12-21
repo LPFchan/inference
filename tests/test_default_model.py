@@ -467,9 +467,19 @@ class DefaultModelSlugTests(unittest.TestCase):
                     json={"model": "default", "messages": [{"role": "user", "content": "hi"}]},
                 )
                 loading_props = client.get("/props", params={"model": "default"}, headers=auth)
+                loading_props_no_autoload = client.get(
+                    "/props",
+                    params={"model": "default", "autoload": "false"},
+                    headers=auth,
+                )
                 v1_loading = client.get("/v1/models", headers=auth)
             self.assertEqual(loading_chat.status_code, 503)
             self.assertEqual(loading_props.status_code, 503)
+            self.assertEqual(loading_props_no_autoload.status_code, 200)
+            self.assertEqual(
+                loading_props_no_autoload.json()["default_generation_settings"]["n_ctx"],
+                262144,
+            )
             start_spy.assert_not_called()
             default_loading = {item["id"]: item for item in v1_loading.json()["data"]}["default"]
             self.assertEqual(default_loading["status"]["value"], config.MODEL_STATUS_LOADING)

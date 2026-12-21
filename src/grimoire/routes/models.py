@@ -593,7 +593,8 @@ async def props(request: Request):
     if not resolved:
         raise HTTPException(status_code=404, detail=f"Model '{model_name}' not in registry")
 
-    if not autoload and not manager.get_active(resolved):
+    active = manager.get_active(resolved)
+    if not autoload and (not active or getattr(active, "status", None) != MODEL_STATUS_LOADED):
         return _synthetic_props(resolved)
 
     try:
