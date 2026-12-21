@@ -578,6 +578,79 @@ def test_inkling2_jinja_opens_text_header_only_when_thinking_off_without_tools()
     assert not no_gen_prompt.endswith("<|message_model|><|content_text|>")
 
 
+def test_inkling2_jinja_preserves_key_order_and_puts_tool_call_name_first():
+    jinja2 = pytest.importorskip("jinja2")
+
+    template_path = Path(__file__).resolve().parents[1] / "etc/spark/inkling2/inkling2.jinja"
+    env = jinja2.Environment()
+    env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False, **kw)
+    tpl = env.from_string(template_path.read_text(encoding="utf-8"))
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "tool_call",
+                "description": "Invoke a deferred tool.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string"},
+                        "arguments": {"type": "object"},
+                    },
+                    "required": ["name"],
+                },
+            },
+        }
+    ]
+    msgs = [
+        {"role": "user", "content": "run ls"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {
+                        "name": "tool_call",
+                        "arguments": {
+                            "arguments": {"command": "ls", "timeout_secs": 30},
+                            "name": "local_run_shell",
+                        },
+                    },
+                },
+                {
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {
+                        "name": "web_fetch",
+                        "arguments": {"url": "https://example.com", "max_chars": 1000},
+                    },
+                },
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "ok"},
+        {"role": "tool", "tool_call_id": "call_2", "content": "ok"},
+    ]
+
+    rendered = tpl.render(messages=msgs, tools=tools, enable_thinking=True, add_generation_prompt=True)
+    # Schema keeps "name" before "arguments"
+    assert '"properties":{"name":{"type":"string"},"arguments":{"type":"object"}}' in rendered
+    # Replayed tool_call puts "name" before "arguments" even when history had "arguments" first
+    assert (
+        '<|message_model|>tool_call<|content_invoke_tool_json|>'
+        '{"name":"tool_call","args":{"name":"local_run_shell","arguments":{"command":"ls","timeout_secs":30}}}'
+        '<|end_message|>'
+    ) in rendered
+    # Other tools preserve insertion order ("url" before "max_chars")
+    assert (
+        '<|message_model|>web_fetch<|content_invoke_tool_json|>'
+        '{"name":"web_fetch","args":{"url":"https://example.com","max_chars":1000}}'
+        '<|end_message|>'
+    ) in rendered
+
+
 def test_plugin_state_store_migrates_legacy_settings_sqlite(tmp_path):
     import sqlite3
     from grimoire.plugins import PluginStateStore

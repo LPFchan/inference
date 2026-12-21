@@ -9,8 +9,8 @@
 #   STREAMS (default 3): requests at once, up to 4; their long-history caches share one pool, so the longest request
 #   shrinks with more (about 984k positions in all at 3 with PROMPT_ROWS=4096; 1: one request on a whole-context cache).
 #   BIN (rank 0's binary; default the main checkout's build; restart-pair.sh ships the same one to rank 1).
-#   NAME (default Inkling-2-Small). TEMPERATURE (default 1, as the model was trained; 0: greedy) for requests that send
-#   none; a request's seed repeats its text. top_k, top_p and min_p are not applied.
+#   NAME (default Inkling-2-Small). TEMPERATURE (default 0.8; 0: greedy) and TOP_P (default 0.95) for requests that send
+#   none; a request's seed repeats its text. Optional TOP_K and MIN_P set server defaults; top_k, top_p and min_p apply.
 #   TEMPLATE (default templates/inkling2.jinja: the model writes its own headers, so it thinks and calls tools).
 #   PROMPT_ROWS (default 4096): prompt tokens a pass (about 0.36 MiB of scratch a row); kept at 4096 to free ~2.5 GiB
 #   per Spark for the shared KV pool. NCCL_IB_HCA (default both RoCE twins of the cabled port: one carries ~100 Gb/s),
@@ -58,7 +58,10 @@ export TF_INKLING_RANK=$rank TF_INKLING_WORLD=2 TF_INKLING_VERIFY_CHECK=${TF_INK
   TF_ROCE=${TF_ROCE:-1} TENSORFOLD_MEMORY_RESERVE_GIB=${RESERVE_GIB:-5} TF_INKLING_FP4=${FP4:-all} \
   TF_INKLING_KV4=${KV4:-1} TF_INKLING_STREAMS=${STREAMS:-3} \
   TF_INKLING_PROMPT_ROWS=${PROMPT_ROWS:-4096}
+sampling=(--temperature "${TEMPERATURE:-0.8}" --top-p "${TOP_P:-0.95}")
+[[ -n ${TOP_K:-} ]] && sampling+=(--top-k "$TOP_K")
+[[ -n ${MIN_P:-} ]] && sampling+=(--min-p "$MIN_P")
 exec "$bin" serve "$model" --backend cuda --device 0 --context "${CONTEXT:-524288}" --max-tokens "${MAX_TOKENS:-32768}" \
-  --parallel "${STREAMS:-3}" "${drafts[@]}" "${vision[@]}" "${template[@]}" --reasoning-effort high --temperature "${TEMPERATURE:-1}" --prompt-cache-gib 0 \
+  --parallel "${STREAMS:-3}" "${drafts[@]}" "${vision[@]}" "${template[@]}" --reasoning-effort high "${sampling[@]}" --prompt-cache-gib 0 \
   --host "${API_HOST:-127.0.0.1}" --port "${API_PORT:-8000}" --name "$name" \
   --no-update-check "$@"
