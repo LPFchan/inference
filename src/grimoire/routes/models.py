@@ -18,7 +18,10 @@ from grimoire.config import (
 )
 from grimoire.ingest import download_model_file, model_filename_from_url
 from grimoire.registry import (
+    DEFAULT_MODEL_SLUG,
     MODELS_DIR,
+    is_completion_model,
+    is_default_slug,
     registry,
 )
 
@@ -144,6 +147,64 @@ async def _backend_lora_adapters(active) -> list[dict]:
     return data if isinstance(data, list) else []
 
 
+def _default_model_v1_entry(manager, legacy_chat_app: bool) -> dict:
+    """Build the virtual 'default' /v1/models entry reflecting the active hardware model."""
+    resolve_default = getattr(manager, "resolve_default_model", None)
+    resolved = resolve_default(include_loading=True) if callable(resolve_default) else None
+
+    meta_source = resolved
+    if meta_source is None:
+        get_default = getattr(registry, "get_default_target", None)
+        preferred = get_default() if callable(get_default) else None
+        if preferred:
+            preferred = registry.resolve(preferred) or preferred
+            if is_completion_model(registry.get(preferred)):
+                meta_source = preferred
+
+    base = registry.model_metadata(meta_source) if meta_source else None
+    cfg = (registry.get(meta_source) or {}) if meta_source else {}
+    if base is None:
+        base = {
+            "id": DEFAULT_MODEL_SLUG,
+            "object": "model",
+            "created": 0,
+            "owned_by": "grimoire",
+            "context": DEFAULT_CTX_SIZE,
+            "output": None,
+            "family": None,
+            "capabilities": ["completion"],
+            "input_modalities": ["text"],
+            "reasoning": {"supported": False, "supported_efforts": []},
+            "cost": {"input": 0, "output": 0},
+            "backend": "router",
+            "api_only": True,
+            "pinned_gpu": None,
+            "gpu_ids": None,
+        }
+
+    item = dict(base)
+    item["id"] = DEFAULT_MODEL_SLUG
+    item["api_only"] = True
+    item["pinned_gpu"] = None
+    item["gpu_ids"] = None
+    item["resolved_model"] = resolved
+    if resolved is not None:
+        active = manager.get_active(resolved) is not None
+        status = manager.get_status(resolved)
+    else:
+        active = False
+        status = MODEL_STATUS_UNLOADED
+    if legacy_chat_app:
+        active = False
+        status = MODEL_STATUS_UNLOADED
+    item["active"] = active
+    item["status"] = {"value": status}
+    item["in_cache"] = True
+    item["path"] = cfg.get("file") or cfg.get("target") or ""
+    item["context_window"] = cfg.get("ctx-size", DEFAULT_CTX_SIZE)
+    return item
+
+
 @router.get("/v1/models")
 async def get_v1_models(request: Request, refresh_remote: bool = False):
     """Return all registry models in OpenAI-compatible + llama.cpp router shape."""
@@ -176,6 +237,8 @@ async def get_v1_models(request: Request, refresh_remote: bool = False):
         # llama backends carry `file`.
         item["path"] = cfg.get("file") or cfg.get("target") or ""
         item["context_window"] = cfg.get("ctx-size", DEFAULT_CTX_SIZE)
+    if not any(item.get("id") == DEFAULT_MODEL_SLUG for item in data):
+        data.append(_default_model_v1_entry(manager, legacy_chat_app))
     return {"object": "list", "data": data}
 
 
@@ -210,10 +273,16 @@ async def status(request: Request):
             **manager.override_metadata(name),
             "mirror_gpu": manager.mirror_gpu(name),
         }
+    resolve_default = getattr(manager, "resolve_default_model", None)
+    get_default = getattr(registry, "get_default_target", None)
     return {
         "models": registry.list_all(),
         "fixed": registry.list_fixed(),
         "active": active_info,
+        "default": {
+            "preferred": get_default() if callable(get_default) else None,
+            "resolved": resolve_default(include_loading=True) if callable(resolve_default) else None,
+        },
         "gpu_count": manager.gpu_count,
         "mirror": manager.mirror,
         "runtime_overrides": {
@@ -506,15 +575,29 @@ async def props(request: Request):
         return _synthetic_props()
 
     resolved = registry.resolve(model_name)
+    manager = _get_manager()
+    is_default = not resolved and is_default_slug(model_name)
+    if is_default:
+        resolved = manager.resolve_default_model(include_loading=True)
+        if not resolved and autoload:
+            await manager.refresh_remote_statuses()
+            resolved = manager.resolve_default_model(include_loading=True)
+        if not resolved:
+            if not autoload:
+                preferred = registry.get_default_target()
+                return _synthetic_props(registry.resolve(preferred) if preferred else None)
+            raise HTTPException(
+                status_code=503,
+                detail="No online completion model available for 'default'",
+            )
     if not resolved:
         raise HTTPException(status_code=404, detail=f"Model '{model_name}' not in registry")
 
-    manager = _get_manager()
     if not autoload and not manager.get_active(resolved):
         return _synthetic_props(resolved)
 
     try:
-        active = await manager.start_model(resolved, evict=is_admin(request))
+        active = await manager.start_model(resolved, evict=False if is_default else is_admin(request))
     except FileNotFoundError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except RuntimeError as e:

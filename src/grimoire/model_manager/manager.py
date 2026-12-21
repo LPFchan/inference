@@ -6,7 +6,7 @@ import sys
 from collections import OrderedDict
 
 from grimoire import config
-from grimoire.registry import BACKEND_VLLM_REMOTE
+from grimoire.registry import BACKEND_VLLM_REMOTE, is_completion_model
 from grimoire.model_manager.active_model import ActiveModel, LoadRefused
 from grimoire.model_manager.allocator import _GpuAllocatorMixin
 from grimoire.model_manager.overrides import _RuntimeOverridesMixin
@@ -344,6 +344,55 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
             name for name, active in self.active.items()
             if active.is_running() and getattr(active, "twin_of", None) is None
         ]
+
+    def resolve_default_model(self, *, exclude=None, include_loading=False):
+        """Return the online completion model to serve requests for 'default'.
+
+        Prefers the registry's configured default target when it is currently
+        online; otherwise selects automatically among online completion models
+        (preferring non-api-only models, then most recently started).
+        """
+        pkg = _pkg()
+        reg = pkg.registry
+        excluded = set(exclude or ())
+
+        def _eligible(statuses):
+            candidates = []
+            for name, active in self.active.items():
+                if name in excluded or getattr(active, "twin_of", None) is not None:
+                    continue
+                if active.status not in statuses or not active.is_running():
+                    continue
+                if getattr(active, "hosted_remote", False):
+                    continue
+                cfg = reg.get(name) or getattr(active, "cfg", None)
+                if not is_completion_model(cfg):
+                    continue
+                candidates.append((name, active, cfg))
+            return candidates
+
+        candidates = _eligible({config.MODEL_STATUS_LOADED})
+        if not candidates and include_loading:
+            candidates = _eligible({config.MODEL_STATUS_LOADING})
+        if not candidates:
+            return None
+
+        get_default = getattr(reg, "get_default_target", None)
+        preferred = get_default() if callable(get_default) else None
+        if preferred:
+            preferred = reg.resolve(preferred) or preferred
+            for name, _, _ in candidates:
+                if name == preferred:
+                    return name
+
+        def _sort_key(item):
+            name, active, cfg = item
+            started = getattr(active, "started", None)
+            ts = started.timestamp() if started is not None else 0.0
+            return (bool(cfg.get("api-only", False)), -ts, name)
+
+        candidates.sort(key=_sort_key)
+        return candidates[0][0]
 
     async def shutdown(self, keep_remote=False):
         """Gracefully stop all active models.

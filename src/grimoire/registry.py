@@ -28,6 +28,22 @@ REGISTRY_SEED_PATH = os.environ.get("GRIMOIRE_REGISTRY_SEED_PATH", DEFAULT_REGIS
 
 BACKEND_LLAMA = "llama"
 BACKEND_VLLM_REMOTE = "vllm-remote"
+DEFAULT_MODEL_SLUG = "default"
+
+
+def is_default_slug(model_id: object) -> bool:
+    """Return True when *model_id* names the virtual 'default' routing slug."""
+    return isinstance(model_id, str) and model_id.strip().lower() == DEFAULT_MODEL_SLUG
+
+
+def is_completion_model(cfg: object) -> bool:
+    """Return True when a registry entry supports text/chat completion."""
+    if not isinstance(cfg, dict):
+        return False
+    capabilities = cfg.get("capabilities", ["completion"])
+    if not isinstance(capabilities, (list, tuple, set)):
+        return False
+    return any(isinstance(cap, str) and cap.lower() == "completion" for cap in capabilities)
 
 _GGUF_MAGIC = 0x46554747
 _GGUF_SUPPORTED_VERSIONS = {2, 3}
@@ -147,7 +163,13 @@ class ModelRegistry:
             fixed = {}
         if not isinstance(family_defaults, dict):
             family_defaults = {}
-        return {**data, "models": models, "fixed": fixed, "family_defaults": family_defaults}
+        normalized = {**data, "models": models, "fixed": fixed, "family_defaults": family_defaults}
+        default_target = data.get("default")
+        if isinstance(default_target, str) and default_target.strip():
+            normalized["default"] = default_target.strip()
+        else:
+            normalized.pop("default", None)
+        return normalized
 
     @staticmethod
     def _file_stamp(path):
@@ -353,9 +375,39 @@ class ModelRegistry:
             self._maybe_reload()
             return self._data.get("fixed", {}).get(model_name)
 
+    def get_default_target(self):
+        """Return the preferred model name for the virtual 'default' slug, or None."""
+        with self._lock:
+            self._maybe_reload()
+            target = self._data.get("default")
+            return target if isinstance(target, str) and target else None
+
+    def set_default_target(self, target):
+        """Set or clear the preferred model name for the virtual 'default' slug."""
+        with self._lock:
+            self._maybe_reload()
+            if target is None or (isinstance(target, str) and not target.strip()):
+                self._data.pop("default", None)
+                self._save()
+                return None
+            if not isinstance(target, str):
+                raise ValueError("'model' must be a string or null")
+            if is_default_slug(target):
+                raise ValueError(f"Default target cannot reference '{DEFAULT_MODEL_SLUG}'")
+            resolved = self.resolve(target)
+            if not resolved:
+                raise KeyError(f"Model '{target}' not found")
+            if not is_completion_model(self._data.get("models", {}).get(resolved)):
+                raise ValueError(f"Model '{resolved}' does not support completion")
+            self._data["default"] = resolved
+            self._save()
+            return resolved
+
     def add(self, model_name, config):
         with self._lock:
             self._maybe_reload()
+            if is_default_slug(model_name):
+                raise ValueError(f"Model name '{DEFAULT_MODEL_SLUG}' is reserved for automatic routing")
             if model_name in self._data.get("models", {}):
                 raise ValueError(f"Model '{model_name}' already exists")
             self._data.setdefault("models", {})[model_name] = {
@@ -381,6 +433,8 @@ class ModelRegistry:
                 raise KeyError(f"Model '{model_name}' not found")
             del self._data["models"][model_name]
             self._data.get("fixed", {}).pop(model_name, None)
+            if self._data.get("default") == model_name:
+                self._data.pop("default", None)
             self._save()
 
     def pin_gpu(self, model_name, gpu_id):

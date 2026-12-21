@@ -59,6 +59,8 @@ from grimoire.registry import (
     _looks_like_local_path,
     BACKEND_LLAMA,
     BACKEND_VLLM_REMOTE,
+    DEFAULT_MODEL_SLUG,
+    is_default_slug,
 )
 from grimoire.model_manager import (
     build_cmd,
@@ -304,6 +306,43 @@ async def _with_fallback(model_name, request, attempt, replica=None, *, evict=No
     return await attempt(ActiveModel(model_name, backend, port=None, gpu=None))
 
 
+async def _run_default_route(attempt_for_target, *, include_loading=True):
+    """Resolve 'default' to an online completion model and run ``attempt_for_target(target)``.
+
+    If no completion model is marked online, or if a selected backend is
+    unreachable before a response starts (e.g. an external remote service was
+    swapped), refresh remote statuses once and try the next online completion
+    model. Never cold-loads or evicts models.
+    """
+    tried: set[str] = set()
+    refreshed = False
+
+    while True:
+        target = manager.resolve_default_model(exclude=tried, include_loading=include_loading)
+        if not target and not refreshed:
+            refreshed = True
+            await manager.refresh_remote_statuses()
+            target = manager.resolve_default_model(exclude=tried, include_loading=include_loading)
+        if not target:
+            raise HTTPException(
+                status_code=503,
+                detail="No online completion model available for 'default'.",
+            )
+        tried.add(target)
+        try:
+            return target, await attempt_for_target(target)
+        except _UNREACHABLE as exc:
+            logger.warning(
+                "Default target %s is unreachable (%s); re-checking online models",
+                target,
+                repr(exc),
+            )
+            if not refreshed:
+                refreshed = True
+                await manager.refresh_remote_statuses()
+            continue
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     """Route chat completions to the correct active model."""
@@ -315,19 +354,42 @@ async def chat_completions(request: Request):
 
     requested_model = payload.get("model")
     model_name = registry.resolve(requested_model)
-    if not model_name:
+    use_default = not model_name and is_default_slug(requested_model)
+    if not model_name and not use_default:
         raise HTTPException(
             status_code=404,
             detail=f"Model '{requested_model}' was not found in the registry."
         )
 
     is_cache_warm = request.headers.get("x-grimoire-cache-warm") == "1"
-    if is_cache_warm and (registry.get(model_name) or {}).get("backend") == BACKEND_VLLM_REMOTE:
+    if not use_default and is_cache_warm and (registry.get(model_name) or {}).get("backend") == BACKEND_VLLM_REMOTE:
         return JSONResponse(status_code=200, content={"status": "skipped", "reason": "remote_backend"})
 
     try:
         fallback_conversation_id = _history_conversation_id(request, payload)
         conversation_id = _kv_conversation_id(request, fallback_conversation_id)
+        if use_default:
+            async def _attempt_default(target):
+                if is_cache_warm and (registry.get(target) or {}).get("backend") == BACKEND_VLLM_REMOTE:
+                    return JSONResponse(status_code=200, content={"status": "skipped", "reason": "remote_backend"})
+                replica = manager.pick_replica(target, conversation_id, user_hash)
+                active = await manager.start_replica(target, replica, evict=False)
+                return await _proxy_chat(
+                    requested_model,
+                    payload,
+                    active,
+                    user_hash=user_hash,
+                    conversation_id=conversation_id,
+                    record_usage=not is_cache_warm,
+                    request=request,
+                    resolved_model=target,
+                    response_model=DEFAULT_MODEL_SLUG,
+                )
+
+            resolved_target, response = await _run_default_route(_attempt_default)
+            response.headers["x-grimoire-resolved-model"] = resolved_target
+            return response
+
         replica = manager.pick_replica(model_name, conversation_id, user_hash)
         return await _with_fallback(model_name, request, lambda active: _proxy_chat(
             requested_model,
@@ -362,11 +424,12 @@ async def chat_responses(request: Request):
 
     requested_model = payload.get("model") if isinstance(payload, dict) else None
     model_name = registry.resolve(requested_model) if requested_model else None
-    if not model_name:
+    use_default = not model_name and is_default_slug(requested_model)
+    if not model_name and not use_default:
         active_names = manager.list_active()
         if len(active_names) == 1:
             model_name = active_names[0]
-    if not model_name:
+    if not model_name and not use_default:
         raise HTTPException(status_code=404, detail="No target model resolved for responses request")
 
     # Strip non-function tools before forwarding to llama-server
@@ -388,7 +451,7 @@ async def chat_responses(request: Request):
     caller_hash = account_hash(caller) if caller else None
     served = None
 
-    async def attempt(active):
+    async def attempt(active, target_name):
         nonlocal served
         # In flight on this copy until the response ends (see _proxy_chat).
         active.inflight = getattr(active, "inflight", 0) + 1
@@ -399,7 +462,7 @@ async def chat_responses(request: Request):
             headers.update(active.remote_headers(request.headers, caller_hash))
 
             forwarded = copy.deepcopy(payload)
-            requested_cfg = registry.get(model_name) or active.cfg
+            requested_cfg = registry.get(target_name) or active.cfg
             forwarded = apply_chat_template_kwargs(
                 forwarded,
                 requested_cfg,
@@ -419,9 +482,23 @@ async def chat_responses(request: Request):
             served = None
             raise
 
+    resolved_default = None
     try:
-        replica = manager.pick_replica(model_name, caller_key=caller_hash)
-        upstream = await _with_fallback(model_name, request, attempt, replica=replica)
+        if use_default:
+            async def _attempt_default(target):
+                replica = manager.pick_replica(target, caller_key=caller_hash)
+                active = await manager.start_replica(target, replica, evict=False)
+                return await attempt(active, target)
+
+            resolved_default, upstream = await _run_default_route(_attempt_default)
+        else:
+            replica = manager.pick_replica(model_name, caller_key=caller_hash)
+            upstream = await _with_fallback(
+                model_name,
+                request,
+                lambda active: attempt(active, model_name),
+                replica=replica,
+            )
     except HTTPException:
         raise
     except LoadRefused as e:
@@ -440,6 +517,8 @@ async def chat_responses(request: Request):
                 await upstream.aclose()
 
     response_headers = _backend_response_headers(upstream.headers)
+    if resolved_default:
+        response_headers["x-grimoire-resolved-model"] = resolved_default
     return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)
 
 @app.api_route("/v1/{path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD"])
@@ -456,14 +535,15 @@ async def proxy_v1(request: Request, path: str):
 
     requested_model = payload.get("model") if isinstance(payload, dict) else None
     model_name = registry.resolve(requested_model) if requested_model else None
-    if not model_name:
+    use_default = not model_name and is_default_slug(requested_model)
+    if not model_name and not use_default:
         active_names = manager.list_active()
         if len(active_names) == 1:
             model_name = active_names[0]
-    if not model_name:
+    if not model_name and not use_default:
         raise HTTPException(status_code=404, detail="No target model resolved for proxy request")
 
-    async def attempt(active):
+    async def attempt(active, target_name):
         client = get_proxy_client()
         headers = _backend_request_headers(request.headers)
         headers.update(active.remote_headers(request.headers, user_hash))
@@ -471,7 +551,7 @@ async def proxy_v1(request: Request, path: str):
         if isinstance(payload, dict):
             forwarded = copy.deepcopy(payload)
             if isinstance(forwarded.get("messages"), list):
-                requested_cfg = registry.get(model_name) or active.cfg
+                requested_cfg = registry.get(target_name) or active.cfg
                 forwarded = apply_chat_template_kwargs(
                     forwarded,
                     requested_cfg,
@@ -495,8 +575,20 @@ async def proxy_v1(request: Request, path: str):
             )
         return await send_while_connected(client, req, request)
 
+    resolved_default = None
     try:
-        upstream = await _with_fallback(model_name, request, attempt)
+        if use_default:
+            async def _attempt_default(target):
+                active = await manager.start_replica(target, evict=False)
+                return await attempt(active, target)
+
+            resolved_default, upstream = await _run_default_route(_attempt_default)
+        else:
+            upstream = await _with_fallback(
+                model_name,
+                request,
+                lambda active: attempt(active, model_name),
+            )
     except HTTPException:
         raise
     except LoadRefused as e:
@@ -514,6 +606,8 @@ async def proxy_v1(request: Request, path: str):
                 await upstream.aclose()
 
     response_headers = _backend_response_headers(upstream.headers)
+    if resolved_default:
+        response_headers["x-grimoire-resolved-model"] = resolved_default
     return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)
 
 
