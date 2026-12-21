@@ -113,7 +113,7 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
                 "mandatory": False,
             },
         )
-        self.assertTrue(model["api_only"])
+        self.assertFalse(model["api_only"])
         self.assertEqual(registry.resolve("DeepSeek-V4.1-Flash-1017"), "DeepSeek-V4.1-Flash-1214")
 
     def test_api_only_metadata_validation_and_v1_models_visibility(self):
@@ -137,6 +137,21 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
                     "backend": "vllm-remote",
                     "remote-url": "http://spark2.tail.lost.plus:8891",
                     "api-only": True,
+                    "fallback": {"remote-url": "https://opencode.ai/zen/go"},
+                },
+                "fallback-down": {
+                    "backend": "vllm-remote",
+                    "remote-url": "http://spark2.tail.lost.plus:8891",
+                    "fallback": {"remote-url": "https://opencode.ai/zen/go"},
+                },
+                "fallback-up": {
+                    "backend": "vllm-remote",
+                    "remote-url": "http://spark2.tail.lost.plus:8894",
+                    "fallback": {"remote-url": "https://opencode.ai/zen/go"},
+                },
+                "fallback-hold": {
+                    "backend": "vllm-remote",
+                    "remote-url": "http://spark2.tail.lost.plus:8895",
                     "fallback": {"remote-url": "https://opencode.ai/zen/go"},
                 },
                 "bad-api-only": {
@@ -164,19 +179,25 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
         self.assertEqual(exc.exception.status_code, 400)
 
         class _FakeManager:
+            async def refresh_remote_statuses(self):
+                return {}
+
             def get_active(self, name):
-                return object() if name == "public-model" else None
+                return object() if name in {"public-model", "fallback-up", "fallback-hold"} else None
 
             def get_status(self, name):
-                return MODEL_STATUS_LOADED if name == "public-model" else MODEL_STATUS_UNLOADED
+                return MODEL_STATUS_LOADED if name in {"public-model", "fallback-up", "fallback-hold"} else MODEL_STATUS_UNLOADED
 
         api_req = type("Req", (), {"headers": {"user-agent": "curl/8.0"}})()
         chat_app_req = type("Req", (), {"headers": {"user-agent": "LostPlusChat/0.1"}})()
+
+        from grimoire import entrypoint
 
         with (
             patch.object(models_route, "require_api", return_value=None),
             patch.object(models_route, "registry", registry),
             patch.object(models_route, "_get_manager", return_value=_FakeManager()),
+            patch.object(entrypoint, "fallback_hold_active", side_effect=lambda n: n == "fallback-hold"),
         ):
             api_resp = asyncio.run(models_route.get_v1_models(api_req))
             chat_resp = asyncio.run(models_route.get_v1_models(chat_app_req))
@@ -186,12 +207,29 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
         self.assertEqual(api_by_id["public-model"]["status"]["value"], MODEL_STATUS_LOADED)
         self.assertTrue(api_by_id["hidden-model"]["api_only"])
         self.assertEqual(api_by_id["hidden-model"]["status"]["value"], MODEL_STATUS_LOADED)
+        # A fallback is api-only only while its own backend is unloaded.
+        self.assertFalse(registry.model_metadata("fallback-down")["api_only"])
+        self.assertTrue(api_by_id["fallback-down"]["api_only"])
+        self.assertEqual(api_by_id["fallback-down"]["status"]["value"], MODEL_STATUS_LOADED)
+        self.assertFalse(api_by_id["fallback-up"]["api_only"])
+        self.assertEqual(api_by_id["fallback-up"]["status"]["value"], MODEL_STATUS_LOADED)
+        # A loaded model inside the fallback hold is still opencode-routed.
+        self.assertTrue(api_by_id["fallback-hold"]["api_only"])
 
         chat_by_id = {item["id"]: item for item in chat_resp["data"]}
         self.assertEqual(chat_by_id["public-model"]["status"]["value"], MODEL_STATUS_LOADED)
         self.assertTrue(chat_by_id["hidden-model"]["api_only"])
         self.assertFalse(chat_by_id["hidden-model"]["active"])
         self.assertEqual(chat_by_id["hidden-model"]["status"]["value"], MODEL_STATUS_UNLOADED)
+        self.assertTrue(chat_by_id["fallback-down"]["api_only"])
+        self.assertFalse(chat_by_id["fallback-down"]["active"])
+        self.assertEqual(chat_by_id["fallback-down"]["status"]["value"], MODEL_STATUS_UNLOADED)
+        self.assertFalse(chat_by_id["fallback-up"]["api_only"])
+        self.assertTrue(chat_by_id["fallback-up"]["active"])
+        self.assertEqual(chat_by_id["fallback-up"]["status"]["value"], MODEL_STATUS_LOADED)
+        self.assertTrue(chat_by_id["fallback-hold"]["api_only"])
+        self.assertFalse(chat_by_id["fallback-hold"]["active"])
+        self.assertEqual(chat_by_id["fallback-hold"]["status"]["value"], MODEL_STATUS_UNLOADED)
 
     def test_mistral_5_flash_advertises_native_efforts(self):
         path = Path(__file__).resolve().parents[1] / "etc/models.grimoire.json"

@@ -282,6 +282,11 @@ FALLBACK_HOLD_SECONDS = 60
 _fallback_until: dict[str, float] = {}
 
 
+def fallback_hold_active(model_name):
+    """True while requests for *model_name* are served directly by its fallback."""
+    return time.monotonic() < _fallback_until.get(model_name, 0)
+
+
 async def _with_fallback(model_name, request, attempt, replica=None, *, evict=None):
     """Run ``attempt(active)`` on the model, or on its ``fallback`` backend when it cannot be reached.
 
@@ -291,7 +296,7 @@ async def _with_fallback(model_name, request, attempt, replica=None, *, evict=No
     cfg = registry.get(model_name) or {}
     fallback = cfg.get("fallback")
     should_evict = is_admin(request) if evict is None else bool(evict)
-    if not fallback or time.monotonic() >= _fallback_until.get(model_name, 0):
+    if not fallback or not fallback_hold_active(model_name):
         try:
             return await attempt(await manager.start_replica(model_name, replica, evict=should_evict))
         except _UNREACHABLE as e:

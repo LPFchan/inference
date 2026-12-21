@@ -210,17 +210,27 @@ async def get_v1_models(request: Request, refresh_remote: bool = False):
     """Return all registry models in OpenAI-compatible + llama.cpp router shape."""
     require_api(request)
     manager = _get_manager()
-    if refresh_remote:
-        await manager.refresh_remote_statuses()
+    from grimoire import entrypoint
+    # Chat pickers group by live remote availability, so probe the backends
+    # instead of trusting cached status.
+    await manager.refresh_remote_statuses()
     data = registry.list_metadata()
     headers = getattr(request, "headers", None) or {}
     legacy_chat_app = str(headers.get("user-agent") or "").startswith("LostPlusChat/0.1")
     for item in data:
         name = item["id"]
         cfg = registry.get(name) or {}
-        is_api_only = bool(cfg.get("api-only", False))
+        primary_status = manager.get_status(name)
+        # A model with a fallback is api-only only while requests fall back to
+        # it: its own backend is unloaded, or routing is inside the fallback
+        # hold. Chat pickers hide that window and show the model again once
+        # its own backend serves requests.
+        is_api_only = bool(cfg.get("api-only", False)) or bool(cfg.get("fallback")) and (
+            primary_status == MODEL_STATUS_UNLOADED or entrypoint.fallback_hold_active(name)
+        )
+        item["api_only"] = is_api_only
         item["active"] = manager.get_active(name) is not None
-        status = manager.get_status(name)
+        status = primary_status
         # A fallback is always up, so the model answers even while its own
         # backend is down and nothing is loaded for it.
         if status == MODEL_STATUS_UNLOADED and cfg.get("fallback"):

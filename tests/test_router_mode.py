@@ -66,6 +66,11 @@ class RouterModeContractTests(unittest.TestCase):
         config.API_KEY = "test-key"
         config.ADMIN_TOKEN = "test-key"
         entrypoint.manager.active.clear()
+        refresh_patch = patch.object(
+            entrypoint.manager, "refresh_remote_statuses", new=AsyncMock(return_value={})
+        )
+        refresh_patch.start()
+        self.addCleanup(refresh_patch.stop)
         self.client = TestClient(entrypoint.app)
         self.auth = {
             config.INTERNAL_AUTH_SUB_HEADER: "test-user",
@@ -128,7 +133,9 @@ class RouterModeContractTests(unittest.TestCase):
         with patch.object(entrypoint.registry, "list_metadata", return_value=[{"id": name}]), \
              patch.object(entrypoint.registry, "get", side_effect=lambda n: cfg if n == name else real_get(n)):
             response = self.client.get("/v1/models", headers=self.auth)
-        self.assertEqual(response.json()["data"][0]["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
+        entry = response.json()["data"][0]
+        self.assertEqual(entry["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
+        self.assertTrue(entry["api_only"])
 
     def test_status_and_switch_preserve_primary_gpu_and_add_full_placement(self):
         registry_aliases = entrypoint.registry.list_all()
