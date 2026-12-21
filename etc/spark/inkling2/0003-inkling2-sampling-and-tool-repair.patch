@@ -1,0 +1,895 @@
+diff --git a/zig/kernels/cuda/inkling2_rows.cuh b/zig/kernels/cuda/inkling2_rows.cuh
+--- a/zig/kernels/cuda/inkling2_rows.cuh
++++ b/zig/kernels/cuda/inkling2_rows.cuh
+@@ -60,8 +60,28 @@
+ 
+ struct InklingPick { float value; unsigned token, nonfinite, pad; };
+ 
+-// A slot's draw: its request's seed and 1 / T (0: greedy).
+-struct IkDraw { unsigned seed_lo, seed_hi; float inv_t; unsigned pad; };
++constexpr int IK_SAMPLE_K = 256;
++struct InklingCand { float value; unsigned token; };
++struct InklingSample {
++    float value;
++    unsigned token, nonfinite, mode;
++    float max_v, mass;
++    unsigned at_lo, at_hi;
++    unsigned count, pad0, pad1, pad2;
++    InklingCand cands[IK_SAMPLE_K];
++};
++
++// A slot's draw: its request's seed, 1 / T (0: greedy), top_p, ln(min_p) (-inf: off), and top_k (0: off).
++struct IkDraw {
++    unsigned seed_lo, seed_hi;
++    float inv_t, top_p, min_log;
++    unsigned top_k, pad0, pad1;
++};
++
++__device__ __forceinline__ unsigned ik_f32_key(float v) {
++    const unsigned b = __float_as_uint(v);
++    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
++}
+ // lanes/sampling.zig's mix and keyBits(seed, position, id), so a draw is keyed like every other sampler's
+ __device__ __forceinline__ unsigned long long ik_mix(unsigned long long x) {
+     x ^= x >> 30;
+@@ -100,35 +120,225 @@
+     u.bad = __shfl_xor_sync(0xffffffffu, s.bad, o);
+     return ik_pick_join(s, u);
+ }
+-extern "C" __global__ void __launch_bounds__(1024) tf_ik_top1(const float* x, InklingPick* out, int count, int first, const IkDraw* draw, int pos,
++__device__ __forceinline__ void ik_pick_and_max(IkPickState& s, float& mmax, float v, int i, float inv_t, unsigned long long base, int first) {
++    if (!isfinite(v)) { s.bad = 1; return; }
++    const float sv = inv_t > 0.f ? v * inv_t : v;
++    if (sv > mmax) mmax = sv;
++    const float score = inv_t > 0.f ? sv + ik_gumbel(base, (unsigned)(i + first)) : sv;
++    if (score > s.value || (score == s.value && i < s.id)) { s.value = score; s.id = i; }
++}
++
++extern "C" __global__ void __launch_bounds__(1024) tf_ik_top1(const float* x, InklingSample* out, int count, int first, const IkDraw* draw, int pos,
+                                                               const int* posp, int ahead) {
+     __shared__ IkPickState part[32];
++    __shared__ float sh_f[32];
++    __shared__ unsigned sh_hist[256];
++    __shared__ unsigned sh_st[4];
++    __shared__ InklingCand sh_cands[IK_SAMPLE_K];
++
+     const int t = threadIdx.x;
+     IkPickState best = {-INFINITY, 0x7fffffff, 0};
++    float lmax = -INFINITY;
+     const float inv_t = draw ? draw->inv_t : 0.f;
+     unsigned long long base = 0;
++    unsigned long long at = 0;
+     if (inv_t > 0.f) {
+         const unsigned long long seed = ((unsigned long long)draw->seed_hi << 32) | draw->seed_lo;
+-        const unsigned long long at = (unsigned long long)((long long)(posp ? *posp : pos) + ahead);
++        at = (unsigned long long)((long long)(posp ? *posp : pos) + ahead);
+         base = ik_mix(ik_mix(seed + 0x9E3779B97F4A7C15ull) ^ (at * 0xD1B54A32D192ED03ull));
+     }
+     const int quads = count / 4;
+     const float4* x4 = reinterpret_cast<const float4*>(x);
+     for (int q = t; q < quads; q += 1024) {
+         const float4 v = x4[q];
+-        ik_pick_add(best, v.x, 4 * q, inv_t, base, first);
+-        ik_pick_add(best, v.y, 4 * q + 1, inv_t, base, first);
+-        ik_pick_add(best, v.z, 4 * q + 2, inv_t, base, first);
+-        ik_pick_add(best, v.w, 4 * q + 3, inv_t, base, first);
+-    }
+-    for (int i = 4 * quads + t; i < count; i += 1024) ik_pick_add(best, x[i], i, inv_t, base, first);
+-    for (int o = 16; o; o >>= 1) best = ik_pick_shuffle(best, o);
+-    if ((t & 31) == 0) part[t >> 5] = best;
++        ik_pick_and_max(best, lmax, v.x, 4 * q, inv_t, base, first);
++        ik_pick_and_max(best, lmax, v.y, 4 * q + 1, inv_t, base, first);
++        ik_pick_and_max(best, lmax, v.z, 4 * q + 2, inv_t, base, first);
++        ik_pick_and_max(best, lmax, v.w, 4 * q + 3, inv_t, base, first);
++    }
++    for (int i = 4 * quads + t; i < count; i += 1024) ik_pick_and_max(best, lmax, x[i], i, inv_t, base, first);
++    for (int o = 16; o; o >>= 1) {
++        best = ik_pick_shuffle(best, o);
++        lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
++    }
++    if ((t & 31) == 0) {
++        part[t >> 5] = best;
++        sh_f[t >> 5] = lmax;
++    }
+     __syncthreads();
+     if (t < 32) {
+         best = part[t];
+-        for (int o = 16; o; o >>= 1) best = ik_pick_shuffle(best, o);
+-        if (!t) *out = {best.value, (unsigned)(best.id + first), (unsigned)best.bad, 0};
++        lmax = sh_f[t];
++        for (int o = 16; o; o >>= 1) {
++            best = ik_pick_shuffle(best, o);
++            lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, o));
++        }
++        if (t == 0) {
++            part[0] = best;
++            sh_f[0] = lmax;
++            sh_st[0] = (unsigned)best.bad;
++        }
++    }
++    __syncthreads();
++
++    const bool filtered = (inv_t > 0.f) && (
++        (draw->top_p > 0.f && draw->top_p < 1.f) ||
++        draw->top_k > 0u ||
++        isfinite(draw->min_log)
++    );
++    if (!filtered || sh_st[0] != 0u || count <= 0) {
++        if (t == 0) {
++            const IkPickState b0 = part[0];
++            out->value = b0.value;
++            out->token = (unsigned)(b0.id + first);
++            out->nonfinite = (unsigned)b0.bad;
++            out->mode = 0u;
++            out->max_v = sh_f[0];
++            out->mass = 0.f;
++            out->at_lo = (unsigned)at;
++            out->at_hi = (unsigned)(at >> 32);
++            out->count = 0u;
++            out->pad0 = 0u;
++            out->pad1 = 0u;
++            out->pad2 = 0u;
++        }
++        return;
++    }
++
++    const float row_max = sh_f[0];
++    float lmass = 0.f;
++    for (int q = t; q < quads; q += 1024) {
++        const float4 v = x4[q];
++        lmass += __expf(v.x * inv_t - row_max);
++        lmass += __expf(v.y * inv_t - row_max);
++        lmass += __expf(v.z * inv_t - row_max);
++        lmass += __expf(v.w * inv_t - row_max);
++    }
++    for (int i = 4 * quads + t; i < count; i += 1024) lmass += __expf(x[i] * inv_t - row_max);
++    for (int o = 16; o; o >>= 1) lmass += __shfl_xor_sync(0xffffffffu, lmass, o);
++    if ((t & 31) == 0) sh_f[t >> 5] = lmass;
++    __syncthreads();
++    if (t < 32) {
++        lmass = sh_f[t];
++        for (int o = 16; o; o >>= 1) lmass += __shfl_xor_sync(0xffffffffu, lmass, o);
++        if (t == 0) sh_f[0] = lmass;
++    }
++    __syncthreads();
++
++    const unsigned want_u = (draw->top_k > 0u && draw->top_k < (unsigned)IK_SAMPLE_K) ? draw->top_k : (unsigned)IK_SAMPLE_K;
++    const int want = count < (int)want_u ? count : (int)want_u;
++
++    unsigned prefix = 0u, pmask = 0u, need = (unsigned)want, ties = 0u;
++    for (int shift = 24; shift >= 0; shift -= 8) {
++        if (t < 256) sh_hist[t] = 0u;
++        __syncthreads();
++        for (int i = t; i < count; i += 1024) {
++            const unsigned k = ik_f32_key(x[i] * inv_t);
++            if ((k & pmask) == prefix) atomicAdd(&sh_hist[(k >> shift) & 255u], 1u);
++        }
++        __syncthreads();
++        if (t == 0) {
++            unsigned cum = 0u;
++            int b = 255;
++            for (; b > 0; b--) {
++                const unsigned c = sh_hist[b];
++                if (cum + c >= need) break;
++                cum += c;
++            }
++            sh_st[0] = (unsigned)b;
++            sh_st[1] = cum;
++            sh_st[2] = sh_hist[b];
++        }
++        __syncthreads();
++        prefix |= sh_st[0] << shift;
++        pmask |= 255u << shift;
++        need -= sh_st[1];
++        ties = sh_st[2];
++        __syncthreads();
++    }
++
++    unsigned idcut = 0xffffffffu;
++    if (ties > need) {
++        unsigned ipre = 0u, imask = 0u, ineed = need;
++        for (int shift = 16; shift >= 0; shift -= 8) {
++            if (t < 256) sh_hist[t] = 0u;
++            __syncthreads();
++            for (int i = t; i < count; i += 1024) {
++                if (ik_f32_key(x[i] * inv_t) == prefix && (((unsigned)i) & imask) == ipre)
++                    atomicAdd(&sh_hist[(((unsigned)i) >> shift) & 255u], 1u);
++            }
++            __syncthreads();
++            if (t == 0) {
++                unsigned cum = 0u;
++                unsigned b = 0u;
++                for (; b < 255u; b++) {
++                    const unsigned c = sh_hist[b];
++                    if (cum + c >= ineed) break;
++                    cum += c;
++                }
++                sh_st[0] = b;
++                sh_st[1] = cum;
++            }
++            __syncthreads();
++            ipre |= sh_st[0] << shift;
++            imask |= 255u << shift;
++            ineed -= sh_st[1];
++            __syncthreads();
++        }
++        idcut = ipre;
++    }
++
++    if (t == 0) sh_st[3] = 0u;
++    __syncthreads();
++    for (int i = t; i < count; i += 1024) {
++        const float v = x[i] * inv_t;
++        const unsigned k = ik_f32_key(v);
++        if (k > prefix || (k == prefix && (unsigned)i <= idcut)) {
++            const unsigned slot = atomicAdd(&sh_st[3], 1u);
++            if (slot < (unsigned)want) {
++                sh_cands[slot].value = v;
++                sh_cands[slot].token = (unsigned)(i + first);
++            }
++        }
++    }
++    __syncthreads();
++    if (t >= want && t < IK_SAMPLE_K) sh_cands[t] = {-INFINITY, 0xffffffffu};
++    __syncthreads();
++
++    for (int k = 2; k <= IK_SAMPLE_K; k <<= 1) {
++        for (int j = k >> 1; j > 0; j >>= 1) {
++            if (t < IK_SAMPLE_K) {
++                const int ixj = t ^ j;
++                if (ixj > t) {
++                    const InklingCand a = sh_cands[t];
++                    const InklingCand b = sh_cands[ixj];
++                    const bool a_better = (a.value > b.value) || (a.value == b.value && a.token < b.token);
++                    const bool asc = (t & k) == 0;
++                    if (asc ? !a_better : a_better) {
++                        sh_cands[t] = b;
++                        sh_cands[ixj] = a;
++                    }
++                }
++            }
++            __syncthreads();
++        }
++    }
++
++    if (t < want) out->cands[t] = sh_cands[t];
++    if (t == 0) {
++        const IkPickState b0 = part[0];
++        out->value = b0.value;
++        out->token = (unsigned)(b0.id + first);
++        out->nonfinite = 0u;
++        out->mode = 1u;
++        out->max_v = row_max;
++        out->mass = sh_f[0];
++        out->at_lo = (unsigned)at;
++        out->at_hi = (unsigned)(at >> 32);
++        out->count = (unsigned)want;
++        out->pad0 = 0u;
++        out->pad1 = 0u;
++        out->pad2 = 0u;
+     }
+ }
+ 
+diff --git a/zig/src/families/inkling2/backend.zig b/zig/src/families/inkling2/backend.zig
+--- a/zig/src/families/inkling2/backend.zig
++++ b/zig/src/families/inkling2/backend.zig
+@@ -144,7 +144,7 @@
+         if (entry) |i| kept[i].used = b.clock;
+         const from: u32 = if (entry) |i| @intCast(i + 1) else 0;
+         const draw = drawOf(s.sampling);
+-        try b.tell(lane, .begin, &.{ @intFromBool(s.keys), from, @intCast(at), @bitCast(draw.inv_t), draw.seed_lo, draw.seed_hi }, false);
++        try b.tell(lane, .begin, &.{ @intFromBool(s.keys), from, @intCast(at), @bitCast(draw.inv_t), draw.seed_lo, draw.seed_hi, @bitCast(draw.top_p), @bitCast(draw.min_log), draw.top_k }, false);
+         try b.f.bind(lane);
+         try b.f.begin(s.keys, from, at, draw);
+         b.lanes[lane] = .{ .stream = s, .filling = at, .marks = turns.marks(prompt.len, s.shared_prefixes, at) };
+@@ -153,18 +153,19 @@
+         return lane;
+     }
+ 
+-    var warned_cuts = false;
+-
+-    /// A request's draw (state.Draw): plain temperature sampling, keyed like lanes/sampling.zig's; top_k, top_p and min_p
+-    /// are not applied (the argmax of logits / T plus Gumbel noise samples the whole distribution).
++    /// A request's draw (state.Draw): keyed Gumbel-max sampling with top_k, top_p and min_p.
+     fn drawOf(sampling: ?lanes.Sampling) st.Draw {
+         const sp = sampling orelse return .{};
+         if (!(sp.temperature > 0)) return .{};
+-        if (!warned_cuts and (sp.top_k > 0 or sp.top_p < 1 or sp.min_p > 0)) {
+-            warned_cuts = true;
+-            std.log.warn("inkling2 samples at temperature alone: top_k, top_p and min_p are not applied", .{});
+-        }
+-        return .{ .seed_lo = @truncate(sp.seed), .seed_hi = @truncate(sp.seed >> 32), .inv_t = @floatCast(1.0 / sp.temperature) };
++        const t = @max(sp.temperature, 1e-6);
++        return .{
++            .seed_lo = @truncate(sp.seed),
++            .seed_hi = @truncate(sp.seed >> 32),
++            .inv_t = @floatCast(1.0 / t),
++            .top_p = @floatCast(sp.top_p),
++            .min_log = if (sp.min_p > 0) @floatCast(@log(sp.min_p)) else -std.math.inf(f32),
++            .top_k = sp.top_k,
++        };
+     }
+ 
+     /// The prompt as kept turns match it: an image's rows by the image (the server's cache key), else the prompt.
+diff --git a/zig/src/families/inkling2/draft.zig b/zig/src/families/inkling2/draft.zig
+--- a/zig/src/families/inkling2/draft.zig
++++ b/zig/src/families/inkling2/draft.zig
+@@ -184,7 +184,7 @@
+         d.snapshot_stride = cfg.layers * 3 * (2 * 512 + 2 * 4608);
+         const batch = @import("forward.zig").batch_rows; // a shared verify pass's rows
+         d.verify_logits = try d.take(batch * d.fold.n * 4);
+-        d.verify_picks = try d.take(batch * 32);
++        d.verify_picks = try d.take(batch * 2 * @sizeOf(@import("kernels.zig").Sample));
+         d.kept = try gpa.alloc(u64, @import("turns.zig").entries(streams));
+         for (d.kept) |*k| k.* = try d.take(@import("turns.zig").draftBytes(share));
+         std.log.info("inkling DSpark: {d:.3} GiB weights, KV and scratch per rank", .{@as(f64, @floatFromInt(d.owner.bytes)) / (1 << 30)});
+diff --git a/zig/src/families/inkling2/forward.zig b/zig/src/families/inkling2/forward.zig
+--- a/zig/src/families/inkling2/forward.zig
++++ b/zig/src/families/inkling2/forward.zig
+@@ -7,6 +7,7 @@
+ const kern = @import("kernels.zig");
+ const turns = @import("turns.zig");
+ const pool = @import("pool.zig");
++const sample = @import("sample.zig");
+ const int = kern.int;
+ const ceil = kern.ceil;
+ 
+@@ -61,6 +62,7 @@
+     restore_segments: usize = 0, // capturing: where the forward is cut into launchable pieces
+     lane: usize = 0, // the slot bound (bind): s.cache, s.pos, verify_start and the drafter's are its
+     live: [st.max_streams]bool = @splat(false), // a request holds the slot (begin to free)
++    draws: [st.max_streams]st.Draw = @splat(.{}), // host mirror of s.draws for filtered candidate selection
+     batch: []const Seg = &.{}, // a shared verify pass's streams (verifyBatch); empty: the bound slot alone
+ 
+     pub fn deinit(f: *Forward) void {
+@@ -690,11 +692,11 @@
+         try f.product(f.w.head, head_x, logits, head_rows, .f32);
+         const first = f.w.share.rank * n;
+         try f.k.go(.logits, f.stream, .{ .x = ceil(head_rows * n, 256) }, 256, .{ logits, int(head_rows * n) });
+-        const mine = picks + f.w.share.rank * head_rows * 16;
++        const mine = picks + f.w.share.rank * head_rows * @sizeOf(kern.Sample);
+         // row r draws the token at start + r + 1 (a verify window) or the last row's at start + rows; a replayed graph
+         // reads start from pos_dev
+-        for (0..head_rows) |r| try f.k.go(.top1, f.stream, .{ .x = 1 }, 1024, .{ logits + r * n * 4, mine + r * 16, int(@min(n, cfg.vocabulary - first)), int(first), s.draws + f.lane * 16, int(start), f.posp(), int(if (f.verifying) r + 1 else rows) });
+-        try f.gather(mine, picks, head_rows * 16);
++        for (0..head_rows) |r| try f.k.go(.top1, f.stream, .{ .x = 1 }, 1024, .{ logits + r * n * 4, mine + r * @sizeOf(kern.Sample), int(@min(n, cfg.vocabulary - first)), int(first), s.draws + f.lane * @sizeOf(st.Draw), int(start), f.posp(), int(if (f.verifying) r + 1 else rows) });
++        try f.gather(mine, picks, head_rows * @sizeOf(kern.Sample));
+     }
+ 
+     pub fn verify(f: *Forward, ids: []const u32, out: []u32) !void {
+@@ -704,7 +706,7 @@
+         f.verifying = true;
+         defer f.verifying = false;
+         try f.run(ids, true);
+-        try f.pickRows(f.drafter.?.verify_picks, ids.len, out);
++        try f.pickRows(f.drafter.?.verify_picks, &.{.{ .lane = f.lane, .first = 0, .rows = ids.len }}, ids.len, out);
+         if (f.verify_check) {
+             try f.audit.?.snapshot(f, ids.len);
+             try f.restoreHistory(0);
+@@ -768,7 +770,7 @@
+         } else |_| {}
+         f.load(f.lane);
+         try done;
+-        try f.pickRows(d.verify_picks, ids.len, out);
++        try f.pickRows(d.verify_picks, segs, ids.len, out);
+         if (!f.verify_check) return;
+         // each stream's rows again, one at a time without the drafter, against what the shared pass wrote
+         const home = f.lane;
+@@ -792,22 +794,19 @@
+         }
+     }
+ 
+-    /// Each of `rows` rows' pick from every rank's top1 slots at `ptr` (rank-major, 16 bytes a row), read at once.
+-    fn pickRows(f: *Forward, ptr: u64, rows: usize, out: []u32) !void {
++    /// Each of `rows` rows' pick from every rank's sample slots at `ptr` (rank-major), read at once.
++    fn pickRows(f: *Forward, ptr: u64, segs: []const Seg, rows: usize, out: []u32) !void {
+         try f.stream.synchronize();
+         if (f.exchange) |e| if (e.group) |g| try g.check();
+-        var picks: [2 * batch_rows]kern.Pick = undefined;
+         const world = f.w.share.world;
+-        try cuda.memory.download(f.d, ptr, std.mem.sliceAsBytes(picks[0 .. world * rows]));
+-        for (0..rows) |r| {
+-            var best: kern.Pick = .{ .value = -std.math.inf(f32), .token = std.math.maxInt(u32), .nonfinite = 0, .pad = 0 };
+-            for (0..world) |w| {
+-                const p = picks[w * rows + r];
+-                if (p.nonfinite != 0) return error.NonFiniteLogits;
+-                if (p.value > best.value or (p.value == best.value and p.token < best.token)) best = p;
+-            }
+-            out[r] = best.token;
+-        }
++        const picks = try f.gpa.alloc(kern.Sample, world * rows);
++        defer f.gpa.free(picks);
++        try cuda.memory.download(f.d, ptr, std.mem.sliceAsBytes(picks));
++        for (segs) |g| for (g.first..g.first + g.rows) |r| {
++            var row_parts: [2]kern.Sample = undefined;
++            for (0..world) |w| row_parts[w] = picks[w * rows + r];
++            out[r] = try sample.select(f.draws[g.lane], row_parts[0..world]);
++        };
+     }
+ 
+     /// A projection over a shared pass's rows: NVFP4 in slices of at most 16 rows (the lane gives a row the same bits
+@@ -941,12 +940,12 @@
+         try f.productRows(f.w.head, s.normed, d.verify_logits, rows, .f32);
+         const first = f.w.share.rank * n;
+         try f.k.go(.logits, f.stream, .{ .x = ceil(rows * n, 256) }, 256, .{ d.verify_logits, int(rows * n) });
+-        const mine = d.verify_picks + f.w.share.rank * rows * 16;
++        const mine = d.verify_picks + f.w.share.rank * rows * @sizeOf(kern.Sample);
+         for (f.batch) |g| for (g.first..g.first + g.rows) |r| {
+             const start = s.slots[g.lane].pos; // the segment's row r - g.first draws the token one past it
+-            try f.k.go(.top1, f.stream, .{ .x = 1 }, 1024, .{ d.verify_logits + r * n * 4, mine + r * 16, int(@min(n, cfg.vocabulary - first)), int(first), s.draws + g.lane * 16, int(start), f.pospLane(g.lane), int(r - g.first + 1) });
++            try f.k.go(.top1, f.stream, .{ .x = 1 }, 1024, .{ d.verify_logits + r * n * 4, mine + r * @sizeOf(kern.Sample), int(@min(n, cfg.vocabulary - first)), int(first), s.draws + g.lane * @sizeOf(st.Draw), int(start), f.pospLane(g.lane), int(r - g.first + 1) });
+         };
+-        try f.gather(mine, d.verify_picks, rows * 16);
++        try f.gather(mine, d.verify_picks, rows * @sizeOf(kern.Sample));
+     }
+ 
+     /// attend over a shared verify pass: the projections over every row, each stream's convolutions, positions and
+@@ -1096,7 +1095,8 @@
+     /// its global rows already in its region; then its edit and its draw.
+     pub fn begin(f: *Forward, keys: bool, slot: usize, at: usize, draw: st.Draw) !void {
+         f.live[f.lane] = true;
+-        try cuda.copy_source.enqueue(f.d, f.s.draws + f.lane * 16, std.mem.asBytes(&draw), f.stream);
++        f.draws[f.lane] = draw;
++        try cuda.copy_source.enqueue(f.d, f.s.draws + f.lane * @sizeOf(st.Draw), std.mem.asBytes(&draw), f.stream);
+         if (f.images) |im| im.drop(f.lane); // the last request's image rows are not this one's
+         if (slot == 0) {
+             try f.s.clear();
+@@ -1174,15 +1174,10 @@
+     pub fn pickAt(f: *Forward, ptr: u64) !u32 {
+         try f.stream.synchronize();
+         if (f.exchange) |e| if (e.group) |g| try g.check();
+-        var picks: [2]kern.Pick = undefined;
++        var picks: [2]kern.Sample = undefined;
+         const all = picks[0..f.w.share.world];
+         try cuda.memory.download(f.d, ptr, std.mem.sliceAsBytes(all));
+-        var best: kern.Pick = .{ .value = -std.math.inf(f32), .token = std.math.maxInt(u32), .nonfinite = 0, .pad = 0 };
+-        for (all) |p| {
+-            if (p.nonfinite != 0) return error.NonFiniteLogits;
+-            if (p.value > best.value or (p.value == best.value and p.token < best.token)) best = p;
+-        }
+-        return best.token;
++        return sample.select(f.draws[f.lane], all);
+     }
+ };
+ 
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -13,6 +13,7 @@
+     _ = @import("embedding.zig");
+     _ = @import("fp4.zig");
+     _ = kernels;
++    _ = @import("sample.zig");
+     _ = native;
+     _ = @import("link.zig");
+     _ = @import("turns.zig");
+diff --git a/zig/src/families/inkling2/kernels.zig b/zig/src/families/inkling2/kernels.zig
+--- a/zig/src/families/inkling2/kernels.zig
++++ b/zig/src/families/inkling2/kernels.zig
+@@ -77,6 +77,23 @@
+ pub const prompt_tile_rows = 32;
+ 
+ pub const Pick = extern struct { value: f32, token: u32, nonfinite: u32, pad: u32 };
++pub const sample_k = 256;
++pub const Cand = extern struct { value: f32, token: u32 };
++pub const Sample = extern struct {
++    value: f32,
++    token: u32,
++    nonfinite: u32,
++    mode: u32,
++    max_v: f32,
++    mass: f32,
++    at_lo: u32,
++    at_hi: u32,
++    count: u32,
++    pad0: u32 = 0,
++    pad1: u32 = 0,
++    pad2: u32 = 0,
++    cands: [sample_k]Cand,
++};
+ 
+ pub const Kernels = struct {
+     mod: cuda.Module,
+@@ -163,6 +180,9 @@
+     try std.testing.expectEqual(@as(usize, 96), @sizeOf(Attention));
+     try std.testing.expectEqual(@as(usize, 128), @sizeOf(Dot));
+     try std.testing.expectEqual(@as(usize, 16), @sizeOf(Pick));
++    try std.testing.expectEqual(@as(usize, 8), @sizeOf(Cand));
++    try std.testing.expectEqual(@as(usize, 2096), @sizeOf(Sample));
++    try std.testing.expectEqual(@as(usize, 32), @sizeOf(@import("state.zig").Draw));
+     // sizeof(ik_part4::Shared<1..3>) as nvcc lays it out
+     try std.testing.expectEqual(@as(u32, 46548), part4Shared(1));
+     try std.testing.expectEqual(@as(u32, 82244), part4Shared(3));
+diff --git a/zig/src/families/inkling2/link.zig b/zig/src/families/inkling2/link.zig
+--- a/zig/src/families/inkling2/link.zig
++++ b/zig/src/families/inkling2/link.zig
+@@ -72,9 +72,16 @@
+             switch (kind) {
+                 .begin => {
+                     // whether this request takes the refusal edit, the kept turn it resumes (entry + 1, 0: none), where, and
+-                    // its draw (1 / T bits, seed low and high)
+-                    if (header.rows != 6 or header.ids[0] > 1) return error.InklingCommand;
+-                    try f.begin(header.ids[0] == 1, header.ids[1], header.ids[2], .{ .inv_t = @bitCast(header.ids[3]), .seed_lo = header.ids[4], .seed_hi = header.ids[5] });
++                    // its draw (1 / T, seed lo/hi, top_p, ln(min_p), top_k)
++                    if (header.rows != 9 or header.ids[0] > 1) return error.InklingCommand;
++                    try f.begin(header.ids[0] == 1, header.ids[1], header.ids[2], .{
++                        .inv_t = @bitCast(header.ids[3]),
++                        .seed_lo = header.ids[4],
++                        .seed_hi = header.ids[5],
++                        .top_p = @bitCast(header.ids[6]),
++                        .min_log = @bitCast(header.ids[7]),
++                        .top_k = header.ids[8],
++                    });
+                 },
+                 .release => f.free(header.lane),
+                 .rows, .verify, .keep, .draft, .keep_draft, .save, .verify_many, .images => {
+diff --git a/zig/src/families/inkling2/sample.zig b/zig/src/families/inkling2/sample.zig
+new file mode 100644
+--- /dev/null
++++ b/zig/src/families/inkling2/sample.zig
+@@ -0,0 +1,233 @@
++//! Host-side TP2 candidate merge and top_k / top_p / min_p keyed Gumbel-max selection for Inkling 2.
++const std = @import("std");
++const st = @import("state.zig");
++const kern = @import("kernels.zig");
++
++fn mix(v: u64) u64 {
++    var x = v;
++    x ^= x >> 30;
++    x *%= 0xBF58476D1CE4E5B9;
++    x ^= x >> 27;
++    x *%= 0x94D049BB133111EB;
++    return x ^ (x >> 31);
++}
++
++fn gumbel(base: u64, id: u32) f64 {
++    const k: u32 = @truncate(mix(base ^ @as(u64, id)) >> 32);
++    const scale: f64 = 1.0 / 4294967296.0;
++    const e: f64 = if (k >= 0x8000_0000)
++        -std.math.log1p(-((@as(f64, @floatFromInt(0xffff_ffff - k)) + 0.5) * scale))
++    else
++        -@log((@as(f64, @floatFromInt(k)) + 0.5) * scale);
++    return -@log(e);
++}
++
++fn candBetter(a: kern.Cand, b: kern.Cand) bool {
++    return a.value > b.value or (a.value == b.value and a.token < b.token);
++}
++
++/// Choose one token from per-rank Sample structs (world = 1 or 2).
++pub fn select(draw: st.Draw, parts: []const kern.Sample) !u32 {
++    if (parts.len == 0 or parts.len > 2) return error.InklingRanks;
++    for (parts) |p| if (p.nonfinite != 0) return error.NonFiniteLogits;
++
++    // Fast path: greedy or unconstrained temperature sampling already resolved on GPU.
++    if (parts[0].mode == 0) {
++        var best_val: f32 = -std.math.inf(f32);
++        var best_tok: u32 = std.math.maxInt(u32);
++        for (parts) |p| {
++            if (p.value > best_val or (p.value == best_val and p.token < best_tok)) {
++                best_val = p.value;
++                best_tok = p.token;
++            }
++        }
++        return best_tok;
++    }
++
++    // Filtered path: merge sorted top-K candidates from each rank and apply top_k, top_p, min_p.
++    var merged: [2 * kern.sample_k]kern.Cand = undefined;
++    var n: usize = 0;
++    if (parts.len == 1) {
++        const c0 = @min(@as(usize, parts[0].count), kern.sample_k);
++        @memcpy(merged[0..c0], parts[0].cands[0..c0]);
++        n = c0;
++    } else {
++        const c0 = @min(@as(usize, parts[0].count), kern.sample_k);
++        const c1 = @min(@as(usize, parts[1].count), kern.sample_k);
++        var a: usize = 0;
++        var b: usize = 0;
++        while (a < c0 and b < c1) {
++            if (candBetter(parts[0].cands[a], parts[1].cands[b])) {
++                merged[n] = parts[0].cands[a];
++                a += 1;
++            } else {
++                merged[n] = parts[1].cands[b];
++                b += 1;
++            }
++            n += 1;
++        }
++        while (a < c0) : (a += 1) {
++            merged[n] = parts[0].cands[a];
++            n += 1;
++        }
++        while (b < c1) : (b += 1) {
++            merged[n] = parts[1].cands[b];
++            n += 1;
++        }
++    }
++    if (n == 0) return parts[0].token;
++
++    // Global max scaled logit and exact full-vocabulary softmax normalizer Z.
++    var max_v: f64 = -std.math.inf(f64);
++    for (parts) |p| max_v = @max(max_v, @as(f64, p.max_v));
++    var norm: f64 = 0;
++    if (draw.top_k > 0) {
++        if (draw.top_k < n) n = draw.top_k;
++        for (merged[0..n]) |c| norm += @exp(@as(f64, c.value) - max_v);
++    } else {
++        for (parts) |p| norm += @as(f64, p.mass) * @exp(@as(f64, p.max_v) - max_v);
++    }
++
++    if (draw.top_p > 0.0 and draw.top_p < 1.0 and norm > 0.0) {
++        var cum: f64 = 0.0;
++        var keep: usize = n;
++        for (merged[0..n], 0..) |c, j| {
++            cum += @exp(@as(f64, c.value) - max_v) / norm;
++            if (cum >= @as(f64, draw.top_p)) {
++                keep = j + 1;
++                break;
++            }
++        }
++        n = @max(@as(usize, 1), keep);
++    }
++
++    if (std.math.isFinite(draw.min_log)) {
++        const floor: f64 = max_v + @as(f64, draw.min_log);
++        var j: usize = 0;
++        while (j < n and @as(f64, merged[j].value) >= floor) : (j += 1) {}
++        n = @max(@as(usize, 1), j);
++    }
++
++    const seed: u64 = (@as(u64, draw.seed_hi) << 32) | @as(u64, draw.seed_lo);
++    const at: u64 = (@as(u64, parts[0].at_hi) << 32) | @as(u64, parts[0].at_lo);
++    const base = mix(mix(seed +% 0x9E3779B97F4A7C15) ^ (at *% 0xD1B54A32D192ED03));
++
++    var best_score: f64 = -std.math.inf(f64);
++    var best_val: f32 = -std.math.inf(f32);
++    var best_tok: u32 = std.math.maxInt(u32);
++    for (merged[0..n], 0..) |c, j| {
++        const score = @as(f64, c.value) + gumbel(base, c.token);
++        if (j == 0 or score > best_score or (score == best_score and (c.value > best_val or (c.value == best_val and c.token < best_tok)))) {
++            best_score = score;
++            best_val = c.value;
++            best_tok = c.token;
++        }
++    }
++    return best_tok;
++}
++
++fn emptySample() kern.Sample {
++    return .{
++        .value = -std.math.inf(f32),
++        .token = 0,
++        .nonfinite = 0,
++        .mode = 0,
++        .max_v = -std.math.inf(f32),
++        .mass = 0,
++        .at_lo = 0,
++        .at_hi = 0,
++        .count = 0,
++        .cands = @splat(.{ .value = -std.math.inf(f32), .token = std.math.maxInt(u32) }),
++    };
++}
++
++test "select: mode 0 picks highest score across two ranks with lower-id tiebreak" {
++    var p0 = emptySample();
++    var p1 = emptySample();
++    p0.value = 3.0;
++    p0.token = 10;
++    p1.value = 3.0;
++    p1.token = 200;
++    try std.testing.expectEqual(@as(u32, 10), try select(.{}, &.{ p0, p1 }));
++    p1.value = 3.5;
++    try std.testing.expectEqual(@as(u32, 200), try select(.{}, &.{ p0, p1 }));
++}
++
++test "select: top_p truncates tail tokens across two ranks using exact global Z" {
++    // Rank 0 has dominant token 42 (v=10.0) and tail token 7 (v=0.0).
++    // Rank 1 has second token 1005 (v=7.0) and tail token 1009 (v=0.0).
++    // exp(0) = 1.0, exp(-3) ~= 0.0498, exp(-10) ~= 4.5e-5 -> p(42) ~= 0.9525 >= top_p 0.95!
++    // So ONLY token 42 survives top_p=0.95 across every seed.
++    var p0 = emptySample();
++    p0.mode = 1;
++    p0.max_v = 10.0;
++    p0.mass = 1.0 + @exp(-10.0);
++    p0.count = 2;
++    p0.cands[0] = .{ .value = 10.0, .token = 42 };
++    p0.cands[1] = .{ .value = 0.0, .token = 7 };
++
++    var p1 = emptySample();
++    p1.mode = 1;
++    p1.max_v = 7.0;
++    p1.mass = 1.0 + @exp(-7.0);
++    p1.count = 2;
++    p1.cands[0] = .{ .value = 7.0, .token = 1005 };
++    p1.cands[1] = .{ .value = 0.0, .token = 1009 };
++
++    for (0..64) |s| {
++        const d: st.Draw = .{ .seed_lo = @intCast(s), .inv_t = 1.0, .top_p = 0.95 };
++        try std.testing.expectEqual(@as(u32, 42), try select(d, &.{ p0, p1 }));
++    }
++    // With top_p=0.99, both 42 and 1005 are in the nucleus, never 7 or 1009.
++    var saw_1005 = false;
++    for (0..256) |s| {
++        const d: st.Draw = .{ .seed_lo = @intCast(s), .inv_t = 1.0, .top_p = 0.99 };
++        const tok = try select(d, &.{ p0, p1 });
++        try std.testing.expect(tok == 42 or tok == 1005);
++        if (tok == 1005) saw_1005 = true;
++    }
++    try std.testing.expect(saw_1005);
++}
++
++test "select: top_k and min_p restrict merged candidates across ranks" {
++    var p0 = emptySample();
++    p0.mode = 1;
++    p0.max_v = 5.0;
++    p0.mass = 1.0 + @exp(-2.0);
++    p0.count = 2;
++    p0.cands[0] = .{ .value = 5.0, .token = 1 };
++    p0.cands[1] = .{ .value = 3.0, .token = 2 };
++
++    var p1 = emptySample();
++    p1.mode = 1;
++    p1.max_v = 4.9;
++    p1.mass = 1.0 + @exp(-3.9);
++    p1.count = 2;
++    p1.cands[0] = .{ .value = 4.9, .token = 100 };
++    p1.cands[1] = .{ .value = 1.0, .token = 101 };
++
++    // top_k = 2 keeps only tokens {1, 100}
++    var saw_1 = false;
++    var saw_100 = false;
++    for (0..64) |s| {
++        const d: st.Draw = .{ .seed_lo = @intCast(s), .inv_t = 1.0, .top_k = 2 };
++        const tok = try select(d, &.{ p0, p1 });
++        try std.testing.expect(tok == 1 or tok == 100);
++        if (tok == 1) saw_1 = true;
++        if (tok == 100) saw_100 = true;
++    }
++    try std.testing.expect(saw_1 and saw_100);
++
++    // min_p = 0.5 -> floor = 5.0 + ln(0.5) ~= 4.307 -> keeps only {1, 100}
++    for (0..64) |s| {
++        const d: st.Draw = .{ .seed_lo = @intCast(s), .inv_t = 1.0, .min_log = @floatCast(@log(@as(f64, 0.5))) };
++        const tok = try select(d, &.{ p0, p1 });
++        try std.testing.expect(tok == 1 or tok == 100);
++    }
++}
++
++test "select: propagates nonfinite logits error" {
++    var p0 = emptySample();
++    p0.nonfinite = 1;
++    try std.testing.expectError(error.NonFiniteLogits, select(.{}, &.{p0}));
++}
+diff --git a/zig/src/families/inkling2/state.zig b/zig/src/families/inkling2/state.zig
+--- a/zig/src/families/inkling2/state.zig
++++ b/zig/src/families/inkling2/state.zig
+@@ -20,8 +20,17 @@
+ /// TF_INKLING_STREAMS at most.
+ pub const max_streams = 4;
+ 
+-/// A slot's draw, as tf_ik_top1 reads it: its request's seed and 1 / T, zero for greedy.
+-pub const Draw = extern struct { seed_lo: u32 = 0, seed_hi: u32 = 0, inv_t: f32 = 0, pad: u32 = 0 };
++/// A slot's draw, as tf_ik_top1 reads it: seed, 1 / T (0: greedy), top_p, ln(min_p) (-inf: off), and top_k (0: off).
++pub const Draw = extern struct {
++    seed_lo: u32 = 0,
++    seed_hi: u32 = 0,
++    inv_t: f32 = 0,
++    top_p: f32 = 1,
++    min_log: f32 = -std.math.inf(f32),
++    top_k: u32 = 0,
++    pad0: u32 = 0,
++    pad1: u32 = 0,
++};
+ 
+ /// The global caches' pool (pool.zig): `buffers` buffers of `tokens` positions of `row` bytes, one after another.
+ pub const Pool = struct {
+@@ -167,8 +176,8 @@
+         s.down_input = if (down_input <= 3 * r * h * 2) s.streams else try s.take(down_input);
+         s.parts = try s.take(w.share.world * r * h * 4);
+         s.logits = try s.take(w.head.n * 4);
+-        s.top1 = try s.take(w.share.world * 16);
+-        s.draws = try s.take(max_streams * 16);
++        s.top1 = try s.take(w.share.world * @sizeOf(@import("kernels.zig").Sample));
++        s.draws = try s.take(max_streams * @sizeOf(Draw));
+         try s.owned.items[s.owned.items.len - 1].fill8(0, null);
+         s.workspace = try s.take(64 << 20);
+         const nb = (pairs + 1023) / 1024;
+diff --git a/zig/src/server/inkling_reply.zig b/zig/src/server/inkling_reply.zig
+--- a/zig/src/server/inkling_reply.zig
++++ b/zig/src/server/inkling_reply.zig
+@@ -95,12 +95,63 @@
+     }
+ }
+ 
+-/// `{"name": NAME, "args": {…}}` for an offered tool, as an OpenAI call; null when it is anything else.
+-fn call(a: A, payload: []const u8, offered: []const V) A.Error!?V {
+-    const parsed = switch (try json.parse(a, payload)) {
++/// Parse JSON payload, repairing up to 4 missing trailing closing delimiters (`}` / `]`) when not inside a string.
++fn parseOrClose(a: A, payload: []const u8) A.Error!?V {
++    switch (try json.parse(a, payload)) {
++        .ok => |v| return v,
++        .err => {},
++    }
++    var stack: [64]u8 = undefined;
++    var depth: usize = 0;
++    var in_string = false;
++    var escaped = false;
++    for (payload) |ch| {
++        if (in_string) {
++            if (escaped) {
++                escaped = false;
++            } else if (ch == '\\') {
++                escaped = true;
++            } else if (ch == '"') {
++                in_string = false;
++            }
++            continue;
++        }
++        switch (ch) {
++            '"' => in_string = true,
++            '{' => {
++                if (depth >= stack.len) return null;
++                stack[depth] = '}';
++                depth += 1;
++            },
++            '[' => {
++                if (depth >= stack.len) return null;
++                stack[depth] = ']';
++                depth += 1;
++            },
++            '}', ']' => {
++                if (depth == 0 or stack[depth - 1] != ch) return null;
++                depth -= 1;
++            },
++            else => {},
++        }
++    }
++    if (in_string or depth == 0 or depth > 4) return null;
++    var trimmed = std.mem.trimEnd(u8, payload, " \t\r\n");
++    if (trimmed.len > 0 and trimmed[trimmed.len - 1] == ',') {
++        trimmed = std.mem.trimEnd(u8, trimmed[0 .. trimmed.len - 1], " \t\r\n");
++    }
++    const repaired = try a.alloc(u8, trimmed.len + depth);
++    @memcpy(repaired[0..trimmed.len], trimmed);
++    for (0..depth) |i| repaired[trimmed.len + i] = stack[depth - 1 - i];
++    return switch (try json.parse(a, repaired)) {
+         .ok => |v| v,
+-        .err => return null,
++        .err => null,
+     };
++}
++
++/// `{"name": NAME, "args": {…}}` for an offered tool, as an OpenAI call; null when it is anything else.
++fn call(a: A, payload: []const u8, offered: []const V) A.Error!?V {
++    const parsed = try parseOrClose(a, payload) orelse return null;
+     if (parsed != .object) return null;
+     const name = parsed.object.get("name") orelse return null;
+     if (name != .string) return null;
+@@ -120,3 +171,26 @@
+     try c.put(a, "function", .{ .object = f });
+     return .{ .object = c };
+ }
++
++
++test "call: repairs missing trailing closing brace for offered tool" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const offered_v = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"tool_call\"}}]")).ok;
++    const truncated = "{\"name\":\"tool_call\",\"args\":{\"arguments\":{\"command\":\"ls\",\"timeout_secs\":30}}";
++    const got = (try call(a, truncated, offered_v.array)) orelse return error.TestUnexpectedResult;
++    const fn_obj = got.object.get("function").?.object;
++    try std.testing.expectEqualStrings("tool_call", fn_obj.get("name").?.string);
++    try std.testing.expectEqualStrings("{\"arguments\":{\"command\":\"ls\",\"timeout_secs\":30}}", fn_obj.get("arguments").?.string);
++}
++
++test "call: rejects unterminated strings and unoffered tools even with missing braces" {
++    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
++    defer arena.deinit();
++    const a = arena.allocator();
++    const offered_v = (try json.parse(a, "[{\"type\":\"function\",\"function\":{\"name\":\"tool_call\"}}]")).ok;
++    try std.testing.expect((try call(a, "{\"name\":\"tool_call\",\"args\":{\"cmd\":\"unterminated", offered_v.array)) == null);
++    try std.testing.expect((try call(a, "{\"name\":\"unknown\",\"args\":{\"a\":1}", offered_v.array)) == null);
++    try std.testing.expect((try call(a, "{\"name\":\"tool_call\",\"args\":[}", offered_v.array)) == null);
++}

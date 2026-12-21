@@ -34,7 +34,7 @@
         {%- set tool_state.specs = tool_state.specs + [spec] -%}
     {%- endfor -%}
     {{- "<|message_system|>tool_declare<|content_xml|>" -}}
-    {{- tool_state.specs | tojson(sort_keys=true, separators=(",", ":")) -}}
+    {{- tool_state.specs | tojson(separators=(",", ":")) -}}
     {{- "<|end_message|>" -}}
 {%- endif -%}
 
@@ -111,8 +111,12 @@
                 {{- raise_exception("tool call arguments must be an object") -}}
             {%- endif -%}
             {{- "<|message_model|>" ~ fn.name ~ "<|content_invoke_tool_json|>" -}}
-            {{- '{"name":' ~ (fn.name | tojson(sort_keys=true, separators=(",", ":"))) ~ ',"args":' -}}
-            {{- (args | tojson(sort_keys=true, separators=(",", ":"))) -}}
+            {{- '{"name":' ~ (fn.name | tojson(separators=(",", ":"))) ~ ',"args":' -}}
+            {%- if fn.name == "tool_call" and "name" in args and "arguments" in args and (args | length) == 2 -%}
+                {{- '{"name":' ~ (args["name"] | tojson(separators=(",", ":"))) ~ ',"arguments":' ~ (args["arguments"] | tojson(separators=(",", ":"))) ~ '}' -}}
+            {%- else -%}
+                {{- (args | tojson(separators=(",", ":"))) -}}
+            {%- endif -%}
             {{- "}<|end_message|>" -}}
         {%- endfor -%}
     {%- endif -%}

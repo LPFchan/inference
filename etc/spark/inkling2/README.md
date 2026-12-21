@@ -8,7 +8,8 @@ through kortexa's TensorFold fork (branch `kortexa-ai/inkling2-draft`, `e2614feb
 | --- | --- |
 | `0001-inkling2-spark.patch` | Our 49 engine commits on `e2614feb` (`git am`): speed (incl. spill-free `tf_ik_mix`, GQA-grouped `tf_ik_draft_attention`, vectorized 1024-thread `tf_ik_top1`, single-download `verify()`, and CUDA graphs for `draft.propose` and multi-stream `verifyBatch`), the refusal edit per request, Inkling's reply messages (thinking, tool calls), NVFP4 KV caches, up to 4 streams at once, unlimited images with per-image token caps and chunked encoding, temperature sampling, exact-length turn reuse (`len - 1`) and in-place idle pool adoption. |
 | `0002-prompt-progress.patch` | On top of `0001` (`git apply`): a streamed request with `return_progress: true` gets llama.cpp-style `prompt_progress` chunks (`total`, `cache`, `processed`) while the prompt is read. |
-| `inkling2.jinja` | The chat template `serve-rank.sh` passes: kortexa's, leaving the generation prompt open when thinking is on or tools are offered so the model writes its own headers, and opening `<|message_model|><|content_text|>` when thinking is off without tools. |
+| `0003-inkling2-sampling-and-tool-repair.patch` | On top of `0002` (`git apply`): TP2 `top_p`, `top_k`, and `min_p` keyed Gumbel-max sampling in `tf_ik_top1` + `sample.zig` (top-256 per rank merged with exact full-vocab `Z`), plus conservative trailing-brace JSON repair in `inkling_reply.zig` for closed `<|content_invoke_tool_json|>` calls. |
+| `inkling2.jinja` | The chat template `serve-rank.sh` passes: kortexa's, preserving schema/argument key order (and putting `tool_call`'s `name` before `arguments`), leaving the generation prompt open when thinking is on or tools are offered so the model writes its own headers, and opening `<|message_model|><|content_text|>` when thinking is off without tools. |
 | `serve-rank.sh` | One rank, natively (no Docker). Rank 0 on spark2 serves the API; rank 1 on spark1 reads spark2's models over NFS. |
 | `pair.sh` | Both ranks from spark2: ships the binary to spark1, starts rank 1 there, runs rank 0 in the foreground. |
 | `inkling2-tensorfold.service` | The systemd user unit on spark2 that runs `pair.sh` on port 8889. |
@@ -42,7 +43,7 @@ so the stock model's kernels and outputs are unchanged.
 ## Install
 
 1. On spark2: check out kortexa's TensorFold at `e2614feb`, `git am 0001-inkling2-spark.patch`, `git apply
-   0002-prompt-progress.patch`, build as above.
+   0002-prompt-progress.patch`, `git apply 0003-inkling2-sampling-and-tool-repair.patch`, build as above.
 2. Copy the scripts to `~/inkling-2-small/scripts` and `inkling2.jinja` to `~/inkling-2-small/templates` on both Sparks.
 3. `cp inkling2-tensorfold.service ~/.config/systemd/user/ && systemctl --user daemon-reload &&
    systemctl --user enable --now inkling2-tensorfold`. It conflicts with `dsv41-tensorfold.service`: each pair needs
@@ -80,13 +81,14 @@ so the stock model's kernels and outputs are unchanged.
   system prompt in 0.18 s. The engine keeps four turns: the last prompt's end and three cuts near the system
   prompt's end, about 91 MB each per Spark. They all read one live copy of the global layers' cache, so any request
   that starts elsewhere (even a short unrelated one) drops the turns past where it started.
-- Replies are sampled at temperature 1 by default (`TEMPERATURE`; 0 is greedy), as the model was trained. A request's
-  own `temperature` and `seed` apply; the same seed gives the same text, with or without drafts or another request
-  running. `top_k`, `top_p` and `min_p` are ignored. Sampling costs about 18% of decode speed (44.8 vs 54.5 tok/s on
-  short replies): the drafter still guesses the most likely token, so fewer guesses match.
+- Replies are sampled at `TEMPERATURE=0.8` and `TOP_P=0.95` by default (`TEMPERATURE=0` is greedy). A request's
+  own `temperature`, `top_p`, `top_k`, `min_p` and `seed` apply across both TP ranks (top-256 candidates per rank
+  merged with the exact full-vocabulary softmax denominator); the same seed gives the same text, with or without
+  drafts or another request running.
 - Tool calls come back as OpenAI `tool_calls` (parallel calls too, streamed whole once each call's message closes).
   Thinking comes back as `reasoning_content`. The server reads Inkling's messages by token id
-  (`zig/src/server/inkling_reply.zig`), and only `<|content_model_end_sampling|>` ends a reply.
+  (`zig/src/server/inkling_reply.zig`, repairing up to 4 missing trailing `}`/`]` on closed tool-call payloads for
+  offered tools), and only `<|content_model_end_sampling|>` ends a reply.
 - Thinking is on at effort high by default (`--reasoning-effort high`). A request sets `reasoning_effort` (`low`,
   `medium`, ...; `none` turns it off) or `chat_template_kwargs: {"enable_thinking": false}`.
 - Images (`VISION`, default 1): PNG, JPEG and WebP `image_url` parts, with **no image-count limit** per session
