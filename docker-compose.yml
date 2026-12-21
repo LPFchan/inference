@@ -83,7 +83,9 @@ services:
   # Dedicated mainline llama.cpp engine for Qwen4-35B-A3B pinned to GPU 1.
   # Paired with Grimoire's `single-gpu` preset (GPU 0 free for local llama.cpp) and
   # registered as a `vllm-remote` model at http://qwen4-llama:18001.
+  # Opt-in only: `docker compose --profile qwen4-llama up -d qwen4-llama`.
   qwen4-llama:
+    profiles: ["qwen4-llama"]
     build:
       context: ./docker/qwen4-llama
     image: qwen4-llama:local
