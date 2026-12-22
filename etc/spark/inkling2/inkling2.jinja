@@ -23,7 +23,8 @@
 
 {%- if tools -%}
     {%- set tool_state = namespace(specs=[]) -%}
-    {%- for tool in tools -%}
+    {#- TensorFold validates native calls against every name. Chat supplies deferred schemas through tool_search. -#}
+    {%- for tool in tools if tool.defer_loading is not defined or not tool.defer_loading -%}
         {%- set fn = tool.function if tool.function is defined else tool -%}
         {%- set spec = {
             "description": (fn.description if fn.description is defined and fn.description else ""),
