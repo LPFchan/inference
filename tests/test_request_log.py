@@ -1,5 +1,7 @@
 """Tests for the Spark request log and its hook in the public proxy."""
 
+import asyncio
+import gc
 import json
 import os
 import sqlite3
@@ -7,6 +9,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
 from grimoire import config, proxy_app, request_log
 from grimoire.auth import AuthIdentity
@@ -146,3 +149,32 @@ def test_gateway_error_for_a_spark_model_is_recorded(monkeypatch, log):
 def test_a_broken_log_does_not_reach_the_caller(monkeypatch, log):
     monkeypatch.setattr(request_log, "Record", lambda *args: 1 / 0)
     assert _call(monkeypatch, "/v1/chat/completions", CHAT).content == b"".join(CHAT)
+
+
+@pytest.mark.parametrize("chunks, state", [(CHAT, "done"), (CHAT[:2], "cancelled")])
+def test_client_leaving_after_the_last_token_is_not_a_cancellation(monkeypatch, log, chunks, state):
+    record = request_log.Record(_request(), "v1/chat/completions", b'{"model":"spark"}', ALICE)
+    record.respond(200, {"content-type": "text/event-stream"}, SPARK)
+    for chunk in chunks:
+        record.feed(chunk)
+    record.finish("cancelled")
+    assert record.absorb()
+    assert record.row["state"] == state
+
+
+def test_client_leaving_before_the_first_chunk_closes_the_record(monkeypatch, log):
+    _call(monkeypatch, "/v1/chat/completions", CHAT)  # installs the fake upstream
+    _rows(log)
+
+    async def abandon():
+        response = await proxy_app._forward_to_manager(_request(), "v1/chat/completions", b'{"model":"spark"}', ALICE)
+        assert log._open[0].end is None
+        await response.body_iterator.aclose()
+
+    asyncio.run(abandon())
+    gc.collect()
+    assert log._open[0].end[0] == "cancelled"
+
+
+def _request():
+    return Request({"type": "http", "method": "POST", "path": "/", "query_string": b"", "headers": []})

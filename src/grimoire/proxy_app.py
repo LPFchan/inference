@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import urllib.parse
+import weakref
 from pathlib import Path
 
 import anyio
@@ -247,7 +248,11 @@ async def _forward_to_upstream(
                 finally:
                     await upstream.aclose()
 
-    return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)
+    response = StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)
+    if record is not None:
+        # A client that leaves before the first chunk never starts body_iter.
+        weakref.finalize(response, record.finish, "cancelled")
+    return response
 
 
 async def _forward_to_manager(

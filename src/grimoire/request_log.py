@@ -111,6 +111,8 @@ class Record:
                 self._read_event(self.buffer[5:], ended[1])
             self.buffer = b""
             state, row["finished_at"], error = ended
+            if state == "cancelled" and row["finish_reason"]:
+                state = "done"  # many clients hang up as soon as the reply is complete
             row["error"] = row["error"] or error
             if state == "done" and (row["error"] or (row["http_status"] or 200) >= 400):
                 state = "error"
