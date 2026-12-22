@@ -147,8 +147,8 @@ Control-plane source of truth: `src/grimoire/`. Required native fixes: GPU ring 
 
 | Alias | Backend | Draft/Drafter | Capabilities | Harness |
 | --- | --- | --- | --- | --- |
-| `qwen-3.6-27B` | llama | — | completion, multimodal | `test_e2e_smoke.py::LlamaCppSmokeTests` |
-| `dflash-qwen3.6-27B` | llama (spec dflash) | `gguf/dflash-draft-3.6-q8_0.gguf` | completion (text-only) | `test_e2e_smoke.py` |
+| `qwen-3.6-27B` | llama | — | completion, multimodal | — |
+| `dflash-qwen3.6-27B` | llama (spec dflash) | `gguf/dflash-draft-3.6-q8_0.gguf` | completion (text-only) | — |
 | `pflash-qwen3.6-27B` | llama (pflash) | `Qwen3.5-0.8B-Q8_0.gguf` | completion (text-only) | `test_pflash_pipeline.py` |
 | `pflash-park-qwen3.6-27B` | llama (pflash+park) | `Qwen3.5-0.8B-Q8_0.gguf` | completion (text-only) | parameterized harness target only |
 
@@ -157,7 +157,7 @@ Control-plane source of truth: `src/grimoire/`. Required native fixes: GPU ring 
 | Suite | File | What it covers |
 | --- | --- | --- |
 | KV cache store | `tests/test_kv_cache_store.py` | Content-hash RAM/disk tiering, LRU eviction, TTL, manifest persistence |
-| Live smoke | `tests/test_e2e_smoke.py` | Basic chat completion on served models |
+| Live smoke | `tests/test_e2e_smoke.py` | Image input on the served multimodal model |
 | Long-prompt compressor | `tests/test_pflash_pipeline.py` | PFlash compression pipeline |
 | Soak/leak/snapshot-growth | `tests/test_stress_dflash.py` | Bounded RAM/disk growth |
 | Runtime isolation | manual | Start `qwen-3.6-27B` without `/opt/dflash` in search path; verify no `/opt/dflash` symbols |

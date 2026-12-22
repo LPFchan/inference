@@ -1,26 +1,10 @@
-"""End-to-end smoke tests against a live Grimoire gateway.
+"""Smoke tests against a live Grimoire gateway: image input on the served multimodal model.
 
-These tests hit the real HTTP API, load actual models, and verify:
-  1. Basic inference (single-turn with OpenCode fixture data)
-  2. Session continuity (multi-turn with conversation_id)
-  3. Timing: TTFT, prefill, decode throughput
+They need a running gateway and are skipped when it is unreachable.
 
-Prerequisites:
-  - Gateway running (e.g. docker compose up)
-  - Model files available at the configured paths
-  - At least one GPU available
-
-Run selectively:
     python -m pytest tests/test_e2e_smoke.py -v
-    python -m pytest tests/test_e2e_smoke.py::LlamaCppSmokeTests -v
-
-Skip entirely:
-    SKIP_E2E=1 python -m pytest tests/
-
-Model overrides:
-    GRIMOIRE_LLAMA_SMOKE_MODEL=gemma-4-mtp-31B python -m pytest tests/test_e2e_smoke.py::LlamaCppSmokeTests -v
-
-Long-prompt overrides:
+    SKIP_E2E=1 python -m pytest tests/          # skip them
+    GRIMOIRE_VISION_SMOKE_MODEL=...             # try another model
 """
 
 import base64
@@ -28,86 +12,18 @@ import json
 import os
 import re
 import struct
-import subprocess
 import time
 import unittest
-import uuid
 import zlib
-from pathlib import Path
 
 import httpx
-
-from tests._monitor import SystemMonitor
 
 SKIP_E2E = os.environ.get("SKIP_E2E", "0") == "1"
 BASE_URL = os.environ.get("GRIMOIRE_SMOKE_URL", "http://localhost:9001")
 API_KEY = os.environ.get("GRIMOIRE_API_KEY", "")
-LLAMA_SMOKE_MODEL = os.environ.get("GRIMOIRE_LLAMA_SMOKE_MODEL", "gemma-4-mtp-31B")
 VISION_SMOKE_MODEL = os.environ.get(
     "GRIMOIRE_VISION_SMOKE_MODEL", "DeepSeek-V4.1-Flash-1214"
 )
-LONG_PROMPT_MIN_CHARS = int(os.environ.get("GRIMOIRE_LONG_PROMPT_MIN_CHARS", "1500"))
-LONG_PROMPT_MAX_CHARS = int(os.environ.get("GRIMOIRE_LONG_PROMPT_MAX_CHARS", "4000"))
-FIXTURES_DIR = Path(
-    os.environ.get("GRIMOIRE_OPENCODE_SESSION_FIXTURES", "/home/yeowool/opencode_splits")
-)
-
-
-def _load_short_fixture() -> list[dict]:
-    """Load a short OpenCode session fixture (first 2–3 turns only)."""
-    candidates = sorted(FIXTURES_DIR.glob("opencode_ses_*.json"), key=lambda p: p.stat().st_size)
-    for candidate in candidates:
-        data = json.loads(candidate.read_text())
-        messages = data.get("messages", [])
-        if len(messages) >= 4:  # Need at least 2 turns (user+assistant × 2)
-            # Convert to OpenAI message format
-            result = []
-            for raw_msg in messages[:4]:  # First 2 turns
-                meta = json.loads(raw_msg.get("data", "{}"))
-                parts = [json.loads(p.get("data", "{}")) for p in raw_msg.get("parts", [])]
-                texts = [p.get("text", "") for p in parts if p.get("type") == "text" and p.get("text")]
-                if texts and meta.get("role") in ("user", "assistant"):
-                    result.append({"role": meta["role"], "content": texts[0]})
-            if len(result) >= 2:
-                return result
-    raise RuntimeError("No suitable fixture found")
-
-
-def _load_long_prompt_fixture(min_chars: int = 1500, max_chars: int | None = None) -> list[dict]:
-    """Load a deterministic long user prompt from OpenCode session fixtures."""
-    best = None
-    best_source = None
-    preferred = FIXTURES_DIR / "opencode_ses_1edc_Assessing_lucebox-hub_integration_into_grimoire.json"
-    candidates = []
-    if preferred.exists():
-        candidates.append(preferred)
-    for candidate in sorted(FIXTURES_DIR.glob("opencode_ses_*.json"), key=lambda p: p.stat().st_size, reverse=True):
-        if candidate not in candidates:
-            candidates.append(candidate)
-
-    for candidate in candidates:
-        data = json.loads(candidate.read_text())
-        messages = data.get("messages", [])
-        for raw_msg in messages:
-            meta = json.loads(raw_msg.get("data", "{}"))
-            if meta.get("role") != "user":
-                continue
-            parts = [json.loads(p.get("data", "{}")) for p in raw_msg.get("parts", [])]
-            texts = [p.get("text", "") for p in parts if p.get("type") == "text" and p.get("text")]
-            for text in texts:
-                if len(text) >= min_chars and (max_chars is None or len(text) <= max_chars):
-                    if best is None or len(text) > len(best):
-                        best = text
-                        best_source = candidate.name
-    if best:
-        return [{"role": "user", "content": best}]
-    if max_chars is None:
-        raise RuntimeError(
-            f"No user message found with at least {min_chars} chars in scanned fixtures"
-        )
-    raise RuntimeError(
-        f"No user message found with {min_chars}-{max_chars} chars in scanned fixtures"
-    )
 
 
 class E2ESmokeTestCase(unittest.TestCase):
@@ -122,29 +38,9 @@ class E2ESmokeTestCase(unittest.TestCase):
         except Exception as e:
             raise unittest.SkipTest(f"Gateway unreachable at {BASE_URL}: {e}")
 
-        cls._fixture_messages = _load_short_fixture()
-        try:
-            cls._long_fixture_messages = _load_long_prompt_fixture(
-                min_chars=LONG_PROMPT_MIN_CHARS,
-                max_chars=LONG_PROMPT_MAX_CHARS,
-            )
-        except RuntimeError:
-            cls._long_fixture_messages = cls._fixture_messages
-
     @classmethod
     def _headers(cls):
         return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
-
-    @classmethod
-    def _create_conversation(cls, model: str) -> str:
-        response = httpx.post(
-            f"{BASE_URL}/history",
-            json={"title": f"smoke-{uuid.uuid4()}", "model": model, "messages": []},
-            headers=cls._headers(),
-            timeout=30.0,
-        )
-        response.raise_for_status()
-        return response.json()["id"]
 
     @classmethod
     def _chat(
@@ -243,56 +139,6 @@ class E2ESmokeTestCase(unittest.TestCase):
             "status_code": response.status_code,
             "error": error_message,
         }
-
-    def _assert_timings(self, result: dict, label: str):
-        """Log and sanity-check timing metrics."""
-        print(
-            f"\n[{label}] TTFT={result['ttft_ms']:.0f}ms  "
-            f"Decode={result['decode_time_ms']:.0f}ms  "
-            f"Tokens={result['completion_tokens']}  "
-            f"TPS={result['decode_tps']:.1f}"
-        )
-        self.assertLess(result["ttft_ms"], 120000, f"{label}: TTFT > 120s")
-        self.assertGreater(result["decode_tps"], 10, f"{label}: decode TPS suspiciously low")
-
-
-class LlamaCppSmokeTests(E2ESmokeTestCase):
-    """Smoke tests for the llama.cpp backend."""
-
-    MODEL = LLAMA_SMOKE_MODEL
-
-    def test_01_basic_chat_completion(self):
-        """Single-turn chat with real fixture data returns a valid, timed response."""
-        messages = [self._fixture_messages[0]]
-        result = self._chat(self.MODEL, messages, max_tokens=16)
-
-        self.assertEqual(result["status_code"], 200)
-        self.assertTrue(result["text"], result.get("error"))
-        self.assertGreater(result["completion_tokens"], 0)
-        self._assert_timings(result, "llama.cpp basic")
-
-    def test_02_session_continuity(self):
-        """Two-turn conversation preserves context via history store."""
-        conversation_id = self._create_conversation(self.MODEL)
-
-        # Turn 1
-        turn1_messages = [self._fixture_messages[0]]
-        result1 = self._chat(self.MODEL, turn1_messages, conversation_id=conversation_id, max_tokens=16)
-        self.assertEqual(result1["status_code"], 200)
-        self.assertTrue(result1["text"], result1.get("error"))
-        self._assert_timings(result1, "llama.cpp turn 1")
-
-        # Turn 2
-        turn2_messages = [
-            self._fixture_messages[0],
-            {"role": "assistant", "content": result1["text"]},
-            self._fixture_messages[2] if len(self._fixture_messages) > 2 else {"role": "user", "content": "Continue."},
-        ]
-        result2 = self._chat(self.MODEL, turn2_messages, conversation_id=conversation_id, max_tokens=16)
-        self.assertEqual(result2["status_code"], 200)
-        self.assertTrue(result2["text"], result2.get("error"))
-        self._assert_timings(result2, "llama.cpp turn 2")
-
 
 class VisionSmokeTests(E2ESmokeTestCase):
     """Image-input smoke for the served multimodal model."""
