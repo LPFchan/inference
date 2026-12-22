@@ -176,5 +176,80 @@ def test_client_leaving_before_the_first_chunk_closes_the_record(monkeypatch, lo
     assert log._open[0].end[0] == "cancelled"
 
 
+def _log(log, *turns, sub="u-1", path="v1/chat/completions"):
+    """Log one request with these messages; returns its (id, session)."""
+    body = {"model": "spark", "input" if path == "v1/responses" else "messages": list(turns)}
+    record = request_log.Record(_request(), path, json.dumps(body).encode(),
+                                AuthIdentity(sub, "a@b.c", "A", "user", ("chat",)))
+    record.respond(200, {}, SPARK)
+    record.finish("done")
+    log._open.append(record)
+    log.flush(log._connect())
+    return record.row["id"], record.row["session"]
+
+
+def _turn(role, text, **more):
+    return {"role": role, "content": text, **more}
+
+
+def test_a_request_joins_the_session_of_the_one_it_continues(log):
+    hello, reply, more = _turn("user", "PRIVATE"), _turn("assistant", "ok"), _turn("user", "more")
+    first, session = _log(log, _turn("system", "Monday"), hello)
+    assert session == first
+    assert _log(log, _turn("system", "Tuesday"), hello, reply, more)[1] == first
+    assert _log(log, hello, reply, more, reply, more)[1] == first
+    for alone in ([hello], [hello, reply][1:], [_turn("user", "other"), reply, more]):
+        id, session = _log(log, *alone)
+        assert session == id
+    id, session = _log(log, hello, reply, more, sub="u-2")
+    assert session == id
+    assert "PRIVATE" not in json.dumps(log._connect().execute("SELECT * FROM requests").fetchall())
+
+
+def test_parallel_sessions_with_the_same_opening_stay_apart(log):
+    hello, more = _turn("user", "hi"), _turn("user", "more")
+    a, b = _turn("assistant", "A"), _turn("assistant", "B")
+    one = _log(log, hello)[0]
+    assert _log(log, hello, a, more)[1] == one
+    two = _log(log, hello)[0]
+    assert _log(log, hello, b, more)[1] == two
+    assert _log(log, hello, a, more, a, more)[1] == one
+    assert _log(log, hello, b, more, b, more)[1] == two
+
+
+def test_messages_claude_code_rewrites_when_resending_still_match(log):
+    marked = [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]
+    result = {"type": "tool_result", "tool_use_id": "t", "content": "out"}
+    first = _log(log, _turn("user", marked), path="v1/messages")[0]
+    assert _log(log, _turn("user", "hi"), _turn("assistant", "ok"),
+                _turn("user", [{**result, "cache_control": {"type": "ephemeral"}}]), path="v1/messages")[1] == first
+    assert _log(log, _turn("user", "hi"), _turn("assistant", "ok"), _turn("user", [result]),
+                _turn("assistant", "ok"), _turn("user", marked), path="v1/messages")[1] == first
+
+
+def test_a_session_is_found_once_the_earlier_request_is_written(log):
+    hello = _turn("user", "hi")
+    conn = log._connect()
+    first = request_log.Record(_request(), "v1/chat/completions", json.dumps(
+        {"model": "spark", "messages": [hello]}).encode(), ALICE)
+    late = request_log.Record(_request(), "v1/chat/completions", json.dumps(
+        {"model": "spark", "messages": [hello, _turn("assistant", "ok"), hello]}).encode(), ALICE)
+    for record in (late, first, late):
+        record.absorb()
+        log._save(conn, record)
+    assert late.row["session"] == first.row["id"]
+
+
+def test_adds_the_session_columns_to_an_existing_log(log):
+    old = [column for column in request_log.COLUMNS if column not in ("session", "history")]
+    conn = sqlite3.connect(log.path)
+    conn.execute(f"CREATE TABLE requests ({', '.join(old)}, PRIMARY KEY (id))")
+    conn.execute("INSERT INTO requests (id, started_at) VALUES ('old', 1)")
+    conn.commit()
+    conn.close()
+    for _ in range(2):
+        assert log._connect().execute("SELECT id, session, history FROM requests").fetchall() == [("old", None, None)]
+
+
 def _request():
     return Request({"type": "http", "method": "POST", "path": "/", "query_string": b"", "headers": []})
