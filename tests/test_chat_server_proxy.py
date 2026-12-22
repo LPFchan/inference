@@ -390,6 +390,34 @@ def test_proxy_forwards_mcp_session_for_chat_run_start_only_with_cookie(monkeypa
     assert config.INTERNAL_MCP_SESSION_HEADER not in captured[-1]["headers"]
 
 
+@pytest.mark.parametrize(
+    ("url", "headers", "exchange"),
+    [
+        ("https://passage.lost.plus/mcp", {}, True),
+        ("https://passage.lost.plus/mcp", {"Authorization": "Bearer explicit"}, False),
+        ("https://passage.lost.plus/mcp", {"X-API-Key": "explicit"}, False),
+        ("https://passage.lost.plus/", {}, False),
+        ("https://sub.passage.lost.plus/mcp", {}, False),
+        ("https://vault.lost.plus/mcp", {}, False),
+    ],
+)
+def test_passage_discovery_uses_chat_server_session_exchange(monkeypatch, url, headers, exchange):
+    captured = _install_fake_upstream(monkeypatch)
+    monkeypatch.setattr(config, "CHAT_SERVER_URL", "http://chat-server.internal:9002")
+    user = AuthIdentity("user-1", "", "", "user", ("chat", "passage"))
+    monkeypatch.setattr(proxy_app, "authenticate_public", AsyncMock(return_value=user))
+
+    client = TestClient(proxy_app.app, cookies={config.AUTH_COOKIE_NAME: "test-session"})
+    result = client.post("/cors-proxy", params={"url": url}, headers=headers)
+    assert result.status_code == 200
+    forwarded = captured[-1]
+    assert forwarded["url"] == "http://chat-server.internal:9002/cors-proxy"
+    assert "cookie" not in forwarded["headers"]
+    assert forwarded["headers"].get(config.INTERNAL_MCP_SESSION_HEADER) == (
+        "test-session" if exchange else None
+    )
+
+
 def test_skill_md_and_h3_reference_are_public():
     client = TestClient(proxy_app.app)
     resp = client.get("/skill.md")

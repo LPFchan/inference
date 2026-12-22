@@ -53,7 +53,6 @@ CHAT_SERVER_URL = os.environ.get("GRIMOIRE_CHAT_SERVER_URL", "").rstrip("/")
 
 _BLOCKED_FIRST_PARTY_MCP_HOSTS = frozenset({
     "auth.lost.plus",
-    "passage.lost.plus",
     "vault.lost.plus",
     "chat.lost.plus",
 })
