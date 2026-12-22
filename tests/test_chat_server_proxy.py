@@ -606,6 +606,36 @@ def test_inkling2_jinja_opens_text_header_only_when_thinking_off_without_tools()
     assert not no_gen_prompt.endswith("<|message_model|><|content_text|>")
 
 
+def test_inkling2_deferred_names_keep_the_prompt_and_direct_call_history_intact():
+    jinja2 = pytest.importorskip("jinja2")
+    path = Path(__file__).resolve().parents[1] / "etc/spark/inkling2/inkling2.jinja"
+    env = jinja2.Environment()
+    env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False, **kw)
+    template = env.from_string(path.read_text(encoding="utf-8"))
+    visible = [
+        {"type": "function", "function": {"name": "tool_search"}},
+        {"type": "function", "function": {"name": "tool_call"}, "defer_loading": False},
+    ]
+    deferred = [
+        {"type": "function", "function": {"name": name}, "defer_loading": True}
+        for name in ("local_run_shell", "mcp__demo__lookup")
+    ]
+    messages = [
+        {"role": "user", "content": "Print lime"},
+        {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "local_run_shell", "arguments": {"command": "printf lime"}},
+        }]},
+        {"role": "tool", "tool_call_id": "c1", "content": "lime"},
+    ]
+    rendered = template.render(messages=messages, tools=visible + deferred, add_generation_prompt=True)
+    assert rendered == template.render(messages=messages, tools=visible, add_generation_prompt=True)
+    declaration = rendered.split("<|end_message|>", 1)[0]
+    assert '"name":"tool_search"' in declaration and '"name":"tool_call"' in declaration
+    assert "<|message_model|>local_run_shell<|content_invoke_tool_json|>" in rendered
+    assert "<|message_tool|>local_run_shell<|content_text|>lime<|end_message|>" in rendered
+
+
 def test_inkling2_jinja_preserves_key_order_and_puts_tool_call_name_first():
     jinja2 = pytest.importorskip("jinja2")
 

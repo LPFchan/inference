@@ -89,6 +89,10 @@ so the stock model's kernels and outputs are unchanged.
   Thinking comes back as `reasoning_content`. The server reads Inkling's messages by token id
   (`zig/src/server/inkling_reply.zig`, repairing up to 4 missing trailing `}`/`]` on closed tool-call payloads for
   offered tools), and only `<|content_model_end_sampling|>` ends a reply.
+  Chat includes each enabled deferred tool in `tools` with its function name and top-level `defer_loading: true`.
+  TensorFold can then recognize a native call by name. The template omits those entries from `tool_declare`,
+  so the prompt prefix stays stable and `tool_search` supplies the schemas. Chat handles both direct calls
+  and `tool_call` through the current turn's device and MCP routes.
 - Thinking is on at effort high by default (`--reasoning-effort high`). A request sets `reasoning_effort` (`low`,
   `medium`, ...; `none` turns it off) or `chat_template_kwargs: {"enable_thinking": false}`.
 - Images (`VISION`, default 1): PNG, JPEG and WebP `image_url` parts, with **no image-count limit** per session
