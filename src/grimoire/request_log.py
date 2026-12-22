@@ -3,9 +3,11 @@
 The public proxy hands each inference call over as raw bytes and timestamps; one
 background thread per worker parses them and writes ``requests.sqlite3``. A
 failure here never reaches the caller. Credentials and prompts are not stored:
-only counts from the request, and the reply itself for ``KEEP_DAYS`` days.
+only counts and a one-way fingerprint from the request, and the reply itself for
+``KEEP_DAYS`` days.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -35,6 +37,7 @@ COLUMNS = (
     "user_agent", "client_ip", "peer_ip", "app", "stream", "requested_effort", "max_tokens",
     "messages", "tools", "prompt_tokens", "cached_tokens", "output_tokens", "finish_reason",
     "reasoning", "content", "tool_calls", "truncated", "error",
+    "session", "history",
 )
 
 
@@ -52,6 +55,7 @@ class Record:
         self.stored = False
         self.failures = 0
         self.end = None  # (state, time, error), set once
+        self.earlier = []  # fingerprints of the conversation before each of its later messages
         referer = urllib.parse.urlsplit(headers.get("http-referer") or headers.get("referer") or "")
         self.row = dict.fromkeys(COLUMNS)
         self.row.update(
@@ -141,6 +145,7 @@ class Record:
                   or _dict(data.get("output_config")).get("effort") or kwargs.get("reasoning_effort"))
         row["requested_effort"] = str(effort) if effort else None
         turns = data.get("messages", data.get("input"))
+        *self.earlier, row["history"] = _fingerprints(row["sub"], turns) or [None]
         row["messages"] = len(turns) if isinstance(turns, list) else None
         row["tools"] = len(data["tools"]) if isinstance(data.get("tools"), list) else 0
 
@@ -271,6 +276,34 @@ _MESSAGE_EVENTS = {"message_start", "content_block_start", "content_block_delta"
                    "message_delta", "message_stop", "ping"}
 
 
+def _fingerprints(sub, turns):
+    """A hash of the conversation up to and including each message.
+
+    Clients resend the whole conversation, so a request continues the one whose last
+    fingerprint is among its own earlier ones. System messages are left out: they carry
+    the date and the like, and change within a conversation.
+    """
+    if isinstance(turns, str):
+        turns = [{"role": "user", "content": turns}]
+    hashes, last = [], str(sub)
+    for turn in _dicts(turns):
+        if turn.get("role") not in ("system", "developer"):
+            last = hashlib.sha256((last + json.dumps(_plain(turn), sort_keys=True)).encode()).hexdigest()
+            hashes.append(last)
+    return hashes
+
+
+def _plain(value):
+    """Without what Claude Code changes on a resent message: its cache marker, and text as a list or a string."""
+    if isinstance(value, dict):
+        return {key: _plain(item) for key, item in value.items() if key != "cache_control"}
+    if isinstance(value, list):
+        value = [_plain(item) for item in value]
+        if len(value) == 1 and isinstance(value[0], dict) and value[0].keys() == {"type", "text"}:
+            return value[0]["text"]
+    return value
+
+
 def _dict(value):
     return value if isinstance(value, dict) else {}
 
@@ -370,7 +403,17 @@ class RequestLog:
             with self._lock:
                 self._open = [record for record in self._open if record not in closed]
 
+    def _session(self, conn, record):
+        """The session of the longest earlier request this one continues, or a new one."""
+        row, order = record.row, {history: i for i, history in enumerate(record.earlier)}
+        found = conn.execute(f"""SELECT history, started_at, session FROM requests
+            WHERE history IN ({','.join('?' * len(order))}) AND started_at < ?""", [*order, row["started_at"]])
+        return max(((order[history], at, session) for history, at, session in found), default=(row["id"],))[-1]
+
     def _save(self, conn, record):
+        # Asked again until found: another worker may not have written the earlier request yet.
+        if record.row["session"] in (None, record.row["id"]) and record.row["history"]:
+            record.row["session"] = self._session(conn, record)
         marks = ",".join("?" * len(COLUMNS))
         conn.execute(f"INSERT OR REPLACE INTO requests ({','.join(COLUMNS)}) VALUES ({marks})",
                      [record.row[column] for column in COLUMNS])
@@ -387,6 +430,15 @@ class RequestLog:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute(f"CREATE TABLE IF NOT EXISTS requests ({', '.join(COLUMNS)}, PRIMARY KEY (id))")
+        have = {column[1] for column in conn.execute("PRAGMA table_info(requests)")}
+        for column in ("session", "history"):
+            if column not in have:
+                try:
+                    conn.execute(f"ALTER TABLE requests ADD COLUMN {column}")
+                except sqlite3.OperationalError as error:
+                    if "duplicate column" not in str(error):  # another worker added it first
+                        raise
+            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_requests_{column} ON requests({column})")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_requests_started ON requests(started_at)")
         return conn
 
