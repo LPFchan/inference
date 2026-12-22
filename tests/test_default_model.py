@@ -259,6 +259,8 @@ class DefaultModelSlugTests(unittest.TestCase):
             patch.object(entrypoint, "manager", mgr),
             patch.object(models_routes, "registry", reg),
             patch.object(models_routes, "_get_manager", return_value=mgr),
+            # /v1/models probes remotes on every list. Keep this fixture's simulated availability.
+            patch.object(mgr, "refresh_remote_statuses", new_callable=AsyncMock),
             patch.object(registry_routes, "registry", reg),
             patch.object(registry_routes, "_get_manager", return_value=mgr),
             patch.object(llama_proxy, "registry", reg),
