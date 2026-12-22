@@ -48,6 +48,8 @@ INTERNAL_AUTH_SUB_HEADER = "x-grimoire-auth-sub"
 INTERNAL_AUTH_ROLE_HEADER = "x-grimoire-auth-role"
 INTERNAL_MCP_SESSION_HEADER = "x-grimoire-mcp-session"
 INTERNAL_SECRET_HEADER = "x-grimoire-internal-secret"
+# Manager to proxy only: the backend URL that answered. Never sent to clients.
+INTERNAL_BACKEND_HEADER = "x-grimoire-backend"
 INTERNAL_SECRET = os.environ.get("GRIMOIRE_INTERNAL_SECRET", "")
 CHAT_SERVER_URL = os.environ.get("GRIMOIRE_CHAT_SERVER_URL", "").rstrip("/")
 

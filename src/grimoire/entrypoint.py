@@ -70,6 +70,7 @@ from grimoire.model_manager import (
     detect_gpu_count,
 )
 from grimoire.proxy.llama import (
+    _backend_origin,
     _proxy_chat,
     _backend_request_headers,
     _backend_response_headers,
@@ -522,6 +523,7 @@ async def chat_responses(request: Request):
                 await upstream.aclose()
 
     response_headers = _backend_response_headers(upstream.headers)
+    response_headers[config.INTERNAL_BACKEND_HEADER] = _backend_origin(served)
     if resolved_default:
         response_headers["x-grimoire-resolved-model"] = resolved_default
     return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)
@@ -548,7 +550,11 @@ async def proxy_v1(request: Request, path: str):
     if not model_name and not use_default:
         raise HTTPException(status_code=404, detail="No target model resolved for proxy request")
 
+    served = None
+
     async def attempt(active, target_name):
+        nonlocal served
+        served = active
         client = get_proxy_client()
         headers = _backend_request_headers(request.headers)
         headers.update(active.remote_headers(request.headers, user_hash))
@@ -611,6 +617,7 @@ async def proxy_v1(request: Request, path: str):
                 await upstream.aclose()
 
     response_headers = _backend_response_headers(upstream.headers)
+    response_headers[config.INTERNAL_BACKEND_HEADER] = _backend_origin(served)
     if resolved_default:
         response_headers["x-grimoire-resolved-model"] = resolved_default
     return StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)

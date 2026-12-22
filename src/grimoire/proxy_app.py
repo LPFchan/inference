@@ -19,6 +19,7 @@ import logging
 import os
 import re
 import urllib.parse
+import weakref
 from pathlib import Path
 
 import anyio
@@ -32,6 +33,7 @@ from grimoire.proxy.client import init_proxy_client, close_proxy_client, get_pro
 from grimoire.proxy.llama import _backend_request_headers, _backend_response_headers
 from grimoire.proxy.routes_table import RouteTableReader
 from grimoire.registry import registry
+from grimoire.request_log import request_log
 
 logger = logging.getLogger(__name__)
 
@@ -207,7 +209,18 @@ async def _forward_to_upstream(
         params=request.query_params,
         content=body,
     )
-    upstream = await send_while_connected(client, req, request)
+    record = request_log.start(request, path, body, identity)
+    try:
+        upstream = await send_while_connected(client, req, request)
+    except BaseException as exc:
+        if record is not None:
+            left = isinstance(exc, asyncio.CancelledError) or getattr(exc, "status_code", None) == 499
+            record.finish("cancelled" if left else "error", None if left else type(exc).__name__)
+        raise
+    response_headers = _backend_response_headers(upstream.headers)
+    backend = response_headers.pop(config.INTERNAL_BACKEND_HEADER, None)
+    if record is not None:
+        record.respond(upstream.status_code, upstream.headers, backend)
 
     chunks = upstream.aiter_raw()
     if upstream.headers.get("content-type", "").startswith("text/event-stream"):
@@ -217,16 +230,29 @@ async def _forward_to_upstream(
     async def body_iter():
         try:
             async for chunk in chunks:
+                if record is not None:
+                    record.feed(chunk)
                 yield chunk
+            if record is not None:
+                record.finish("done")
+        except httpx.HTTPError as exc:
+            if record is not None:
+                record.finish("error", type(exc).__name__)
+            raise
         finally:
+            if record is not None:
+                record.finish("cancelled")
             with anyio.CancelScope(shield=True):
                 try:
                     await chunks.aclose()
                 finally:
                     await upstream.aclose()
 
-    return StreamingResponse(body_iter(), status_code=upstream.status_code,
-                             headers=_backend_response_headers(upstream.headers))
+    response = StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)
+    if record is not None:
+        # A client that leaves before the first chunk never starts body_iter.
+        weakref.finalize(response, record.finish, "cancelled")
+    return response
 
 
 async def _forward_to_manager(

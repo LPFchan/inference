@@ -39,6 +39,12 @@ def _remote_headers(active, request, caller):
     return builder(request.headers if request is not None else None, caller)
 
 
+def _backend_origin(active):
+    """The backend's URL for the proxy's request log; empty for local models."""
+    cfg = getattr(active, "cfg", None)
+    return str((cfg.get("remote-url") if isinstance(cfg, dict) else None) or "")
+
+
 def _slot_lock(active):
     lock = getattr(active, "_kv_slot_lock", None)
     if lock is None:
@@ -491,7 +497,7 @@ async def _forward_chat(
             if slot_guard is not None:
                 slot_guard.release()
 
-    resp_headers = {"x-request-id": requested_model}
+    resp_headers = {"x-request-id": requested_model, config.INTERNAL_BACKEND_HEADER: _backend_origin(active)}
     content_type = upstream.headers.get("content-type")
     if content_type:
         resp_headers["content-type"] = content_type
