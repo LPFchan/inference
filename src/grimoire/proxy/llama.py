@@ -12,6 +12,7 @@ from fastapi.responses import StreamingResponse
 
 from grimoire import config
 from grimoire.chat_template import apply_chat_template_kwargs
+from grimoire.proxy import anthropic
 from grimoire.proxy.client import get_proxy_client, send_while_connected
 from grimoire.cache import KVCacheStore
 from grimoire.plugins import plugin_manager
@@ -390,7 +391,8 @@ async def _forward_chat(
     payload = plugin_manager.before_request(payload, requested_name, model_cfg)
     backend_model_id = await active.get_backend_model_id()
     payload["model"] = backend_model_id
-    url = _active_backend_url(active, "v1/chat/completions")
+    claude = anthropic.is_anthropic(active_cfg)
+    url = _active_backend_url(active, "v1/messages" if claude else "v1/chat/completions")
     headers = _remote_headers(active, request, user_hash)
     validated_conversation_id = conversation_id if isinstance(conversation_id, str) else None
     if validated_conversation_id:
@@ -440,7 +442,7 @@ async def _forward_chat(
                 "POST",
                 url,
                 headers=headers,
-                json=payload,
+                json=anthropic.to_messages(payload) if claude else payload,
             ),
             request,
         )
@@ -453,6 +455,8 @@ async def _forward_chat(
 
     async def body_iter():
         stream = upstream.aiter_raw()
+        if claude and upstream.status_code == 200:
+            stream = anthropic.from_messages(stream, bool(payload.get("stream")))
         stream = plugin_manager.wrap_response_stream(stream, requested_name, model_cfg)
         # Echo explicit compatibility aliases (or a virtual slug like 'default').
         # Fuzzy matches still use the catalog name.

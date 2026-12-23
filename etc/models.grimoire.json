@@ -1026,10 +1026,11 @@
         "completion",
         "multimodal"
       ],
-      "ctx-size": 200000,
+      "ctx-size": 1000000,
       "cost": {
         "input": 3,
-        "output": 15
+        "output": 15,
+        "cache_read": 0.3
       }
     }
   },
@@ -1067,6 +1068,16 @@
       "vllm-reasoning-efforts": [
         "none",
         "low",
+        "high",
+        "max"
+      ],
+      "vllm-default-effort": "high"
+    },
+    "claude": {
+      "vllm-reasoning-efforts": [
+        "none",
+        "low",
+        "medium",
         "high",
         "max"
       ],
