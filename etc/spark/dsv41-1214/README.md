@@ -27,8 +27,7 @@ Both map `minimal` to `low`, and `medium` and `xhigh` to `high`.
 - [Mia EXL3](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw/tree/d6b31baf100cc5952ca854a1111f7bbf0bf7545f), 41 verified weight shards.
 - [DeepSeek 1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522), shards 47 and 48 plus config and index for the external Engram tables. Each rank reads its own local pack. Packing checked 200,004 rows per rank, and the worker transfer included SHA-256 checks of both files and the manifest.
 - [Keys 1214](https://huggingface.co/drowzeys/keys-DeepSeekv4.1-1214-unleashed-diablo/tree/1a12e48df741b3a8033b467319e720c1f51794f0), gated. The SHA-256 of `wo_b_l10_35_1214.safetensors` is `5aa90a52eda65946585a73ca5838c781277a3ca2f6b0ea944dd06dda29253431`. All 48 weight hashes match between its declared DeepSeek base and the pinned source.
-- [Mia two-Spark base](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/tree/f740dc9de257266fe952ec2173fe01d8b4baa88d), TensorFold `83b5b7f186570f74066f31454b43f499d54a8628` plus patches 0001-0074. The original image is `tensorfold-dsv41:dsv41-mul1-tp2-c2340e605303`.
-- [Mia patches 0075-0078](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/tree/b8e638da979d767adabb9e89083cbf26eeb20e1f/zig/patches-upstream), pinned by [SHA-256](mia-v14.sha256). Keep our launcher, split pool, Keys weights, memory limits and NCCL settings.
+- [Mia v1.5.2](https://github.com/MiaAI-Lab/DeepSeek-V4.1-Flash-1214-2x-DGX-Sparks/tree/f8a3630/zig/patches-upstream), TensorFold `83b5b7f186570f74066f31454b43f499d54a8628` plus patches 0001-0118 (117 files, there is no 0089). The original image is `tensorfold-dsv41:dsv41-mul1-tp2-c2340e605303`. Keep our launcher, split pool, Keys weights and memory floors.
 
 The deployment files live under `~/dsv41-1214/mia` on spark2. The worker
 encoded only the 26 edited attention output matrices in layers 10–35.
@@ -61,7 +60,7 @@ The engine replicates the index keys. Check for `TF_DSV41_KV_SPLIT=1`
 on both ranks and `split KV dedup` in the rank 0 log.
 
 Set `COMM_BACKEND=nccl` and `NCCL_MAX_CTAS=8` in `keys/keys.env`.
-Check for 16 NCCL NET/IB connections per rank on the direct link.
+Check for 8 NCCL NET/IB connections per rank on the direct link.
 The limit reduced the number of 9,416 KiB shared mappings on spark2
 from 128 to 16, freeing about 1 GiB. Set `SERVE_DIP_GIB=2.5` to budget
 for serving after boot. Keep the 4 GiB hard floor, 5 GiB target and
@@ -75,7 +74,7 @@ costs 530 bytes per token per rank, 2.07 GiB on each Spark. The four
 requests together can use at most 1.6M tokens. The remaining pages can
 hold conversation prefixes for later turns.
 
-Both ranks use `tensorfold-dsv41:mia14d-f17a7a3ade11` with the
+Both ranks use `tensorfold-dsv41:mia152-7bb86fcebe1f` with the
 [resident loader](resident/README.md). Changing a compatible image keeps
 the sealed weights on each Spark. The new processes start with empty KV
 state. The first start on a machine still reads the prepared weights.
@@ -90,6 +89,11 @@ Set these variables **on both ranks** in addition to the split settings.
 | `TF_DSV41_PREFILL_DECODE_ROWS` | `512` | Default cap on rows per round when a stream is decoding. |
 | `TF_SSE_PACE` | `1` | Smooth ordinary text bursts with a 35 ms maximum hold per burst. |
 | `TF_DSV41_GRAPHS_MAX` | `24` | Limit the CUDA graph cache. |
+| `TF_DSV41_PROGRAMS_MAX` | `64` | Limit the host program cache. |
+| `TF_DSV41_ARENA` | `pack` | Pack boot buffers into one mapping. The weights stay in their own allocation. |
+| `TF_DSV41_STREAM_LAZY` | `1` | Hold the long-prompt search scratch only while a long prompt loads. |
+| `MALLOC_ARENA_MAX` | `2` | Return boot memory to Linux, with both `MALLOC_*_THRESHOLD_` values at `131072`. |
+| `NCCL_MAX_NCHANNELS` | `4` | Use fewer network buffers, with `NCCL_BUFFSIZE=2097152`. |
 | `TF_DSV41_SESSIONS` | `1` | Enable prefix reuse. |
 | `TF_DSV41_SESSION_SLOTS` | `1` | Allow that cache when multiple slots are live. The service still has four slots. |
 | `TF_DSV41_SESSION_RESIDENT` | `8` | Retain at most eight idle conversations. |
@@ -103,27 +107,39 @@ lost on restart.
 
 ### Verification on the two Sparks
 
-The [staged image transfer](resident/README.md#measurements) kept the
-vision process and 4,202,496-token split pool configuration. Both ranks
-confirmed weight reuse. At peak load the engine estimated 4.77 GiB
-free on spark2 and 6.91 GiB on spark1. The head cleared the 4 GiB
-floor but fell short of the 5 GiB target.
+These checks ran on `mia152-7bb86fcebe1f` on 2026-12-23. The cold
+switch from `mia14d` took 189.6 s from stop to health. Each rank read all
+44 prepared files, with none rebuilt. After boot the engine estimated 6.13 GiB
+free at the worst serving point on spark2 and 7.41 GiB on spark1.
+The same estimates on `mia14d` were 4.77 and 6.91 GiB.
 
-The following checks passed on `mia14d` after the switch.
+A conversation with screenshots in turns 1 and 3 now reuses the
+previous turn. Both builds ran the same script with different random text.
 
-- The two fresh 267,035-token prompts returned exactly `TEAL-7821`
-  and `LIME-3405`. Both reported zero cached tokens and finished in
-  316.58 s together, with 263 and 264 progress events. The two
-  requests overlapped, but large prompt prefills ran one at a time.
-- Two 640-token replies continued streaming during a 16,222-token
-  vision prefill. Both emitted 212 content chunks during that prefill.
-  A fourth request finished in 1.1 s, before the vision answer.
-- Reversing a two-color image and then restoring it reused 5,328 of
-  5,545 tokens on each hit. The answers followed both image changes.
-- Direct and gateway streams returned the expected code with 34, 35
-  and 14 prompt progress events on 32,030, 33,030 and 12,030 tokens.
-  Both model names rejected 400,050 tokens. Streamed tool arguments
-  reassembled correctly on both names.
+| Turn | Prompt tokens | Cached on `mia14d` | Cached on `mia152` | First token before | First token after |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 6.3k | 1,008 | 3,920 | 2.46 s | 1.57 s |
+| 3 | 9.3k | 1,008 | 6,336 | 3.74 s | 2.11 s |
+| 4 | 11.7k | 1,008 | 9,248 | 4.86 s | 1.90 s |
+| 5 | 14.1k | 1,008 | 11,680 | 5.52 s | 1.89 s |
+
+- Both names answered six turns correctly through the gateway, then
+  recalled the colors of both images in order.
+- Parallel tool calls with quotes and tags, the tool round trip,
+  reasoning and prompt progress passed on both names.
+- Two replies kept streaming while a 10,515-token image prompt loaded.
+  The longest gap was 0.47 s. A fourth request finished in 1.0 s.
+- A 400,054-token prompt was rejected. A streamed request gets HTTP 200
+  with a `context_length_exceeded` error event. Others get HTTP 400.
+- A real client's 180,448-token prompt left 180,432 tokens cached for its next turn.
+- Four fresh 33,030 to 35,030-token retrievals returned the exact codes
+  with zero cached tokens, then again from the cache.
+- Two fresh 267,035-token prompts sent together returned `TEAL-7821` and
+  `LIME-3405` in 327.56 s. The same test took 316.58 s on `mia14d`. The
+  lowest available memory on spark2 was 5.8 GiB.
+
+Run latency tests on an idle service. A real request takes one of the four
+slots, and a test that fills the other three makes the next request queue.
 
 ### Earlier FP4 checks
 
@@ -171,41 +187,36 @@ to the Mia TensorFold engine. See [section 2.4.4 of the technical report](https:
   Both prefill and decode consume the values without requantizing them
   to FP8.
 
-### Rebuild the resident image with Mia 0075-0078
+### Rebuild the runtime tree
 
-Start from the 74-patch base above. Set `HERE` to this directory and
-`MIA` to the checkout at `b8e638da979d767adabb9e89083cbf26eeb20e1f`.
-Run from the root of a separate TensorFold tree.
+Set `HERE` to this directory and `MIA` to the Mia checkout at `f8a3630`.
+Run from the root of a clean TensorFold tree at the pinned commit.
 
 ```sh
 set -eu
-patches=$MIA/zig/patches-upstream
-(cd "$patches" && sha256sum -c "$HERE/mia-v14.sha256")
-while read -r _ patch; do
-    git apply "$patches/$patch"
-done < "$HERE/mia-v14.sha256"
-for patch in segments.patch engine.patch resident/resident.patch pieces.patch pace.patch; do
-    git apply "$HERE/$patch"
+for patch in "$MIA"/zig/patches-upstream/*.patch "$HERE"/{segments,engine,resident/resident,pieces}.patch; do
+    git apply "$patch"
 done
 ```
 
-0075 lets the family trim policy own its rows so a second speculative
-probe cannot strand feedback. 0076 reuses text before the first image.
-0077 limits prefill work during decode and keeps vision rows per slot.
-[pieces.patch](pieces.patch) also caps the scheduler's lookup and save
-at the first image. It routes vision through the per-slot path and reports
-only committed prefill progress.
+Mia 0088, 0091 and 0093 handle images in the prefix cache. A turn after a
+screenshot resumes from the end of the previous turn. Before, the engine
+read everything after the first image again. [pieces.patch](pieces.patch)
+only reports committed prefill progress for each piece.
 
-0078 enables TCP_NODELAY and paces streamed bursts.
-[pace.patch](pace.patch) preserves tool-call boundaries and flushes
-the first chunk and any backlog immediately. Without that guard, the
-streaming tests lost tool calls when the pacer split parser input.
+Mia 0081 routes image rows with the model's own image bias. It adds one
+tensor to each of the 40 main layers and changes the key of the prepared
+weights. See [the converter](resident/README.md#prepared-weights-for-mia-v152).
 
-Reuse the verified 530-byte split kernels and AOT assets. For a fresh
-kernel build follow the instructions below and use the patched tree
-above for the resident binaries. Apply each patch once. Follow the
-[resident build steps](resident/README.md#build-a-verified-snapshot)
-for the snapshot, image and additional tests.
+The engine checks the image encoder with a ping message. Keep `tools/vision`
+in the recipe at the same Mia version as the engine. The encoder from
+`f740dc9` rejects that message. The recipe's `start.sh` also passes
+`MALLOC_ARENA_MAX=2`, `MALLOC_MMAP_THRESHOLD_=131072` and
+`MALLOC_TRIM_THRESHOLD_=131072` to the encoder container.
+
+Follow the [resident build steps](resident/README.md#build-a-verified-snapshot)
+for the snapshot, image and additional tests. The older 74-patch and
+78-patch builds are in this directory's Git history.
 
 ### Build the two-rank engine
 
@@ -213,11 +224,11 @@ The engine and compiled kernels must change together. The launch flag
 `KFP8` still selects packed keys. An old kernel would write 132 bytes
 into a 68-byte record. Use a fresh directory for each build.
 
-1. For the ordinary rollback build, apply [segments.patch](segments.patch)
-   then [engine.patch](engine.patch) to the 74-patch base. For the deployed
-   build, use the resident tree described above as is. Copy the pinned
-   fatbins to a **new** directory and point `FATBINS` at that absolute path.
-   Compile from `zig/kernels/cuda/deepseek_v41` in the original recipe image.
+1. Use the runtime tree above. With the recipe's compiler, let Zig compile
+   every kernel by passing `-Dnvcc` and `-Ddsv41-nvcc` instead of the two
+   fatbin options. To reuse compiled kernels, copy them to a **new**
+   directory, point `FATBINS` at that absolute path and recompile the
+   split kernels from `zig/kernels/cuda/deepseek_v41`.
 
    ```sh
    for f in kvsplit attn_cuda; do
@@ -228,11 +239,10 @@ into a 68-byte record. Use a fresh directory for each build.
 
    Use the [Zig command below](#streaming-prompt-progress) with the
    updated fatbins and original mailbox. Keep **both** ARM binaries.
-2. In a separate test tree apply [host-qa.patch](host-qa.patch) after
-   the two runtime patches. It updates Mia's BF16 launch expectations,
-   short-index test settings, environment fixtures and the SM121 kernel
-   registry. It also adds a focused CED replay test target. Run the
-   host suites from the TensorFold root.
+2. In a separate copy of the runtime tree apply [host-qa.patch](host-qa.patch).
+   It adds the CED replay test target, the FP4 page test and kernel record,
+   and adjusts three fixtures for the local settings. Run the host suites
+   from the TensorFold root.
 
    ```sh
    zig build test-dsv41-ced-host test-dsv41-kv \
@@ -319,13 +329,28 @@ SHA-256 values inside the image on each host.
 
 ### Rollout and reloads
 
-Use the [image handoff](resident/README.md#switch-compatible-images)
-on spark2. The `--fast` flag stages both rank containers before stopping
-the old pair. Use it for compatible receivers such as `mia14c` and
-`mia14d`. Omit it to roll back to `tensorfold-dsv41:mia14b-ac2f1faec6ce`
-or `tensorfold-dsv41:bridge-d427db572128`.
-The bridge runs the previous 74-patch binaries with the new owner. It
-uses the same FP4 kernels and prepared weights.
+The prepared weights for `mia14d` and older images, `d746646d…` on
+spark2 and `05a34500…` on spark1, were deleted on 2026-12-23. Without them
+those images refuse to start. Rebuild both directories with the
+[ordinary image](#ordinary-image) first, then check their `pin.py` output
+against `snapshot/rank0` and `snapshot/rank1` in
+`keys/mia-resident.HeLVV2ZP/mia14d/candidate`.
+
+To return to `mia14d` after that, run the following on spark2 while the
+service is idle. It restores the old launcher, image encoder, environment and prepared
+marker, then cold-starts. Use `candidate` to switch forward again. If a
+start fails, the script puts the other version back.
+
+```sh
+cd ~/dsv41-1214/mia/keys/mia-v152
+python3 -B switch.py baseline
+```
+
+The [image handoff](resident/README.md#switch-compatible-images)
+only works between images with the same prepared weights, so it cannot
+switch between `mia14*` and `mia152`. Older `mia14*` and `bridge` images
+require `mia14d` first. The bridge runs the previous 74-patch binaries
+with the new owner. It uses the same FP4 kernels.
 Confirm an actual response from the hosted fallback and drain requests
 before taking the engine down.
 
@@ -366,7 +391,7 @@ seconds to check that the engine stays idle.
 ```sh
 cd ~/dsv41-1214/mia
 inv=$(systemctl --user show dsv41-1214-tensorfold -p InvocationID --value)
-python3 keys/swap-fast.cxcaA5Wz/coordinator4/reload.py "$inv" tensorfold-dsv41:mia14d-f17a7a3ade11 --public --check
+python3 keys/swap-fast.cxcaA5Wz/coordinator4/reload.py "$inv" tensorfold-dsv41:mia152-7bb86fcebe1f --public --check
 ```
 
 ### FP8 rollback
@@ -518,8 +543,12 @@ with `systemctl --user status` on spark2 and inspect both rank logs.
 Confirm the expected model on `/health` and `/v1/models`, then test a
 streamed request on each Grimoire name.
 
-For a full checkpoint rollback, disable and stop `dsv41-1214-tensorfold.service` on spark2,
-then enable and start the [1017 service](../dsv41/README.md)
+For a full checkpoint rollback, first restore the 1017 Engram files on
+spark1. They were deleted on 2026-12-23 to make room for new prepared
+weights. Copy `config.json`, `model.safetensors.index.json` and shards 47
+and 48 (190 GB) from the `1bae0e10…` Hugging Face snapshot on spark2 to
+`~/.cache/dsv41-tensorfold/engram-1bae0e10`. Then disable and stop
+`dsv41-1214-tensorfold.service` on spark2, enable and start the [1017 service](../dsv41/README.md)
 `dsv41-tensorfold.service`. Verify port 8888. To expose the old service
 separately, read the 1214 registry entry and copy its remote settings
 into a new `DeepSeek-V4.1-Flash-1017` entry. Omit `aliases` and `added`,

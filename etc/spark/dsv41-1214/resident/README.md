@@ -79,8 +79,9 @@ Verify both images, model and asset pins on both hosts. Check the
 gateway registry, hosted response and idle state as for an in-place
 reload. Run the commands from the coordinator directory on spark2.
 These examples use the public listener. Set `next` to a verified, already
-installed image other than the running one. The example switches to
-the previous standby-capable receiver.
+installed image with the same prepared weights as the running one. The
+example goes from `mia14d` to `mia14c`. No second image exists yet for the
+v1.5.2 weights.
 
 ```sh
 cd ~/dsv41-1214/mia/keys/swap-fast.cxcaA5Wz/coordinator4
@@ -216,17 +217,12 @@ traffic drain or subsequent prompt evaluation.
 
 ## Build a verified snapshot
 
-Apply the [runtime patches](../README.md#rebuild-the-resident-image-with-mia-0075-0078)
-before building either ARM executable. The bridge build stops at 0074,
-then applies the local progress, FP4 and resident patches. Both builds
-use the same FP4 kernels, AOT manifest and weight loader. The wrapper
-sets the private `TF_DSV41_WEIGHT_BANK` only for its child process.
+Build both ARM executables from the [runtime tree](../README.md#rebuild-the-runtime-tree).
+The wrapper sets the private `TF_DSV41_WEIGHT_BANK` only for its child process.
 
-For host tests, apply [host-qa.patch](../host-qa.patch) and then
-[qa.patch](qa.patch) to a separate copy of the current runtime tree.
-Include the upstream `packaging/grafana/tensorfold-engine.json` from the
-pinned TensorFold commit. The test patches align the fixtures with Mia's
-limits, private prediction control, keepalives and mixed scheduling.
+For host tests, apply [host-qa.patch](../host-qa.patch) to a separate copy
+of the runtime tree. Include the upstream
+`packaging/grafana/tensorfold-engine.json` from the pinned TensorFold commit.
 In addition to the [FP4 host suites](../README.md#build-the-two-rank-engine)
 run the following from the test tree.
 
@@ -242,6 +238,29 @@ Start from trusted prepared directories produced by the ordinary loader
 on these exact Keys weights. Require each rank's log to show 44 files
 read, no misses and no writes. Use the rank key in that log. Never
 generate a new pin just to work around a mismatch.
+
+### Prepared weights for Mia v1.5.2
+
+Mia 0081 adds `moe.bias_vl` to 40 layers, so the engine looks for a new
+prepared directory. [add_image_bias.py](add_image_bias.py) writes it from
+the previous verified directory while the engine keeps serving. It checks
+the SHA-256 of every copied tensor and reads the new one from the model.
+Each rank needs 98 GiB free. The four files without the tensor are hard links.
+
+| Rank | Previous key | New key |
+| --- | --- | --- |
+| 0 | `d746646d…` | `0c1da6e41415dea7f46fb3f728b00cd9f900c97c1626ef112ceac687c3421eb5` |
+| 1 | `05a34500…` | `0398d6446e9a57436f54695e04e539607f889d83429640ac7bb934cae4e7771d` |
+
+```sh
+python3 -IB add_image_bias.py "$PREPARED/$OLD_KEY/rank$r" "$PREPARED/$NEW_KEY/rank$r" "$MODEL_DIR"
+```
+
+The keys depend on the engine source and the model. Recompute them if
+either changes. The first start on these weights is a cold load, because
+the running image holds the previous layout.
+
+### Pin and build
 
 1. Copy [pin.py](pin.py) to both hosts. Use a **new** image build
    directory on spark2 with this [Dockerfile](Dockerfile), [bank.py](bank.py),
@@ -276,11 +295,11 @@ generate a new pin just to work around a mismatch.
 
    ```text
    55a4b018a86152d4e600fad8af8917114b60cd1d8eb3a0685fe13fb4a87c7b72  snapshot/pack
-   986735213455c14ceeda7abd4272b817a04fc91b7b13f905576bec2c60afba83  snapshot/rank0
-   0bed60813d51d9d3eb44f8b22b5a3e1732c4d34bb55fa0b4cb30980d6f82c419  snapshot/rank1
-   c2b6835d5b9581febcbff15273b4f8fd10f8beec2010513307a7022da59b35ab  snapshot/abi
-   b6d00e2b1fc6f3708401c8a79680b25ee9782fe4867db02de598efd5b563f472  tensorfold-dsv41
-   ea9c060201e70b59bc0a332407a8161ba020050cc0877088878a2cc56dc053b0  tf-dsv41
+   1a0b8a4f4183388ccffc9f81fbccb64e44338b86833face3368f824819f4f1e4  snapshot/rank0
+   31213eec2e7a1e93de36bd15dcbaf182d81d6e6022828ed24df4de218bdd112f  snapshot/rank1
+   47698f072ecba5bd6a501b82d33e8304f4a134a033b372725bb237ad9f3c9c58  snapshot/abi
+   4f8a64dca8b0b2c63f1a4bd313ef5557497e0a5d183393f4145d5c1702b5caf6  tensorfold-dsv41
+   88042e1066ebb8769ae3a335b543a348fa13fe11455d0df5bdcb99daae3d729e  tf-dsv41
    ```
 
 4. Build from the verified local base. Choose a new tag for every
@@ -291,7 +310,7 @@ generate a new pin just to work around a mismatch.
    file_sha() { sha256sum "$1" | cut -d' ' -f1; }
    id=$(sha256sum Dockerfile tensorfold-dsv41 tf-dsv41 bank.py pin.py handoff.py \
        snapshot/{pack,rank0,rank1,abi} | sha256sum | cut -c1-12)
-   image="tensorfold-dsv41:mia14d-$id"
+   image="tensorfold-dsv41:mia152-$id"
    snapshot=$(cd snapshot && sha256sum pack rank0 rank1 | sha256sum | cut -d' ' -f1)
    docker buildx build --network none --provenance=false --load \
      --build-arg SOURCE_DATE_EPOCH=0 --build-arg IDENT="$id" \

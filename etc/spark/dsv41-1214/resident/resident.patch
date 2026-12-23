@@ -1,6 +1,8 @@
+diff --git a/zig/src/families/deepseek_v41/cuda_model.zig b/zig/src/families/deepseek_v41/cuda_model.zig
+index d01a7f09..69ab40eb 100644
 --- a/zig/src/families/deepseek_v41/cuda_model.zig
 +++ b/zig/src/families/deepseek_v41/cuda_model.zig
-@@ -246,7 +246,16 @@
+@@ -256,7 +256,16 @@ pub const Model = struct {
          const blocks = if (o.drafts) try std.mem.concat(a, u32, &.{ backbone, dspark_emit.blocks(&m.cfg, &ds) }) else backbone;
          const float_linear = try @import("serve_knobs.zig").floatLinear(&@import("serve_knobs.zig").env);
          m.pl = try cuda_stage.buildPlan(gpa, &m.cfg, &m.pack, m.tcfg.rank, world, blocks, o, float_linear);
@@ -18,13 +20,13 @@
          const engram_wkv_shard = world > 1 and try @import("sys").environment.read(bool, "TF_DSV41_ENGRAM_WKV_SHARD", true);
          m.weights = .{
              .gpa = gpa,
-@@ -256,8 +265,20 @@
+@@ -266,8 +275,20 @@ pub const Model = struct {
          }; // no weights check reads the digests here (load.zig)
          if (engram_wkv_shard and m.tcfg.rank == 0) std.log.info("engram wkv: output-column sharded across {d} ranks (TF_DSV41_ENGRAM_WKV_SHARD=1)", .{world});
          // TF_DSV41_PREPARED (prepared.zig): each layer's host images read back instead of rebuilt from the pack
--        var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts));
+-        var cache = if (cuda_stage.isStaged(o)) null else try prepared.Cache.fromEnv(gpa, io, &m.pack, try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias));
 +        var cache: ?prepared.Cache = if (cuda_stage.isStaged(o) or warm) null else slot: {
-+            const key = try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts);
++            const key = try prepared.keyFor(&m.cfg, m.tcfg.rank, world, blocks, o.drafts, vision.bias);
 +            if (shared != null) break :slot try prepared.Cache.pinned(gpa, io, key);
 +            break :slot try prepared.Cache.fromEnv(gpa, io, &m.pack, key);
 +        };
@@ -40,7 +42,7 @@
          var t_build: i96 = 0;
          var t_upload: i96 = 0;
          const t_load = std.Io.Clock.awake.now(io).toNanoseconds();
-@@ -272,8 +293,8 @@
+@@ -282,8 +303,8 @@ pub const Model = struct {
              const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
              var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
              defer schema.deinit();
@@ -51,7 +53,7 @@
                  reading = try @import("cuda_load_prefetch.zig").begin(gpa, io, &m.pack, &m.cfg, l.index, readers);
                  try b.layer(l, m.cfg.o_groups, m.tcfg.rank, world);
                  _ = try reading.check();
-@@ -285,7 +306,7 @@
+@@ -295,7 +316,7 @@ pub const Model = struct {
                  var next_buf: [16]u8 = undefined;
                  c.willNeed(if (i + 1 < m.pl.layers.len) std.fmt.bufPrint(&next_buf, "L{d}", .{i + 1}) catch "" else "top");
              }
@@ -60,7 +62,7 @@
              t_build += t1 - t0;
              t_upload += std.Io.Clock.awake.now(io).toNanoseconds() - t1;
          }
-@@ -295,27 +316,29 @@
+@@ -305,27 +326,29 @@ pub const Model = struct {
              const t0 = std.Io.Clock.awake.now(io).toNanoseconds();
              var schema: named.Builder = .{ .gpa = gpa, .io = io, .pack = &m.pack, .metadata_only = true };
              defer schema.deinit();
@@ -95,7 +97,7 @@
          tr.step("weights", cuda.usage(false));
          m.aot = try cuda.aot.Set.load(gpa, io, &m.driver, m.ctx.device, try std.fs.path.join(a, &.{ assets, asset_names.aot }));
          try @import("aot_trace.zig").attach(gpa, io, &m.aot, @import("aot_trace.zig").pathFromEnv());
-@@ -394,13 +417,17 @@
+@@ -404,13 +427,17 @@ pub const Model = struct {
          try m.runner.bind(&bp);
          tr.step("buffer plan", cuda.usage(false));
          const src: forms.Source = .{ .d = &m.driver, .weights = &m.weights, .plan = &m.pl };
@@ -114,9 +116,11 @@
          tr.step("forms", cuda.usage(false));
          // TF_DSV41_L2PF: the prefetch tables from the bound weights and forms (the expert tables above), every rank
          m.l2pf = try l2pf_mod.install(gpa, &m.f, &m.weights);
+diff --git a/zig/src/families/deepseek_v41/cuda_weights.zig b/zig/src/families/deepseek_v41/cuda_weights.zig
+index 6dc8e7a0..342e1c46 100644
 --- a/zig/src/families/deepseek_v41/cuda_weights.zig
 +++ b/zig/src/families/deepseek_v41/cuda_weights.zig
-@@ -27,6 +27,29 @@
+@@ -27,6 +27,29 @@ pub const Weights = struct {
      poisoned: bool = false,
      engram_shard_rank: u32 = 0,
      engram_shard_world: u32 = 1,
@@ -146,7 +150,7 @@
      fn finish(w: *Weights) !void {
          if (w.dirty) try w.driver.?.synchronize();
          w.dirty = false;
-@@ -37,6 +60,7 @@
+@@ -37,6 +60,7 @@ pub const Weights = struct {
          try w.finish();
          for (w.bufs.items) |*buf| buf.free();
          w.bufs.deinit(w.gpa);
@@ -154,7 +158,7 @@
          var keys = w.map.keyIterator();
          while (keys.next()) |key| w.gpa.free(key.*);
          w.map.deinit(w.gpa);
-@@ -61,7 +85,7 @@
+@@ -61,7 +85,7 @@ pub const Weights = struct {
              defer w.gpa.free(lengths);
              for (b.out.items, names, lengths) |n, *name, *len| {
                  name.* = n.name;
@@ -163,7 +167,7 @@
              }
              const pairs = try stacks.pairs(w.gpa, names, lengths);
              defer w.gpa.free(pairs);
-@@ -85,25 +109,27 @@
+@@ -85,25 +109,27 @@ pub const Weights = struct {
          byte_len: usize,
          rows: usize,
      };
@@ -197,7 +201,7 @@
          }
          const held = try std.math.add(usize, w.bytes, total);
          try w.map.ensureUnusedCapacity(w.gpa, @intCast(items.len));
-@@ -118,27 +144,31 @@
+@@ -118,27 +144,31 @@ pub const Weights = struct {
              keys[i] = try w.gpa.dupe(u8, n.name);
              made += 1;
          }
@@ -235,6 +239,8 @@
                  const src = if (sl) |s| n.bytes[s.byte_lo .. s.byte_lo + s.byte_len] else n.bytes;
                  const chunk = std.mem.alignBackward(usize, @import("host_stage.zig").upload_chunk, 4);
                  var from: usize = 0;
+diff --git a/zig/src/families/deepseek_v41/prepared.zig b/zig/src/families/deepseek_v41/prepared.zig
+index d60616ad..5346ffb7 100644
 --- a/zig/src/families/deepseek_v41/prepared.zig
 +++ b/zig/src/families/deepseek_v41/prepared.zig
 @@ -1,5 +1,6 @@
@@ -244,7 +250,7 @@
  const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
  const named = @import("named.zig");
  const pack_mod = @import("pack.zig");
-@@ -55,6 +56,17 @@
+@@ -57,6 +58,17 @@ pub const Cache = struct {
      /// The pack's content identity the key holds, for the other owners that need it (``packDigest`` reads every byte)
      pack_digest: [32]u8,
      stats: Stats = .{},
@@ -259,18 +265,18 @@
 +        c.catalog = try sealed.Catalog.open(io, key.rank, c.root);
 +        return c;
 +    }
-
+ 
      /// The cache TF_DSV41_PREPARED names, or null when unset.
      pub fn fromEnv(gpa: Allocator, io: Io, p: *const pack_mod.Pack, key: Key) !?Cache {
-@@ -86,6 +98,7 @@
+@@ -90,6 +102,7 @@ pub const Cache = struct {
      }
-
+ 
      pub fn deinit(c: *Cache) void {
 +        if (c.catalog) |*cat| cat.lib.close();
          c.gpa.free(c.root);
      }
-
-@@ -110,13 +123,17 @@
+ 
+@@ -114,13 +127,17 @@ pub const Cache = struct {
      pub fn get(c: *Cache, b: *named.Builder, tag: []const u8, expected: []const named.Named) !bool {
          var pbuf: [std.fs.max_path_bytes]u8 = undefined;
          const t0 = Io.Clock.awake.now(c.io).toNanoseconds();
@@ -290,9 +296,9 @@
              if (!quiet) std.log.warn("dsv41 prepared: {s} unusable ({t}); building it from the pack", .{ pbuf[0 .. c.root.len + tag.len + 5], e });
              c.stats.misses += 1;
              return false;
-@@ -226,11 +243,12 @@
+@@ -230,11 +247,12 @@ fn writeOut(gpa: Allocator, io: Io, file: Io.File, b: *const named.Builder) !voi
  }
-
+ 
  /// Reads every tensor of a file into `b` (each into its own buffer); returns payload bytes. On error `b` gets nothing.
 -fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bool, expected: []const named.Named) !u64 {
 +fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bool, expected: []const named.Named, pin: ?*sealed.Layer) !u64 {
@@ -304,7 +310,7 @@
      const count = std.mem.readInt(u32, fixed[12..16], .little);
      const total = try file.length(io);
      if (count != expected.len or count > 1_000_000 or total < 16 or count > (total - 16) / (@sizeOf(Entry) + 1)) return error.BadEntry;
-@@ -278,17 +296,24 @@
+@@ -282,17 +300,24 @@ fn readInto(gpa: Allocator, io: Io, file: Io.File, b: *named.Builder, verify: bo
          }
          const data = try gpa.alignedAlloc(u8, .@"16", e.len);
          errdefer gpa.free(data);
@@ -334,6 +340,9 @@
      try b.out.appendSlice(b.gpa, got.items);
      got.deinit(gpa);
      return bytes;
+diff --git a/zig/src/families/deepseek_v41/sealed_images.zig b/zig/src/families/deepseek_v41/sealed_images.zig
+new file mode 100644
+index 00000000..ff9c2a41
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/sealed_images.zig
 @@ -0,0 +1,142 @@
@@ -479,6 +488,9 @@
 +    try t.expectError(error.PreparedPayloadMismatch, l.fill(f.handle));
 +    try t.expectError(error.InvalidTag, cat.header("L43"));
 +}
+diff --git a/zig/src/families/deepseek_v41/weight_bank.zig b/zig/src/families/deepseek_v41/weight_bank.zig
+new file mode 100644
+index 00000000..2cc3b132
 --- /dev/null
 +++ b/zig/src/families/deepseek_v41/weight_bank.zig
 @@ -0,0 +1,160 @@
@@ -642,9 +654,11 @@
 +    try t.expectEqual(@as([32]u8, @splat(171)), (try Request.parse("reuse:5:abababababababababababababababababababababababababababababababab")).?.expected.?);
 +    for ([_][]const u8{ "publish:1", "reuse:5", "reuse:4:aa", "publish:3:0", "bad:3" }) |s| try t.expectError(error.InvalidBank, Request.parse(s));
 +}
+diff --git a/zig/src/platform/environment_deepseek.zig b/zig/src/platform/environment_deepseek.zig
+index 39d8151f..2a8be65c 100644
 --- a/zig/src/platform/environment_deepseek.zig
 +++ b/zig/src/platform/environment_deepseek.zig
-@@ -10,6 +10,7 @@
+@@ -18,6 +18,7 @@ fn Rules(comptime Rule: type) type {
              .{ .name = "TF_DSV41_GRAMMAR_TOKENIZER", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
              .{ .name = "TF_DSV41_ACCEPT_LOG", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
              .{ .name = "TF_DSV41_PHASES_OUT", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
@@ -652,9 +666,11 @@
              .{ .name = "TF_DSV41_PREPARED", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
              .{ .name = "TF_DSV41_PROFILE", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
              .{ .name = "TF_DSV41_TRACE_TOKENS", .scope = .dsv41, .kind = .path, .forms = "a path without control characters" },
+diff --git a/zig/src/platform/environment_deepseek_test.zig b/zig/src/platform/environment_deepseek_test.zig
+index 1ef88401..09df7cba 100644
 --- a/zig/src/platform/environment_deepseek_test.zig
 +++ b/zig/src/platform/environment_deepseek_test.zig
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,7 @@ test "DeepSeek runtime: every new declaration has a valid value and a named star
          .{ "TF_DSV41_GRAMMAR_TOKENIZER", "relative/path with space" },
          .{ "TF_DSV41_ACCEPT_LOG", "relative/path with space" },
          .{ "TF_DSV41_PHASES_OUT", "relative/path with space" },
