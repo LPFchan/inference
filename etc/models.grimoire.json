@@ -1012,6 +1012,25 @@
       "ctx-size": 262144,
       "startup-timeout": 2,
       "added": "2026-12-18T22:25:00+00:00"
+    },
+    "Claude-Sonnet-4.6": {
+      "backend": "vllm-remote",
+      "family": "claude",
+      "remote-url": "https://api.anthropic.com",
+      "remote-api-key-env": "CLAUDE_PLATFORM_API_KEY",
+      "backend-model-id": "claude-sonnet-4-6",
+      "accounts": [
+        "1"
+      ],
+      "capabilities": [
+        "completion",
+        "multimodal"
+      ],
+      "ctx-size": 200000,
+      "cost": {
+        "input": 3,
+        "output": 15
+      }
     }
   },
   "fixed": {

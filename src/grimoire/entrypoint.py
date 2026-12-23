@@ -29,7 +29,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from grimoire import config
 from grimoire.chat_template import apply_chat_template_kwargs
-from grimoire.auth import account_hash, identity_hash, is_admin, require_api, require_admin
+from grimoire.auth import account_hash, identity_hash, is_admin, may_use, require_api, require_admin
 from grimoire.config import (
     LLAMA_SERVER_BIN,
     DEFAULT_CTX_SIZE,
@@ -295,6 +295,8 @@ async def _with_fallback(model_name, request, attempt, replica=None, *, evict=No
     ``ModelManager.pick_replica``); the fallback still belongs to ``model_name``.
     """
     cfg = registry.get(model_name) or {}
+    if not may_use(request, cfg):
+        raise HTTPException(status_code=404, detail=f"Model '{model_name}' was not found in the registry.")
     fallback = cfg.get("fallback")
     should_evict = is_admin(request) if evict is None else bool(evict)
     if not fallback or not fallback_hold_active(model_name):
