@@ -45,6 +45,7 @@ services:
       - GRIMOIRE_INTERNAL_SECRET=${GRIMOIRE_INTERNAL_SECRET:-}
       # Key for hosted remotes (registry `remote-api-key-env`).
       - OPENCODE_GO_API_KEY=${OPENCODE_GO_API_KEY:-}
+      - CLAUDE_PLATFORM_API_KEY=${CLAUDE_PLATFORM_API_KEY:-}
       - TURBO_AUTO_ASYMMETRIC=0
       - STRUCTURED_COT=0
       - STRUCTURED_TOOL=0

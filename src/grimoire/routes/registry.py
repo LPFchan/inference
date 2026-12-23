@@ -156,6 +156,11 @@ def _validate_model_config(data: dict, gpu_count=None) -> None:
     if extra_args is not None:
         if not isinstance(extra_args, list) or not all(isinstance(a, str) for a in extra_args):
             raise HTTPException(status_code=400, detail="'extra-args' must be an array of strings")
+    accounts = data.get("accounts")
+    if accounts is not None and not (
+        isinstance(accounts, list) and accounts and all(isinstance(sub, str) and sub for sub in accounts)
+    ):
+        raise HTTPException(status_code=400, detail="'accounts' must be a non-empty array of account ids")
     replica_peers = data.get("replica_peers")
     if replica_peers is not None:
         if not isinstance(replica_peers, list) or not all(isinstance(a, str) for a in replica_peers):

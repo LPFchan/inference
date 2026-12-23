@@ -582,6 +582,12 @@ class ModelRegistry:
         if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0):
             return False, f"'vram-budget-mib' for '{model_name}' must be a positive integer, got {budget!r}"
 
+        accounts = cfg.get("accounts")
+        if accounts is not None and not (
+            isinstance(accounts, list) and accounts and all(isinstance(sub, str) and sub for sub in accounts)
+        ):
+            return False, f"'accounts' for '{model_name}' must be a non-empty array of auth.lost.plus account ids"
+
         api_only = cfg.get("api-only")
         if api_only is not None and not isinstance(api_only, bool):
             return False, f"'api-only' for '{model_name}' must be a boolean"

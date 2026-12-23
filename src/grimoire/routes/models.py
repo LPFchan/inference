@@ -9,7 +9,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from grimoire.auth import is_admin, require_api, require_admin
+from grimoire.auth import is_admin, may_use, require_api, require_admin
 from grimoire.config import (
     DEFAULT_CTX_SIZE,
     DEFAULT_GENERATION_PARAMS,
@@ -214,7 +214,7 @@ async def get_v1_models(request: Request, refresh_remote: bool = False):
     # Chat pickers group by live remote availability, so probe the backends
     # instead of trusting cached status.
     await manager.refresh_remote_statuses()
-    data = registry.list_metadata()
+    data = [item for item in registry.list_metadata() if may_use(request, registry.get(item["id"]))]
     headers = getattr(request, "headers", None) or {}
     legacy_chat_app = str(headers.get("user-agent") or "").startswith("LostPlusChat/0.1")
     for item in data:
@@ -261,7 +261,8 @@ async def get_models(request: Request):
         "models": registry.list_all(),
         "metadata": registry.list_metadata(),
         "fixed": registry.list_fixed(),
-        "active": manager.list_active(),
+        # chat-server picks background models from this list for every account.
+        "active": [name for name in manager.list_active() if not (registry.get(name) or {}).get("accounts")],
         "gpu_count": manager.gpu_count
     }
 

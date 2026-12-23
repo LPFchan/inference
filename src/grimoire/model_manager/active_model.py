@@ -131,6 +131,9 @@ class ActiveModel:
             # Bodies are relayed raw without Content-Encoding, so ask for them uncompressed.
             "accept-encoding": "identity",
         }
+        if self.cfg["remote-url"].startswith("https://api.anthropic.com"):
+            # The Claude API refuses every route but chat/completions without it.
+            headers["anthropic-version"] = client_headers.get("anthropic-version") or "2023-06-01"
         session_header = self.cfg.get("remote-session-header")
         if session_header:
             # Keep the caller's own session id; otherwise one id per caller.

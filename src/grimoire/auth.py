@@ -146,6 +146,12 @@ def require_api(request):
     return sub, account_hash(sub)
 
 
+def may_use(request, model_cfg) -> bool:
+    """Whether the caller is one of the model's `accounts`; a model without the list serves everyone."""
+    accounts = (model_cfg or {}).get("accounts")
+    return accounts is None or request.headers.get(config.INTERNAL_AUTH_SUB_HEADER, "") in accounts
+
+
 def is_admin(request) -> bool:
     """Whether the loopback proxy asserted the common-auth administrator role."""
     return request.headers.get(config.INTERNAL_AUTH_ROLE_HEADER, "") == "administrator"
