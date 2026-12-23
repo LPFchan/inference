@@ -25,8 +25,8 @@ None.
 
 ## Watchlist
 
-The previous prepared weights take about 98 GiB on each Spark. They are only
-needed to roll back to `mia14d`.
+The operator approved deleting the previous prepared weights, about 98 GiB
+on each Spark. A rollback to `mia14d` must rebuild them first.
 
 ## Decisions Made Autonomously
 

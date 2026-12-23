@@ -134,6 +134,9 @@ previous turn. Both builds ran the same script with different random text.
 - A real client's 180,448-token prompt left 180,432 tokens cached for its next turn.
 - Four fresh 33,030 to 35,030-token retrievals returned the exact codes
   with zero cached tokens, then again from the cache.
+- Two fresh 267,035-token prompts sent together returned `TEAL-7821` and
+  `LIME-3405` in 327.56 s. The same test took 316.58 s on `mia14d`. The
+  lowest available memory on spark2 was 5.8 GiB.
 
 Run latency tests on an idle service. A real request takes one of the four
 slots, and a test that fills the other three makes the next request queue.
@@ -326,8 +329,15 @@ SHA-256 values inside the image on each host.
 
 ### Rollout and reloads
 
-To return to `mia14d`, run the following on spark2 while the service is
-idle. It restores the old launcher, image encoder, environment and prepared
+The prepared weights for `mia14d` and older images, `d746646d…` on
+spark2 and `05a34500…` on spark1, were deleted on 2026-12-23. Without them
+those images refuse to start. Rebuild both directories with the
+[ordinary image](#ordinary-image) first, then check their `pin.py` output
+against `snapshot/rank0` and `snapshot/rank1` in
+`keys/mia-resident.HeLVV2ZP/mia14d/candidate`.
+
+To return to `mia14d` after that, run the following on spark2 while the
+service is idle. It restores the old launcher, image encoder, environment and prepared
 marker, then cold-starts. Use `candidate` to switch forward again. If a
 start fails, the script puts the other version back.
 
@@ -336,8 +346,7 @@ cd ~/dsv41-1214/mia/keys/mia-v152
 python3 -B switch.py baseline
 ```
 
-Keep the prepared directories `d746646d…` on spark2 and `05a34500…` on spark1
-for this rollback. The [image handoff](resident/README.md#switch-compatible-images)
+The [image handoff](resident/README.md#switch-compatible-images)
 only works between images with the same prepared weights, so it cannot
 switch between `mia14*` and `mia152`. Older `mia14*` and `bridge` images
 require `mia14d` first. The bridge runs the previous 74-patch binaries
