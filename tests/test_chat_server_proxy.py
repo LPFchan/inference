@@ -399,9 +399,13 @@ def test_proxy_forwards_mcp_session_for_chat_run_start_only_with_cookie(monkeypa
         ("https://passage.lost.plus/", {}, False),
         ("https://sub.passage.lost.plus/mcp", {}, False),
         ("https://vault.lost.plus/mcp", {}, False),
+        ("https://mcp.exa.ai/mcp", {}, True),
+        ("https://mcp.exa.ai/mcp", {"X-API-Key": "explicit"}, False),
+        ("http://mcp.exa.ai/mcp", {}, False),
+        ("https://mcp.exa.ai.example.com/mcp", {}, False),
     ],
 )
-def test_passage_discovery_uses_chat_server_session_exchange(monkeypatch, url, headers, exchange):
+def test_cors_proxy_forwards_session_only_where_chat_server_needs_it(monkeypatch, url, headers, exchange):
     captured = _install_fake_upstream(monkeypatch)
     monkeypatch.setattr(config, "CHAT_SERVER_URL", "http://chat-server.internal:9002")
     user = AuthIdentity("user-1", "", "", "user", ("chat", "passage"))

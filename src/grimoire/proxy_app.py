@@ -191,7 +191,7 @@ async def _forward_to_upstream(
             and "authorization" not in request.headers
             and "x-api-key" not in request.headers
             and target_url
-            and config.is_first_party_mcp_target(urllib.parse.urlparse(target_url))
+            and config.needs_mcp_session(urllib.parse.urlparse(target_url))
         ):
             headers[config.INTERNAL_MCP_SESSION_HEADER] = session
     elif request.method == "POST" and _CHAT_RUN_START_PATH_RE.match(path):
