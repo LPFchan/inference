@@ -75,6 +75,12 @@ def is_first_party_mcp_target(parsed_url) -> bool:
     return path == "/mcp" or path.startswith("/mcp/")
 
 
+def needs_mcp_session(parsed_url) -> bool:
+    """Whether chat-server needs lp_auth for this target: to mint a token, or to read the account's Exa key."""
+    is_exa = parsed_url.scheme == "https" and parsed_url.hostname == "mcp.exa.ai"
+    return is_exa or is_first_party_mcp_target(parsed_url)
+
+
 # Tuning
 DEFAULT_STARTUP_TIMEOUT = _env_int("GRIMOIRE_STARTUP_TIMEOUT", 600)
 DEFAULT_REMOTE_STOP_TIMEOUT = _env_int("GRIMOIRE_REMOTE_STOP_TIMEOUT", 65)
