@@ -89,8 +89,8 @@ def idle():
         raise RuntimeError("Use a private head listening on 127.0.0.1:8891")
     with build_opener(ProxyHandler({})).open(API + "/health", timeout=5) as resp:
         h = json.load(resp)
-    if h["status"] != "ok" or h["warming"] or h["model"] != MODEL or h["max_batch_size"] != 4:
-        raise RuntimeError("Expected a ready DeepSeek 1214 head with four slots")
+    if h["status"] != "ok" or h["warming"] or h["model"] != MODEL or h["max_batch_size"] != 6:
+        raise RuntimeError("Expected a ready DeepSeek 1214 head with six slots")
     if h["live"]["connections"] or h["live"]["waiting"] or load() != (0, 0):
         raise RuntimeError("Serving traffic, defer this test")
 

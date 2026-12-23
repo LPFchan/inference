@@ -54,7 +54,7 @@ Set `REQUEST_CONTEXT=400000` in `keys/keys.env` and pass it to
 `tensorfold-dsv41 serve --context` on rank 0. This caps the rendered prompt
 and reply together at 400,000 tokens. Set `ctx-size` to 400000 on the
 1214 registry entry. Keep `TF_DSV41_CONTEXT=524288` on both ranks to match the
-prepared RoPE tables and compiled kernels. The four slots share the KV pool.
+prepared RoPE tables and compiled kernels. The six slots share the KV pool.
 Set `KV_SPLIT=1` to distribute compressed KV pages across the Sparks.
 The engine replicates the index keys. Check for `TF_DSV41_KV_SPLIT=1`
 on both ranks and `split KV dedup` in the rank 0 log.
@@ -70,8 +70,8 @@ available memory during long prompts.
 ### 4,202,496 shared tokens
 
 Use `POOL_TOKENS=4202496` with FP4 main KV and the MXFP4 index. The pool
-costs 530 bytes per token per rank, 2.07 GiB on each Spark. The four
-requests together can use at most 1.6M tokens. The remaining pages can
+costs 530 bytes per token per rank, 2.07 GiB on each Spark. The six
+requests together can use at most 2.4M tokens. The remaining pages can
 hold conversation prefixes for later turns.
 
 Both ranks use `tensorfold-dsv41:mia152-7bb86fcebe1f` with the
@@ -95,9 +95,9 @@ Set these variables **on both ranks** in addition to the split settings.
 | `MALLOC_ARENA_MAX` | `2` | Return boot memory to Linux, with both `MALLOC_*_THRESHOLD_` values at `131072`. |
 | `NCCL_MAX_NCHANNELS` | `4` | Use fewer network buffers, with `NCCL_BUFFSIZE=2097152`. |
 | `TF_DSV41_SESSIONS` | `1` | Enable prefix reuse. |
-| `TF_DSV41_SESSION_SLOTS` | `1` | Allow that cache when multiple slots are live. The service still has four slots. |
-| `TF_DSV41_SESSION_RESIDENT` | `8` | Retain at most eight idle conversations. |
-| `TF_DSV41_SESSION_RAM_MIB` | `256` | Limit snapshot state separately from the pool pages. |
+| `TF_DSV41_SESSION_SLOTS` | `1` | Allow that cache when multiple slots are live. The service has six slots. |
+| `TF_DSV41_SESSION_RESIDENT` | `1000000` | No practical limit on idle conversations. The image default is 8. |
+| `TF_DSV41_SESSION_RAM_MIB` | `1024` | Limit snapshot state separately from the pool pages. |
 
 Use the image entrypoint to unset `TF_DSV41_SESSION_DISK` before the
 engine starts. This overrides the recipe's default `/sessions` path.
@@ -105,7 +105,46 @@ Use the same dedicated runtime and session mounts across compatible images.
 Existing disk sessions stay intact. Snapshots can be evicted and are
 lost on restart.
 
+### Slots and idle conversations
+
+`keys/keys.env` sets `PARALLEL=6`, `SESSION_RESIDENT=1000000` and
+`SESSION_RAM_MIB=1024`. The recipe's `scripts/config.sh` passes the second
+one as `TF_DSV41_SESSION_RESIDENT`. Changing `PARALLEL` also changes
+`parallel=` in the prepared marker. The compiled kernels are the same for
+4, 6, 8 and 12 slots.
+
+A slot holds a reply in progress. Idle conversations stay in the pool until
+it or the snapshot budget fills, then the least recently used go first. In a
+test with 645-token prompts, the 43 newest of 130 conversations stayed
+cached. For long conversations the pool is the limit, about 22 at 190,000
+tokens each. All 24 conversations in a rotation of three rounds stayed cached.
+With the budget full, two 100,028-token prompts left at least 7.5 GiB
+available on both Sparks.
+
+Speed with every slot busy, measured on 2026-12-23 in tokens per second.
+Cached chats had 18,000-token prompts.
+
+| Slots | Essays, combined | Essays, each | Code, combined | Cached chats, combined |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 109 | 28 | 122 | 100 |
+| 6 | 116 | 21 | 130 | 108 |
+| 8 | 127 | 17 | 146 | 125 |
+| 12 | 137 | 13 | 157 | not cached |
+
+One to four replies ran at about the same speed on every setup. The
+12-slot run lost its cache because the idle limit was still eight.
+
+To return to four slots, stop the service, copy `env.before`,
+`prepared.before` and `config.before` from `keys/slots6` over `keys/keys.env`,
+`~/.local/state/dsv41-1214-keys/prepared` and `recipe/scripts/config.sh`,
+then start it. Do this before `switch.py baseline`, which expects those files.
+
+For private tests add `HOST=127.0.0.1` to `keys/keys.env` before the start.
+Grimoire then uses the hosted fallback.
+
 ### Verification on the two Sparks
+
+These checks ran with four slots and an idle limit of eight.
 
 These checks ran on `mia152-7bb86fcebe1f` on 2026-12-23. The cold
 switch from `mia14d` took 189.6 s from stop to health. Each rank read all
@@ -465,7 +504,7 @@ The cold runs check four independent 33–35k controls, two simultaneous
 All use temperature zero, thinking off and a 2,048-token reply budget.
 Check exact code-only answers, normal stops, prompt progress, usage
 and the peak number of active streams. Prefill can serialize even
-when all four slots are occupied. Use `--budget 30` only to reproduce
+when every slot is occupied. Use `--budget 30` only to reproduce
 the original FP8 control.
 
 For rapid repeats on the **same build**, `--reuse` submits the same two
@@ -485,8 +524,8 @@ tokens each, a length stop and an exact total of 400,000 per request.
 For a longer check, run `python3 check_retrieval.py --turnover` next.
 It adds six distinct 397,952-token prompts in groups of two and four,
 then checks each new answer from its cached prefix. The twelve fresh
-prompts span 4,513,590 input tokens in sequence. Only eight idle
-conversations can stay resident. On the resident build all six new
+prompts span 4,513,590 input tokens in sequence. The pool fits ten
+of these prompts at once. On the resident build all six new
 retrievals passed, then all six replays matched with 397,936 cached
 tokens each. Allow about 30 minutes for this step.
 
