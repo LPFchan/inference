@@ -1,22 +1,9 @@
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index c3ba3dc9..fa660640 100644
 --- a/zig/src/core/lane_rounds.zig
 +++ b/zig/src/core/lane_rounds.zig
-@@ -34,5 +34,5 @@
-     pub const Verdict = union(enum) { admit, wait: Wait, skip: Wait, refuse };
-     pub const Piece = struct { key: usize, start: u64, end: u64, save: bool, run: bool = true };
--    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64 };
-+    pub const Ask = struct { key: usize, prompt: []const u32, max_tokens: u32, submitted_s: f64, first_image: ?usize = null };
-
-     pub const VTable = struct {
-@@ -81,5 +81,7 @@
-             const job = h.queued.items[i];
-             var why: []const u8 = "";
--            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted) }, &why);
-+            var first_image: ?usize = null;
-+            for (job.request.images) |im| first_image = @min(first_image orelse job.request.prompt.len, @as(usize, im.at));
-+            const v = rd.vtable.admit(rd.ctx, .{ .key = @intFromPtr(job), .prompt = job.request.prompt, .max_tokens = job.request.max_tokens, .submitted_s = seconds(job.submitted), .first_image = first_image }, &why);
-             switch (v) {
-                 .admit => {
-@@ -157,5 +159,6 @@
+@@ -157,7 +157,8 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+                 jobs[n] = job;
                  n += 1;
              }
 -            if (n > 0) h.core.pieces(list[0..n]) catch |e| {
@@ -24,7 +11,9 @@
 +            h.core.pieces(list[0..n]) catch |e| {
                  ends.failed(h, e);
                  for (jobs[0..n], 0..) |job, i| {
-@@ -165,5 +168,7 @@
+                     const seen = for (jobs[0..i]) |previous| {
+@@ -165,7 +166,9 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+                     } else false;
                      if (!seen) dropPiece(h, job, h.words(e));
                  }
 +                continue;
@@ -32,7 +21,9 @@
 +            for (jobs[0..n], list[0..n]) |job, piece| reportPiece(job, piece.end);
          }
      } else for (h.pieces.items) |piece| {
-@@ -175,5 +180,7 @@
+         if (!piece.run) continue;
+@@ -175,7 +178,9 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         h.core.piece(&job.stream, piece.start, piece.end, piece.save) catch |e| {
              ends.failed(h, e);
              dropPiece(h, job, h.words(e));
 +            continue;
@@ -40,11 +31,11 @@
 +        reportPiece(job, piece.end);
      }
      const t1 = std.Io.Clock.awake.now(h.io).toNanoseconds();
-@@ -208,4 +215,15 @@
-     rd.vtable.after(rd.ctx, seconds(t1 - t0), seconds(t2 - t1));
+     // Config.join_tail: a joined prompt's last token decodes in this round's window; else its own runs after
+@@ -210,6 +215,17 @@ fn round(h: *LaneHost, rd: Rounds) bool {
      return did;
-+}
-+
+ }
+ 
 +// A round may run several jobs. Report only the rows each successful call committed.
 +// LaneHost.prefilled sends the final count after the last token has been processed.
 +fn reportPiece(job: *Job, end: u64) void {
@@ -54,56 +45,8 @@
 +    if (end <= @max(job.progress_rows, s.cached) or end >= total) return;
 +    job.progress_rows = @intCast(end);
 +    LaneHost.emit(job, .{ .progress = .{ .done = job.progress_rows, .total = total, .cached = s.cached } });
- }
-
---- a/zig/src/families/deepseek_v41/sched_host.zig
-+++ b/zig/src/families/deepseek_v41/sched_host.zig
-@@ -99,4 +99,9 @@
-         switch (v) {
-             .admit => |a| {
-+                // Save the text prefix on the same grid used by whole-prompt admission.
-+                if (h.p.s.sessions) if (ask.first_image) |end| {
-+                    const seq = h.p.seq(ask.key).?;
-+                    seq.save_at = kv.sess.savePoint(@min(end + 1, ask.prompt.len), seq.cached);
-+                };
-                 h.admits.put(h.gpa, ask.key, a) catch {
-                     h.p.ended(ask.key);
-@@ -149,5 +154,9 @@
-         std.debug.assert(key == h.cur.key);
-         const ss = h.gt.sessions.?;
--        const x = try ss.find(h.cur.prompt);
-+        // find() only returns strict prefixes. Leave one row so an aligned
-+        // prefix ending exactly at the first image can be used in full.
-+        const ids = h.cur.prompt;
-+        const n = if (h.cur.first_image) |end| @min(end + 1, ids.len) else ids.len;
-+        const x = try ss.find(ids[0..n]);
-         return .{ .hit = if (x) |y| .{ .id = y.id, .pos = y.pos, .ram = y.ram } else null, .miss = ss.store.last };
-     }
---- a/zig/src/families/deepseek_v41/target.zig
-+++ b/zig/src/families/deepseek_v41/target.zig
-@@ -327,5 +327,7 @@
-         pf.state(t.f).taps_rows = 0;
-         const ss = t.sessions orelse return .{};
--        if (imgs.len > 0) {
-+        // The scheduler already priced the full prompt and found a text-only hit.
-+        // A second lookup here could disagree with the planned slice or skip spills.
-+        if (imgs.len > 0 and planned == null) {
-             if (text_end < ced.session_min) return .{};
-             const probe = ids[0..text_end];
-@@ -336,4 +338,5 @@
-         }
-         if (planned) |a| {
-+            if (a.hit) |hit| if (hit.pos > text_end) return error.NotAChain;
-             const r = try ss.resumePlanned(ids, a.need, a.hit, a.spills, a.miss);
-             if (r.damaged) try @import("request_admission.zig").afterMiss(ss, ids, max_new orelse 0);
-@@ -408,5 +411,9 @@
-     fn pieces(p: *anyopaque, list: []const iface.Target.Piece) anyerror!void {
-         const t = self_(p);
--        if (list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
-+        // MultiSeg uses the raw text ids. Image rows require piece() on their own slot.
-+        const text_only = for (list) |q| {
-+            if (q.slot < t.slot_vision.len and t.slot_vision[q.slot] != null) break false;
-+        } else true;
-+        if (text_only and list.len > 1 and list.len <= 16 and pf.state(t.f).mode == .replay and t.f.pf_switch != null) {
-             var segs: [16]pf.MultiSeg = undefined;
-             for (list, segs[0..list.len]) |q, *seg| {
++}
++
+ /// Flushes newly emitted tokens (and finished streams) to their sinks; skips any job in `skip` so
+ /// pointers held in `h.finals` stay live until `runFinals` consumes them.
+ fn deliverReady(h: *LaneHost, skip: []const usize) void {

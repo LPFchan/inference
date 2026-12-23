@@ -1,13 +1,18 @@
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index e297e6e8..caefe6fb 100644
 --- a/zig/src/core/lane_host.zig
 +++ b/zig/src/core/lane_host.zig
-@@ -83,4 +83,6 @@
+@@ -82,6 +82,8 @@ pub const LaneHost = struct {
+     disk: rows_host.Disk = .{}, // the Mac app's questions about kept states, and the disk writer's quiet
      unread_limits: @import("lane_host_backlog.zig").Limits = .{}, // how far a streamed reply's reader may fall behind
      scores: scoring.Queue = .{}, // decisions' label scores waiting for the engine thread (lane_host_score.zig)
 +    // Borrowed only during a synchronous, whole-prompt pass on the engine thread.
 +    progress_job: ?*Job = null,
      on_thread: ?ThreadInit = null, // runs first on the engine thread: binds a per-thread backend such as CUDA
      rounds: ?Rounds = null, // opt-in family round planner: prompt pieces, decode rows in one pass; null: whole prompts
-@@ -460,5 +462,8 @@
+     pieces: std.ArrayList(Rounds.Piece) = .empty,
+@@ -459,7 +461,10 @@ pub const LaneHost = struct {
+             return true;
          }
          load.calling(h, job);
 -        h.core.addStreamCommitted(&job.stream, .{ .ptr = job, .call = firstCommitted }) catch |e| return h.failedPass(job, e);
@@ -17,9 +22,13 @@
 +        pass catch |e| return h.failedPass(job, e);
          if (job.refusesHandover()) return h.drop(job, Job.refused_reason);
          h.prefilled(job, began);
+         if (r.promptOnly()) return @import("lane_prompt_only.zig").complete(h, job, null);
+diff --git a/zig/src/families/deepseek_v41/forward.zig b/zig/src/families/deepseek_v41/forward.zig
+index bfbd0bf8..7da19135 100644
 --- a/zig/src/families/deepseek_v41/forward.zig
 +++ b/zig/src/families/deepseek_v41/forward.zig
-@@ -118,4 +118,9 @@
+@@ -117,6 +117,11 @@ pub const Forward = struct {
+     pick_done: ?cuda.Event = null, // the pick's copy-back event the host waits on
      /// the prefill's state (forward_prefill.State, forward_prefill.st), made at engine open
      prefill_state: ?*anyopaque = null,
 +    segment_progress: ?struct {
@@ -29,33 +38,35 @@
 +    } = null,
      /// rows of "w.logits" the last prefill left (its last segment's, or its tail's): greedy takes out[0..last_rows]
      last_rows: u32 = 0,
---- a/zig/src/families/deepseek_v41/target.zig
-+++ b/zig/src/families/deepseek_v41/target.zig
-@@ -201,4 +201,5 @@
-         } else 0;
-         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
-+        if (t.f.segment_progress) |*sink| sink.cached = @intCast(at);
-         const rest = eff_ids[at..];
-         if (t.own_prefill and t.prompt_tail == .verify) {
+     /// rank 0 inside a prefill: its windows and keeps are the followers' own (they got the whole prompt), not sent
+diff --git a/zig/src/families/deepseek_v41/forward_prefill_finish.zig b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
+index da705107..0dbf7389 100644
 --- a/zig/src/families/deepseek_v41/forward_prefill_finish.zig
 +++ b/zig/src/families/deepseek_v41/forward_prefill_finish.zig
-@@ -253,4 +253,5 @@
+@@ -252,6 +252,7 @@ pub fn commitRoles(f: *Forward, n: u32, row0: usize, comptime pre: []const u8, a
+     f.slot.pos = p.start + adv;
      f.slot.pending = null;
      if (f.sess) |x| try x.commit(x.ptr, f.ids[0..adv]);
 +    if (f.segment_progress) |sink| sink.report(sink.ctx, f.slot.pos, sink.cached);
  }
-
+ 
+ /// Engram's tail after committing `ids`: (tail + ids)[-keep:].
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index 5307accb..df5c65a5 100644
 --- a/zig/src/families/deepseek_v41/serve_engine.zig
 +++ b/zig/src/families/deepseek_v41/serve_engine.zig
-@@ -190,4 +190,5 @@
+@@ -191,6 +191,7 @@ pub const Served = struct {
+         }
          // the lanes run on LaneHost's thread: the model's CUDA context must be current there
          s.host.on_thread = .{ .ctx = m, .run = bindContext };
 +        m.f.segment_progress = .{ .ctx = &s.host, .report = segmentProgress };
          // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
          s.host.memory = .{ .read = readMemory };
-@@ -333,4 +334,14 @@
+         s.host.health = .{ .ctx = m, .read = @import("model_health.zig").serving };
+@@ -334,6 +335,16 @@ pub const Served = struct {
+         return if (id == 0) 1 else id;
      }
-
+ 
 +    // Report committed rows only. LaneHost.prefilled emits the final count after the tail succeeds.
 +    fn segmentProgress(ctx: *anyopaque, position: u64, cached: u32) void {
 +        const host: *api.LaneHost = @ptrCast(@alignCast(ctx));
@@ -68,3 +79,16 @@
 +
      fn syncStream(ctx: *anyopaque) anyerror!void {
          const m: *model.Model = @ptrCast(@alignCast(ctx));
+         try m.stream.synchronize();
+diff --git a/zig/src/families/deepseek_v41/target.zig b/zig/src/families/deepseek_v41/target.zig
+index ac9df026..bc04e097 100644
+--- a/zig/src/families/deepseek_v41/target.zig
++++ b/zig/src/families/deepseek_v41/target.zig
+@@ -297,6 +297,7 @@ pub const GpuTarget = struct {
+             break :blk @intCast(if (text_fallback) @min(r.at, text_end) else r.at);
+         } else 0;
+         if (slot < t.last_resumed.len) t.last_resumed[slot] = at;
++        if (t.f.segment_progress) |*sink| sink.cached = @intCast(at);
+         const rest = eff_ids[at..];
+         if (t.own_prefill and t.prompt_tail == .verify) {
+             // the rows before the last token prefill; the last token is the pending row of the first verify window
