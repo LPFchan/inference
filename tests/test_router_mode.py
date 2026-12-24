@@ -130,12 +130,18 @@ class RouterModeContractTests(unittest.TestCase):
             "fallback": {"remote-url": "https://opencode.ai/zen/go"},
         }
         real_get = entrypoint.registry.get
+        user_auth = {
+            config.INTERNAL_AUTH_SUB_HEADER: "other-user",
+            config.INTERNAL_AUTH_ROLE_HEADER: "user",
+        }
         with patch.object(entrypoint.registry, "list_metadata", return_value=[{"id": name}]), \
              patch.object(entrypoint.registry, "get", side_effect=lambda n: cfg if n == name else real_get(n)):
-            response = self.client.get("/v1/models", headers=self.auth)
-        entry = response.json()["data"][0]
-        self.assertEqual(entry["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
-        self.assertTrue(entry["api_only"])
+            admin_entry = self.client.get("/v1/models", headers=self.auth).json()["data"][0]
+            user_entry = self.client.get("/v1/models", headers=user_auth).json()["data"][0]
+        self.assertEqual(admin_entry["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
+        self.assertFalse(admin_entry["api_only"])
+        self.assertEqual(user_entry["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
+        self.assertTrue(user_entry["api_only"])
 
     def test_status_and_switch_preserve_primary_gpu_and_add_full_placement(self):
         registry_aliases = entrypoint.registry.list_all()

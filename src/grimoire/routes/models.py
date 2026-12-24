@@ -221,12 +221,15 @@ async def get_v1_models(request: Request, refresh_remote: bool = False):
         name = item["id"]
         cfg = registry.get(name) or {}
         primary_status = manager.get_status(name)
-        # A model with a fallback is api-only only while requests fall back to
-        # it: its own backend is unloaded, or routing is inside the fallback
-        # hold. Chat pickers hide that window and show the model again once
-        # its own backend serves requests.
-        is_api_only = bool(cfg.get("api-only", False)) or bool(cfg.get("fallback")) and (
-            primary_status == MODEL_STATUS_UNLOADED or entrypoint.fallback_hold_active(name)
+        # A model with a fallback is api-only for non-admin callers while
+        # requests fall back to it: its own backend is unloaded, or routing is
+        # inside the fallback hold. Admin callers keep seeing it in Chat
+        # pickers so the operator can still use the fallback subscription when
+        # local Sparks are down; static api-only still hides it for everyone.
+        is_api_only = bool(cfg.get("api-only", False)) or (
+            not is_admin(request)
+            and bool(cfg.get("fallback"))
+            and (primary_status == MODEL_STATUS_UNLOADED or entrypoint.fallback_hold_active(name))
         )
         item["api_only"] = is_api_only
         item["active"] = manager.get_active(name) is not None
