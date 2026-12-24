@@ -1011,7 +1011,8 @@
     "intangerine-gemma4-12b-v6": {
       "file": "gguf/intangerine-gemma4-12b-v6-Q8_0.gguf",
       "capabilities": [
-        "completion"
+        "completion",
+        "multimodal"
       ],
       "ctx-size": 131072,
       "predict": 16384,
@@ -1031,7 +1032,8 @@
       "accounts": [
         "1"
       ],
-      "added": "2026-12-24T08:35:05.115268+00:00"
+      "added": "2026-12-24T08:35:05.115268+00:00",
+      "mmproj": "gguf/gemma4-12b-mmproj-BF16.gguf"
     }
   },
   "fixed": {
