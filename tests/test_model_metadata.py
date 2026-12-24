@@ -122,6 +122,7 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
 
         from fastapi import HTTPException
 
+        from grimoire import config as grimoire_config
         from grimoire.config import MODEL_STATUS_LOADED, MODEL_STATUS_UNLOADED
         from grimoire.routes import models as models_route
         from grimoire.routes.registry import _validate_model_config
@@ -190,6 +191,11 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
 
         api_req = type("Req", (), {"headers": {"user-agent": "curl/8.0"}})()
         chat_app_req = type("Req", (), {"headers": {"user-agent": "LostPlusChat/0.1"}})()
+        admin_req = type(
+            "Req",
+            (),
+            {"headers": {"user-agent": "curl/8.0", grimoire_config.INTERNAL_AUTH_ROLE_HEADER: "administrator"}},
+        )()
 
         from grimoire import entrypoint
 
@@ -201,6 +207,7 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
         ):
             api_resp = asyncio.run(models_route.get_v1_models(api_req))
             chat_resp = asyncio.run(models_route.get_v1_models(chat_app_req))
+            admin_resp = asyncio.run(models_route.get_v1_models(admin_req))
 
         api_by_id = {item["id"]: item for item in api_resp["data"]}
         self.assertFalse(api_by_id["public-model"]["api_only"])
@@ -230,6 +237,13 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
         self.assertTrue(chat_by_id["fallback-hold"]["api_only"])
         self.assertFalse(chat_by_id["fallback-hold"]["active"])
         self.assertEqual(chat_by_id["fallback-hold"]["status"]["value"], MODEL_STATUS_UNLOADED)
+
+        admin_by_id = {item["id"]: item for item in admin_resp["data"]}
+        self.assertTrue(admin_by_id["hidden-model"]["api_only"])
+        self.assertFalse(admin_by_id["fallback-down"]["api_only"])
+        self.assertEqual(admin_by_id["fallback-down"]["status"]["value"], MODEL_STATUS_LOADED)
+        self.assertFalse(admin_by_id["fallback-hold"]["api_only"])
+        self.assertEqual(admin_by_id["fallback-hold"]["status"]["value"], MODEL_STATUS_LOADED)
 
     def test_mistral_5_flash_advertises_native_efforts(self):
         path = Path(__file__).resolve().parents[1] / "etc/models.grimoire.json"

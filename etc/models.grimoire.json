@@ -1034,24 +1034,6 @@
       ],
       "added": "2026-12-24T08:35:05.115268+00:00",
       "mmproj": "gguf/gemma4-12b-mmproj-BF16.gguf"
-    },
-    "DeepSeek-V4.1-Flash-OpenCode": {
-      "backend": "vllm-remote",
-      "family": "deepseek-v4.1",
-      "remote-url": "https://opencode.ai/zen/go",
-      "remote-api-key-env": "OPENCODE_GO_API_KEY",
-      "remote-session-header": "x-opencode-session",
-      "backend-model-id": "deepseek-v4.1-flash",
-      "accounts": [
-        "1"
-      ],
-      "capabilities": [
-        "completion",
-        "multimodal"
-      ],
-      "ctx-size": 400000,
-      "startup-timeout": 2,
-      "added": "2026-12-24T09:54:30.802299+00:00"
     }
   },
   "fixed": {
