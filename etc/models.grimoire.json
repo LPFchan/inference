@@ -975,31 +975,6 @@
       "family": "qwen4",
       "added": "2026-12-04T04:26:48.491600+00:00"
     },
-    "intangerine-gemma4-12b-v3": {
-      "file": "gguf/intangerine-gemma4-12b-v3-Q8_0.gguf",
-      "capabilities": [
-        "completion"
-      ],
-      "ctx-size": 65536,
-      "predict": 16384,
-      "parallel": 8,
-      "n-gpu-layers": 999,
-      "cache-type-k": "turbo4",
-      "cache-type-v": "turbo4",
-      "cost": {
-        "input": 0.14,
-        "output": 0.4,
-        "cache_read": 0.04
-      },
-      "family": "gemma4",
-      "extra-args": [
-        "--kv-unified"
-      ],
-      "added": "2026-12-10T18:47:36.511832+00:00",
-      "chat-template-kwargs": {
-        "enable_thinking": false
-      }
-    },
     "Mistral-5-Flash-Preview": {
       "backend": "vllm-remote",
       "family": "mistral",
@@ -1032,6 +1007,31 @@
         "output": 15,
         "cache_read": 0.3
       }
+    },
+    "intangerine-gemma4-12b-v6": {
+      "file": "gguf/intangerine-gemma4-12b-v6-Q8_0.gguf",
+      "capabilities": [
+        "completion"
+      ],
+      "ctx-size": 131072,
+      "predict": 16384,
+      "parallel": 8,
+      "n-gpu-layers": 999,
+      "cache-type-k": "turbo4",
+      "cache-type-v": "turbo4",
+      "cost": {
+        "input": 0.14,
+        "output": 0.4,
+        "cache_read": 0.04
+      },
+      "family": "gemma4",
+      "extra-args": [
+        "--kv-unified"
+      ],
+      "accounts": [
+        "1"
+      ],
+      "added": "2026-12-24T08:35:05.115268+00:00"
     }
   },
   "fixed": {
