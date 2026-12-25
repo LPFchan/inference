@@ -381,17 +381,22 @@ async def chat_completions(request: Request):
                 if is_cache_warm and (registry.get(target) or {}).get("backend") == BACKEND_VLLM_REMOTE:
                     return JSONResponse(status_code=200, content={"status": "skipped", "reason": "remote_backend"})
                 replica = manager.pick_replica(target, conversation_id, user_hash)
-                active = await manager.start_replica(target, replica, evict=False)
-                return await _proxy_chat(
-                    requested_model,
-                    payload,
-                    active,
-                    user_hash=user_hash,
-                    conversation_id=conversation_id,
-                    record_usage=not is_cache_warm,
-                    request=request,
-                    resolved_model=target,
-                    response_model=DEFAULT_MODEL_SLUG,
+                return await _with_fallback(
+                    target,
+                    request,
+                    lambda active: _proxy_chat(
+                        requested_model,
+                        payload,
+                        active,
+                        user_hash=user_hash,
+                        conversation_id=conversation_id,
+                        record_usage=not is_cache_warm,
+                        request=request,
+                        resolved_model=target,
+                        response_model=DEFAULT_MODEL_SLUG,
+                    ),
+                    replica=replica,
+                    evict=False,
                 )
 
             resolved_target, response = await _run_default_route(_attempt_default)
@@ -495,8 +500,13 @@ async def chat_responses(request: Request):
         if use_default:
             async def _attempt_default(target):
                 replica = manager.pick_replica(target, caller_key=caller_hash)
-                active = await manager.start_replica(target, replica, evict=False)
-                return await attempt(active, target)
+                return await _with_fallback(
+                    target,
+                    request,
+                    lambda active: attempt(active, target),
+                    replica=replica,
+                    evict=False,
+                )
 
             resolved_default, upstream = await _run_default_route(_attempt_default)
         else:
@@ -592,8 +602,12 @@ async def proxy_v1(request: Request, path: str):
     try:
         if use_default:
             async def _attempt_default(target):
-                active = await manager.start_replica(target, evict=False)
-                return await attempt(active, target)
+                return await _with_fallback(
+                    target,
+                    request,
+                    lambda active: attempt(active, target),
+                    evict=False,
+                )
 
             resolved_default, upstream = await _run_default_route(_attempt_default)
         else:

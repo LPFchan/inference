@@ -349,8 +349,9 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
         """Return the online completion model to serve requests for 'default'.
 
         Prefers the registry's configured default target when it is currently
-        online; otherwise selects automatically among online completion models
-        (preferring non-api-only models, then most recently started).
+        online (or has a configured fallback backend); otherwise selects
+        automatically among online completion models (preferring non-api-only
+        models, then most recently started).
         """
         pkg = _pkg()
         reg = pkg.registry
@@ -374,8 +375,6 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
         candidates = _eligible({config.MODEL_STATUS_LOADED})
         if not candidates and include_loading:
             candidates = _eligible({config.MODEL_STATUS_LOADING})
-        if not candidates:
-            return None
 
         get_default = getattr(reg, "get_default_target", None)
         preferred = get_default() if callable(get_default) else None
@@ -384,6 +383,13 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
             for name, _, _ in candidates:
                 if name == preferred:
                     return name
+            if preferred not in excluded:
+                preferred_cfg = reg.get(preferred)
+                if is_completion_model(preferred_cfg) and preferred_cfg.get("fallback"):
+                    return preferred
+
+        if not candidates:
+            return None
 
         def _sort_key(item):
             name, active, cfg = item

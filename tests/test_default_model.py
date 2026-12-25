@@ -86,9 +86,9 @@ class DefaultModelSlugTests(unittest.TestCase):
             active.started = started
         return active
 
-    def test_seed_configures_mistral_as_initial_default_target(self):
+    def test_seed_configures_deepseek_as_default_target(self):
         seed = json.loads((ROOT / "etc" / "models.grimoire.json").read_text())
-        self.assertEqual(seed.get("default"), "Mistral-5-Flash-Preview")
+        self.assertEqual(seed.get("default"), "DeepSeek-V4.1-Flash-1214")
 
     def test_registry_default_target_crud_and_reserved_name(self):
         reg = self._make_registry(
@@ -507,6 +507,184 @@ class DefaultModelSlugTests(unittest.TestCase):
             self.assertFalse(default_offline["active"])
             self.assertEqual(default_offline["status"]["value"], config.MODEL_STATUS_UNLOADED)
             self.assertIsNone(default_offline["resolved_model"])
+
+    def test_preferred_default_with_fallback_resolves_and_routes_while_primary_offline(self):
+        reg = self._make_registry(
+            {
+                "DeepSeek-V4.1-Flash-1214": {
+                    "backend": "vllm-remote",
+                    "family": "deepseek-v4.1",
+                    "remote-url": "http://spark2.invalid:8891",
+                    "backend-model-id": "DeepSeek-V4.1-Flash-1214",
+                    "capabilities": ["completion", "multimodal"],
+                    "ctx-size": 400000,
+                    "startup-timeout": 2,
+                    "fallback": {
+                        "remote-url": "https://opencode.invalid/zen/go",
+                        "remote-api-key-env": "OPENCODE_GO_API_KEY",
+                        "remote-session-header": "x-opencode-session",
+                        "backend-model-id": "deepseek-v4.1-flash",
+                    },
+                },
+                "intangerine-gemma4-12b-v6": {
+                    "backend": "vllm-remote",
+                    "family": "gemma4",
+                    "remote-url": "http://local-gpu.invalid:8001",
+                    "backend-model-id": "intangerine-gemma4-12b-v6",
+                    "capabilities": ["completion", "multimodal"],
+                    "ctx-size": 131072,
+                },
+            },
+            default="DeepSeek-V4.1-Flash-1214",
+        )
+        mgr = ModelManager(gpu_count=2)
+        t0 = datetime(2026, 12, 25, 9, 0, tzinfo=timezone.utc)
+        mgr.active["intangerine-gemma4-12b-v6"] = self._make_remote_active(
+            "intangerine-gemma4-12b-v6",
+            reg.get("intangerine-gemma4-12b-v6"),
+            started=t0,
+        )
+
+        auth = {
+            config.INTERNAL_AUTH_SUB_HEADER: "test-user",
+            config.INTERNAL_AUTH_ROLE_HEADER: "administrator",
+        }
+        client = TestClient(entrypoint.app)
+        sent_requests = []
+
+        class _FakeClient:
+            def build_request(self, method, url, headers=None, params=None, json=None, content=None):
+                return {"method": method, "url": url, "headers": headers or {}, "json": json}
+
+        async def _fake_send(_client, req, _request):
+            sent_requests.append(req)
+            body = json.dumps(
+                {
+                    "id": "chatcmpl-fb",
+                    "model": req["json"]["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "from fallback"}}],
+                    "usage": {"prompt_tokens": 4, "completion_tokens": 3},
+                }
+            ).encode()
+            return _FakeUpstream(body)
+
+        async def _unreachable_start(name, replica=None, *, evict=True):
+            if name == "DeepSeek-V4.1-Flash-1214":
+                raise httpx.ConnectError("connection refused")
+            return mgr.active[name]
+
+        with (
+            patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "test-opencode-key"}),
+            patch.object(model_manager_pkg, "registry", reg),
+            patch.object(entrypoint, "registry", reg),
+            patch.object(entrypoint, "manager", mgr),
+            patch.object(entrypoint, "_fallback_until", {}),
+            patch.object(models_routes, "registry", reg),
+            patch.object(models_routes, "_get_manager", return_value=mgr),
+            patch.object(mgr, "refresh_remote_statuses", new_callable=AsyncMock),
+            patch.object(mgr, "start_replica", side_effect=_unreachable_start),
+            patch.object(mgr, "start_model", side_effect=_unreachable_start),
+            patch.object(registry_routes, "registry", reg),
+            patch.object(registry_routes, "_get_manager", return_value=mgr),
+            patch.object(llama_proxy, "registry", reg),
+            patch.object(llama_proxy, "get_proxy_client", return_value=_FakeClient()),
+            patch.object(llama_proxy, "send_while_connected", side_effect=_fake_send),
+            patch.object(entrypoint, "get_proxy_client", return_value=_FakeClient()),
+            patch.object(entrypoint, "send_while_connected", side_effect=_fake_send),
+        ):
+            # Even with another local model online, preferred+fallback resolves to DeepSeek.
+            self.assertEqual(mgr.resolve_default_model(), "DeepSeek-V4.1-Flash-1214")
+            self.assertEqual(
+                mgr.resolve_default_model(exclude={"DeepSeek-V4.1-Flash-1214"}),
+                "intangerine-gemma4-12b-v6",
+            )
+
+            # /status and /registry/default report preferred == resolved == DeepSeek.
+            status_resp = client.get("/status", headers=auth)
+            self.assertEqual(status_resp.status_code, 200)
+            self.assertEqual(
+                status_resp.json()["default"],
+                {"preferred": "DeepSeek-V4.1-Flash-1214", "resolved": "DeepSeek-V4.1-Flash-1214"},
+            )
+            reg_default = client.get("/registry/default", headers=auth)
+            self.assertEqual(
+                reg_default.json(),
+                {"preferred": "DeepSeek-V4.1-Flash-1214", "resolved": "DeepSeek-V4.1-Flash-1214"},
+            )
+
+            # /v1/models advertises 'default' as loaded (via fallback) with DeepSeek metadata.
+            v1_resp = client.get("/v1/models", headers=auth)
+            default_item = {item["id"]: item for item in v1_resp.json()["data"]}["default"]
+            self.assertEqual(default_item["resolved_model"], "DeepSeek-V4.1-Flash-1214")
+            self.assertEqual(default_item["status"]["value"], config.MODEL_STATUS_LOADED)
+            self.assertEqual(default_item["context"], 400000)
+            self.assertFalse(default_item["active"])
+
+            # /props?model=default returns synthetic props instead of 502 while on fallback.
+            props_resp = client.get("/props", params={"model": "default"}, headers=auth)
+            self.assertEqual(props_resp.status_code, 200)
+            self.assertEqual(props_resp.json()["default_generation_settings"]["n_ctx"], 400000)
+
+            # /v1/chat/completions, /v1/responses, and /v1/completions all route via fallback.
+            chat_resp = client.post(
+                "/v1/chat/completions",
+                headers=auth,
+                json={"model": "default", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+            )
+            self.assertEqual(chat_resp.status_code, 200)
+            self.assertEqual(chat_resp.headers.get("x-grimoire-resolved-model"), "DeepSeek-V4.1-Flash-1214")
+            self.assertEqual(chat_resp.json()["model"], "default")
+            self.assertEqual(sent_requests[-1]["url"], "https://opencode.invalid/zen/go/v1/chat/completions")
+            self.assertEqual(sent_requests[-1]["json"]["model"], "deepseek-v4.1-flash")
+            self.assertEqual(sent_requests[-1]["headers"].get("authorization"), "Bearer test-opencode-key")
+
+            responses_resp = client.post(
+                "/v1/responses",
+                headers=auth,
+                json={"model": "default", "input": "ping"},
+            )
+            self.assertEqual(responses_resp.status_code, 200)
+            self.assertEqual(responses_resp.headers.get("x-grimoire-resolved-model"), "DeepSeek-V4.1-Flash-1214")
+            self.assertEqual(sent_requests[-1]["url"], "https://opencode.invalid/zen/go/v1/responses")
+            self.assertEqual(sent_requests[-1]["json"]["model"], "deepseek-v4.1-flash")
+
+            comp_resp = client.post(
+                "/v1/completions",
+                headers=auth,
+                json={"model": "default", "prompt": "ping"},
+            )
+            self.assertEqual(comp_resp.status_code, 200)
+            self.assertEqual(comp_resp.headers.get("x-grimoire-resolved-model"), "DeepSeek-V4.1-Flash-1214")
+            self.assertEqual(sent_requests[-1]["url"], "https://opencode.invalid/zen/go/v1/completions")
+            self.assertEqual(sent_requests[-1]["json"]["model"], "deepseek-v4.1-flash")
+
+            # If the fallback itself is also unreachable, 'default' fails over to the next online model.
+            async def _fallback_down_send(_client, req, _request):
+                sent_requests.append(req)
+                if "opencode.invalid" in req["url"]:
+                    raise httpx.ConnectError("fallback unreachable")
+                body = json.dumps(
+                    {
+                        "id": "chatcmpl-local",
+                        "model": "intangerine-gemma4-12b-v6",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "from local"}}],
+                    }
+                ).encode()
+                return _FakeUpstream(body)
+
+            with patch.object(llama_proxy, "send_while_connected", side_effect=_fallback_down_send):
+                failover_resp = client.post(
+                    "/v1/chat/completions",
+                    headers=auth,
+                    json={"model": "default", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                )
+            self.assertEqual(failover_resp.status_code, 200)
+            self.assertEqual(failover_resp.headers.get("x-grimoire-resolved-model"), "intangerine-gemma4-12b-v6")
+            self.assertEqual(failover_resp.json()["model"], "default")
+
+            # Even when zero local models are active, preferred+fallback still resolves.
+            mgr.active.clear()
+            self.assertEqual(mgr.resolve_default_model(), "DeepSeek-V4.1-Flash-1214")
 
 
 if __name__ == "__main__":

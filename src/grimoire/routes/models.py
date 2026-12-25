@@ -191,6 +191,8 @@ def _default_model_v1_entry(manager, legacy_chat_app: bool) -> dict:
     if resolved is not None:
         active = manager.get_active(resolved) is not None
         status = manager.get_status(resolved)
+        if status == MODEL_STATUS_UNLOADED and cfg.get("fallback"):
+            status = MODEL_STATUS_LOADED
     else:
         active = False
         status = MODEL_STATUS_UNLOADED
@@ -611,6 +613,11 @@ async def props(request: Request):
     if not autoload and (not active or getattr(active, "status", None) != MODEL_STATUS_LOADED):
         return _synthetic_props(resolved)
 
+    resolved_cfg = registry.get(resolved) or {}
+    from grimoire import entrypoint
+    if resolved_cfg.get("fallback") and entrypoint.fallback_hold_active(resolved):
+        return _synthetic_props(resolved)
+
     try:
         active = await manager.start_model(resolved, evict=False if is_default else is_admin(request))
     except FileNotFoundError as e:
@@ -618,6 +625,9 @@ async def props(request: Request):
     except RuntimeError as e:
         raise HTTPException(status_code=409, detail=str(e))
     except Exception as e:
+        if resolved_cfg.get("fallback"):
+            logger.info(f"Falling back to synthetic /props for {resolved}: {e}")
+            return _synthetic_props(resolved)
         logger.error(f"Failed to start {resolved} for /props: {e}")
         raise HTTPException(status_code=502, detail="Model server unavailable")
 
