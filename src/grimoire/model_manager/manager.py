@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import sys
 from collections import OrderedDict
 
@@ -18,6 +19,15 @@ logger = logging.getLogger(__name__)
 
 def _pkg():
     return sys.modules[__package__]
+
+
+def _has_usable_fallback(cfg):
+    """True when *cfg* defines a fallback whose required API key env var (if any) is set."""
+    fallback = (cfg or {}).get("fallback")
+    if not isinstance(fallback, dict) or not fallback:
+        return False
+    env_var = fallback.get("remote-api-key-env") or (cfg or {}).get("remote-api-key-env")
+    return not env_var or bool(os.environ.get(env_var))
 
 
 class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMixin):
@@ -385,7 +395,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
                     return name
             if preferred not in excluded:
                 preferred_cfg = reg.get(preferred)
-                if is_completion_model(preferred_cfg) and preferred_cfg.get("fallback"):
+                if is_completion_model(preferred_cfg) and _has_usable_fallback(preferred_cfg):
                     return preferred
 
         if not candidates:

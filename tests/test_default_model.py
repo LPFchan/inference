@@ -682,9 +682,17 @@ class DefaultModelSlugTests(unittest.TestCase):
             self.assertEqual(failover_resp.headers.get("x-grimoire-resolved-model"), "intangerine-gemma4-12b-v6")
             self.assertEqual(failover_resp.json()["model"], "default")
 
-            # Even when zero local models are active, preferred+fallback still resolves.
+            # If fallback credentials are missing, skip the offline preferred fallback
+            # and resolve to the available online hardware model instead.
+            with patch.dict(os.environ, {"OPENCODE_GO_API_KEY": ""}):
+                self.assertEqual(mgr.resolve_default_model(), "intangerine-gemma4-12b-v6")
+
+            # Even when zero local models are active, preferred+fallback still resolves
+            # when its credentials are present, and returns None when they are absent.
             mgr.active.clear()
             self.assertEqual(mgr.resolve_default_model(), "DeepSeek-V4.1-Flash-1214")
+            with patch.dict(os.environ, {"OPENCODE_GO_API_KEY": ""}):
+                self.assertIsNone(mgr.resolve_default_model())
 
 
 if __name__ == "__main__":
