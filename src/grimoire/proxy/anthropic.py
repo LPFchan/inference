@@ -20,6 +20,11 @@ def is_anthropic(cfg):
     return str(cfg.get("remote-url") or "").startswith(URL)
 
 
+def _always_thinks(model):
+    # Fable models reject thinking.type="disabled" and forced tool_choice ("any"/"tool").
+    return "fable" in str(model or "").lower()
+
+
 def _blocks(content):
     """OpenAI message content as Claude blocks. Claude refuses blank text blocks."""
     if isinstance(content, str):
@@ -110,28 +115,37 @@ def to_messages(payload):
         stop = payload["stop"]
         body["stop_sequences"] = [stop] if isinstance(stop, str) else stop
 
+    always_thinks = _always_thinks(payload.get("model"))
     choice, forced = payload.get("tool_choice"), False
     if payload.get("tools"):
         body["tools"] = [_tool(tool) for tool in payload["tools"]]
         if choice == "none":
             body["tool_choice"] = {"type": "none"}
         elif choice == "required":
-            body["tool_choice"], forced = {"type": "any"}, True
+            if always_thinks:
+                body["tool_choice"] = {"type": "auto"}
+            else:
+                body["tool_choice"], forced = {"type": "any"}, True
         elif isinstance(choice, dict):
-            body["tool_choice"], forced = {"type": "tool", "name": choice["function"]["name"]}, True
+            if always_thinks:
+                body["tool_choice"] = {"type": "auto"}
+            else:
+                body["tool_choice"], forced = {"type": "tool", "name": choice["function"]["name"]}, True
         elif payload.get("parallel_tool_calls") is False:
             body["tool_choice"] = {"type": "auto"}
         if payload.get("parallel_tool_calls") is False and choice != "none":
             body["tool_choice"]["disable_parallel_tool_use"] = True
 
     effort = payload.get("reasoning_effort")
-    if effort in ("none", "off") or forced:
+    if not always_thinks and (effort in ("none", "off") or forced):
         # Claude does not think when made to call a tool, and takes a temperature only when it does not think.
         body["thinking"] = {"type": "disabled"}
         if payload.get("temperature") is not None:
             body["temperature"] = min(payload["temperature"], 1)
     else:
-        body["thinking"] = {"type": "adaptive"}
+        body["thinking"] = {"type": "adaptive", "display": "summarized"}
+        if always_thinks and effort in ("none", "off"):
+            effort = "low"
         if effort:
             body["output_config"] = {"effort": effort}
     return body

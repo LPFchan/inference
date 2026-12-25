@@ -1008,6 +1008,26 @@
         "cache_read": 0.3
       }
     },
+    "Claude-Fable-5.2": {
+      "backend": "vllm-remote",
+      "family": "claude-fable",
+      "remote-url": "https://api.anthropic.com",
+      "remote-api-key-env": "CLAUDE_PLATFORM_API_KEY",
+      "backend-model-id": "claude-fable-5-2",
+      "accounts": [
+        "1"
+      ],
+      "capabilities": [
+        "completion",
+        "multimodal"
+      ],
+      "ctx-size": 1000000,
+      "cost": {
+        "input": 8,
+        "output": 40,
+        "cache_read": 0.2
+      }
+    },
     "intangerine-gemma4-12b-v6": {
       "file": "gguf/intangerine-gemma4-12b-v6-Q8_0.gguf",
       "capabilities": [
@@ -1081,6 +1101,16 @@
         "low",
         "medium",
         "high",
+        "max"
+      ],
+      "vllm-default-effort": "high"
+    },
+    "claude-fable": {
+      "vllm-reasoning-efforts": [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
         "max"
       ],
       "vllm-default-effort": "high"
