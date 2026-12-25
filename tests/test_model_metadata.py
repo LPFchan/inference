@@ -262,6 +262,25 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
         self.assertEqual(model["capabilities"], ["completion", "multimodal"])
         self.assertEqual(model["input_modalities"], ["text", "image"])
 
+    def test_claude_fable_5_2_advertises_always_on_efforts(self):
+        path = Path(__file__).resolve().parents[1] / "etc/models.grimoire.json"
+        seed = json.loads(path.read_text())
+        registry = self.make_registry(seed["models"], seed["family_defaults"])
+        model = registry.model_metadata("Claude-Fable-5.2")
+        self.assertEqual(
+            model["reasoning"],
+            {
+                "supported_efforts": ["low", "medium", "high", "xhigh", "max"],
+                "default_effort": "high",
+                "default_enabled": True,
+                "mandatory": False,
+            },
+        )
+        self.assertEqual(model["context"], 1000000)
+        self.assertEqual(model["capabilities"], ["completion", "multimodal"])
+        self.assertEqual(model["input_modalities"], ["text", "image"])
+        self.assertEqual(model["cost"], {"input": 8, "output": 40, "cache_read": 0.2})
+
     def test_malformed_or_conflicting_reasoning_configuration_is_unknown(self):
         registry = self.make_registry(
             {

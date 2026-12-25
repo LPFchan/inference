@@ -40,7 +40,7 @@ def test_conversation_with_tools_and_images():
 
 def test_thinking_and_tool_choice():
     tools = [{"type": "function", "function": {"name": "w"}}]
-    assert body()["thinking"] == {"type": "adaptive"}
+    assert body()["thinking"] == {"type": "adaptive", "display": "summarized"}
     assert "temperature" not in body(temperature=0)
     assert body(reasoning_effort="max")["output_config"] == {"effort": "max"}
     off = body(reasoning_effort="none", temperature=1.5)
@@ -52,6 +52,33 @@ def test_thinking_and_tool_choice():
     assert body(tools=tools, tool_choice="none", parallel_tool_calls=False)["tool_choice"] == {"type": "none"}
     assert body(tools=tools)["tools"][0]["input_schema"] == {"type": "object"}
     assert body(max_tokens=5)["max_tokens"] == 5
+
+
+def test_fable_always_thinks_and_falls_back_from_forced_tool_choice():
+    tools = [{"type": "function", "function": {"name": "w"}}]
+    default = body(model="claude-fable-5-2", reasoning_effort="xhigh")
+    assert default["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert default["output_config"] == {"effort": "xhigh"}
+
+    minimized = body(model="claude-fable-5-2", reasoning_effort="none", temperature=0.7)
+    assert minimized["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert minimized["output_config"] == {"effort": "low"}
+    assert "temperature" not in minimized
+
+    forced_any = body(
+        model="claude-fable-5-2", tools=tools, tool_choice="required",
+        parallel_tool_calls=False, reasoning_effort="high",
+    )
+    assert forced_any["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert forced_any["output_config"] == {"effort": "high"}
+    assert forced_any["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+
+    forced_named = body(
+        model="claude-fable-5-2", tools=tools,
+        tool_choice={"type": "function", "function": {"name": "w"}},
+    )
+    assert forced_named["thinking"] == {"type": "adaptive", "display": "summarized"}
+    assert forced_named["tool_choice"] == {"type": "auto"}
 
 
 async def reply(data, streaming, size=7):
