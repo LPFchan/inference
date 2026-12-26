@@ -9,7 +9,6 @@ Point --url at the gateway or directly at a llama-server.
 import argparse
 import asyncio
 import random
-import statistics
 import time
 
 import httpx
@@ -69,7 +68,7 @@ async def main():
         wall, lats = await _phase(client, args, args.requests, rng)
 
     texts = args.requests * args.batch
-    ms = sorted(l * 1000 for l in lats)
+    ms = sorted(lat * 1000 for lat in lats)
     pct = lambda p: ms[min(len(ms) - 1, int(p / 100 * len(ms)))]
     print(f"{args.label:14} | conc={args.concurrency} batch={args.batch} reqs={args.requests} "
           f"| {texts/wall:8.1f} texts/s | {args.requests/wall:6.2f} req/s "

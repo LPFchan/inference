@@ -252,7 +252,6 @@ def test_cleanup_waits_for_slow_group(mgr, monkeypatch):
     # this proves cleanup actually waits (a non-waiting _stop would pass earlier
     # tests but fail here).
     run(mgr.load("small"))
-    r = mgr.resident["small"]
     polls = {"n": 0}
 
     def _alive(res):

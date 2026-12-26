@@ -6,22 +6,26 @@ import os
 logger = logging.getLogger(__name__)
 
 
-def _env_int(name, default):
+def env_int(name: str, default: int) -> int:
     value = os.environ.get(name)
     if not value:
         return default
     try:
         return int(value)
     except ValueError:
-        logger.warning(f"Ignoring invalid integer for {name}: {value}")
+        logger.warning("Ignoring invalid integer for %s: %s", name, value)
         return default
 
 
-def _env_bool(name, default=False):
+def env_bool(name: str, default: bool = False) -> bool:
     value = os.environ.get(name)
     if value is None:
         return default
     return value.lower() in {"1", "true", "yes", "on"}
+
+
+_env_int = env_int
+_env_bool = env_bool
 
 
 # Backend binary

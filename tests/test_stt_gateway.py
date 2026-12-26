@@ -1,10 +1,8 @@
-import asyncio
-
 import httpx
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from grimoire import config, stt_gateway
+from grimoire import stt_gateway
 from grimoire.auth import AuthIdentity
 
 
