@@ -6,9 +6,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 import grimoire.entrypoint as entrypoint
-import grimoire.model_manager as model_manager_pkg
-import grimoire.proxy.llama as llama_proxy
-import grimoire.routes.models as models_routes
 from grimoire import config
 from grimoire.model_manager import ActiveModel, ModelManager
 from grimoire.registry import ModelRegistry
@@ -33,25 +30,20 @@ def gateway(tmp_path, monkeypatch):
     monkeypatch.setenv("TEST_CLAUDE_KEY", "secret")
     registry = ModelRegistry(path=str(tmp_path / "models.json"), seed_path=str(tmp_path / "missing.json"))
     registry.add("Private", dict(PRIVATE))
-    manager = ModelManager(gpu_count=1)
+    manager = ModelManager(gpu_count=1, registry=registry)
     active = ActiveModel("Private", registry.get("Private"), port=None, gpu=None)
     active.remote_running, active.status = True, config.MODEL_STATUS_LOADED
     # The only active model: routes that fall back to "the one that is loaded" land on it.
     manager.active["Private"] = active
     sent = AsyncMock(side_effect=AssertionError("reached the backend"))
+    app = entrypoint.create_app(registry=registry, manager=manager)
     with (
-        patch.object(model_manager_pkg, "registry", registry),
-        patch.object(entrypoint, "registry", registry),
-        patch.object(entrypoint, "manager", manager),
-        patch.object(models_routes, "registry", registry),
-        patch.object(models_routes, "_get_manager", return_value=manager),
         patch.object(manager, "refresh_remote_statuses", new_callable=AsyncMock),
-        patch.object(llama_proxy, "registry", registry),
         patch.object(entrypoint, "_proxy_chat", sent),
         patch.object(entrypoint, "send_while_connected", sent),
         patch.object(entrypoint, "get_proxy_client"),
     ):
-        yield TestClient(entrypoint.app), sent
+        yield TestClient(app), sent
 
 
 def test_only_the_listed_account_sees_the_model(gateway):

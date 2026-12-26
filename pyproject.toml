@@ -61,7 +61,6 @@ ignore = [
 
 [tool.ruff.lint.per-file-ignores]
 "src/grimoire/**/__init__.py" = ["F401"]
-"src/grimoire/entrypoint.py" = ["F401"]  # legacy re-export facade (Wave 1B)
 "tests/*.py" = ["E402", "E731"]  # tests configure env/sys.path before importing grimoire
 "tests/test_stt_training.py" = ["B023"]  # immediate mx.grad(lambda ...) calls
 
@@ -81,21 +80,10 @@ exclude = [
 # pre-existing type errors. Remove entries as each module is typed.
 ignore = [
     "src/grimoire/cli.py",
-    "src/grimoire/entrypoint.py",
     "src/grimoire/image_server.py",
-    "src/grimoire/mangchi_agent.py",
-    "src/grimoire/model_manager/active_model.py",
     "src/grimoire/model_manager/allocator.py",
-    "src/grimoire/model_manager/manager.py",
     "src/grimoire/model_manager/overrides.py",
-    "src/grimoire/model_manager/placement.py",
     "src/grimoire/model_manager/replicas.py",
-    "src/grimoire/proxy/anthropic.py",
-    "src/grimoire/proxy/llama.py",
-    "src/grimoire/proxy/sse.py",
-    "src/grimoire/proxy_app.py",
-    "src/grimoire/request_log.py",
-    "src/grimoire/routes/models.py",
     "src/grimoire/stt_mlx_worker.py",
     "src/grimoire/stt_server.py",
 ]

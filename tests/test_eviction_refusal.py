@@ -14,17 +14,26 @@ USER = {
 
 
 @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
-def test_public_routes_answer_a_refused_load_with_409(monkeypatch, path):
+def test_public_routes_answer_a_refused_load_with_409(path):
     seen = []
 
-    async def refuse(model, _preset_bypass=False, *, evict=True):
-        seen.append(evict)
-        raise LoadRefused("Loading 'cold' would unload warm; only an administrator can do that")
+    class FakeRegistry:
+        def resolve(self, name):
+            return name
 
-    monkeypatch.setattr(entrypoint.registry, "resolve", lambda name: name)
-    monkeypatch.setattr(entrypoint.manager, "start_model", refuse)
+        def get(self, _name):
+            return {}
 
-    response = TestClient(entrypoint.app).post(path, json={"model": "cold", "messages": []}, headers=USER)
+    class FakeManager:
+        def pick_replica(self, model_name, *_args, **_kwargs):
+            return model_name
+
+        async def start_replica(self, model, _replica=None, *, evict=True):
+            seen.append(evict)
+            raise LoadRefused("Loading 'cold' would unload warm; only an administrator can do that")
+
+    app = entrypoint.create_app(registry=FakeRegistry(), manager=FakeManager())
+    response = TestClient(app).post(path, json={"model": "cold", "messages": []}, headers=USER)
 
     assert response.status_code == 409
     assert "only an administrator" in response.json()["detail"]

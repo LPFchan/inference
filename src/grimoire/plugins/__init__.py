@@ -130,9 +130,10 @@ plugin_manager = PluginManager([
 ])
 
 
-def restore_plugin_states(user_hash: str, store=None):
+def restore_plugin_states(user_hash: str, store=None, *, plugin_manager=None):
     """Restore persisted plugin toggle states from the plugin state store."""
     target_store = store or plugin_state_store
+    target_manager = plugin_manager if plugin_manager is not None else globals()["plugin_manager"]
     try:
         all_settings = target_store.get_all(user_hash)
         for key, raw in all_settings.items():
@@ -140,7 +141,7 @@ def restore_plugin_states(user_hash: str, store=None):
                 plugin_key = key[len("plugin."):]
                 try:
                     enabled = json.loads(raw)
-                    plugin_manager.set_enabled(plugin_key, enabled)
+                    target_manager.set_enabled(plugin_key, enabled)
                 except (json.JSONDecodeError, ValueError):
                     pass
     except Exception:

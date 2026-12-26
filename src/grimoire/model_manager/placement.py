@@ -5,7 +5,6 @@ import json
 import math
 import os
 import subprocess
-import sys
 from dataclasses import dataclass
 
 from grimoire import config
@@ -14,11 +13,7 @@ from grimoire.chat_template import (
     configured_chat_template_kwargs,
     split_chat_template_kwargs,
 )
-from grimoire.registry import MODELS_DIR
-
-
-def _registry():
-    return sys.modules[__package__].registry
+from grimoire.registry import MODELS_DIR, registry as default_registry
 
 
 @dataclass(frozen=True)
@@ -90,23 +85,27 @@ def mirror_twin_name(model_name):
     return f"{model_name}{MIRROR_SUFFIX}"
 
 
-def effective_extra_args(cfg, family_defaults_getter=None):
+def effective_extra_args(cfg, family_defaults_getter=None, *, registry=None):
     """Return model and family extra arguments in command-line order."""
     args = [str(arg) for arg in (cfg.get("extra-args", []) or [])]
     family = cfg.get("family")
     if family:
-        getter = family_defaults_getter or _registry().get_family_defaults
+        getter = family_defaults_getter or (registry or default_registry).get_family_defaults
         fd = getter(family)
         args.extend(str(arg) for arg in (fd.get("extra-args", []) or []))
     return args
 
 
-def validate_multi_gpu_selectors(cfg, placement, family_defaults_getter=None):
+def validate_multi_gpu_selectors(cfg, placement, family_defaults_getter=None, *, registry=None):
     """Validate llama.cpp selectors against CUDA's placement-local numbering."""
     if not placement.is_multi:
         return
 
-    args = effective_extra_args(cfg, family_defaults_getter=family_defaults_getter)
+    args = effective_extra_args(
+        cfg,
+        family_defaults_getter=family_defaults_getter,
+        registry=registry,
+    )
     selectors = {}
     index = 0
     while index < len(args):
@@ -165,9 +164,9 @@ def validate_multi_gpu_selectors(cfg, placement, family_defaults_getter=None):
             )
 
 
-def configure_gpu_environment(env, cfg, placement):
+def configure_gpu_environment(env, cfg, placement, *, registry=None):
     """Apply validated ordered CUDA visibility for one placement."""
-    validate_multi_gpu_selectors(cfg, placement)
+    validate_multi_gpu_selectors(cfg, placement, registry=registry)
     if placement.is_multi:
         for key in _SELECTOR_ENV_VARS:
             env.pop(key, None)
@@ -209,10 +208,10 @@ def _prepend_library_paths(env, paths, exclude_prefixes=()):
         env.pop("LD_LIBRARY_PATH", None)
 
 
-def build_cmd(cfg, port, alias=None):
+def build_cmd(cfg, port, alias=None, *, registry=None):
     """Build llama-server command from model config."""
     model_path = _resolve_config_path(cfg["file"])
-    if not os.path.exists(model_path):
+    if not model_path or not os.path.exists(model_path):
         raise FileNotFoundError(f"Model file not found at {model_path}")
 
     cmd = [
@@ -247,12 +246,12 @@ def build_cmd(cfg, port, alias=None):
 
     if cfg.get("mmproj"):
         mmproj_path = _resolve_config_path(cfg["mmproj"])
-        if not os.path.exists(mmproj_path):
+        if not mmproj_path or not os.path.exists(mmproj_path):
             raise FileNotFoundError(f"MMProj file not found at {mmproj_path}")
         cmd.extend(["--mmproj", mmproj_path])
 
     family = cfg.get("family")
-    family_defaults = _registry().get_family_defaults(family) if family else {}
+    family_defaults = (registry or default_registry).get_family_defaults(family) if family else {}
 
     if "chat-template-file" in cfg:
         chat_template_file = cfg.get("chat-template-file")
@@ -260,7 +259,7 @@ def build_cmd(cfg, port, alias=None):
         chat_template_file = family_defaults.get("chat-template-file")
     if chat_template_file:
         template_path = _resolve_config_path(chat_template_file, base_dir="/")
-        if not os.path.exists(template_path):
+        if not template_path or not os.path.exists(template_path):
             raise FileNotFoundError(f"Chat template file not found at {template_path}")
         cmd.extend(["--chat-template-file", template_path])
 
@@ -306,10 +305,10 @@ def build_cmd(cfg, port, alias=None):
     return cmd
 
 
-def runtime_command_signature(cfg):
+def runtime_command_signature(cfg, *, registry=None):
     """Return the load-affecting llama-server command for alias reuse."""
     try:
-        return tuple(build_cmd(copy.deepcopy(cfg), port=0, alias="__grimoire_runtime__"))
+        return tuple(build_cmd(copy.deepcopy(cfg), port=0, alias="__grimoire_runtime__", registry=registry))
     except (FileNotFoundError, KeyError, RuntimeError):
         return None
 

@@ -197,17 +197,22 @@ class ModelMetadataCapabilityTests(unittest.TestCase):
             {"headers": {"user-agent": "curl/8.0", grimoire_config.INTERNAL_AUTH_ROLE_HEADER: "administrator"}},
         )()
 
-        from grimoire import entrypoint
+        from grimoire.deps import FallbackTracker
 
-        with (
-            patch.object(models_route, "require_api", return_value=None),
-            patch.object(models_route, "registry", registry),
-            patch.object(models_route, "_get_manager", return_value=_FakeManager()),
-            patch.object(entrypoint, "fallback_hold_active", side_effect=lambda n: n == "fallback-hold"),
-        ):
-            api_resp = asyncio.run(models_route.get_v1_models(api_req))
-            chat_resp = asyncio.run(models_route.get_v1_models(chat_app_req))
-            admin_resp = asyncio.run(models_route.get_v1_models(admin_req))
+        tracker = FallbackTracker()
+        tracker.mark_unreachable("fallback-hold")
+        manager = _FakeManager()
+
+        with patch.object(models_route, "require_api", return_value=None):
+            api_resp = asyncio.run(
+                models_route.get_v1_models(api_req, manager=manager, reg=registry, fallback_tracker=tracker)
+            )
+            chat_resp = asyncio.run(
+                models_route.get_v1_models(chat_app_req, manager=manager, reg=registry, fallback_tracker=tracker)
+            )
+            admin_resp = asyncio.run(
+                models_route.get_v1_models(admin_req, manager=manager, reg=registry, fallback_tracker=tracker)
+            )
 
         api_by_id = {item["id"]: item for item in api_resp["data"]}
         self.assertFalse(api_by_id["public-model"]["api_only"])

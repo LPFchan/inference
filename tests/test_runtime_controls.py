@@ -35,7 +35,6 @@ class FakeActive:
 
 class RuntimeControlTests(unittest.TestCase):
     def setUp(self):
-        self.manager = ModelManager(gpu_count=2)
         self.registry = MagicMock()
         self.registry.resolve.side_effect = lambda name: name if name == "model" else None
         self.registry.get.return_value = {"file": "model.gguf"}
@@ -43,6 +42,7 @@ class RuntimeControlTests(unittest.TestCase):
         self.registry.get_fixed_gpu.return_value = None
         self.registry.is_fixed.return_value = False
         self.registry.get_family_defaults.return_value = {}
+        self.manager = ModelManager(gpu_count=2, registry=self.registry, route_publisher=lambda _: None)
 
     def test_clone_unloaded_loads_and_declone_unloaded_only_clears(self):
         async def launch(name):
@@ -50,8 +50,7 @@ class RuntimeControlTests(unittest.TestCase):
             self.manager.active[name] = active
             return active
 
-        with patch.object(mm, "registry", self.registry), \
-                patch.object(self.manager, "_start_model_locked", new=AsyncMock(side_effect=launch)):
+        with patch.object(self.manager, "_start_model_locked", new=AsyncMock(side_effect=launch)):
             active, metadata = run(self.manager.clone_model("model", [0, 1], [1, 1]))
             self.assertEqual(active.gpus, [0, 1])
             self.assertEqual(metadata["placement_source"], "runtime")
@@ -61,17 +60,16 @@ class RuntimeControlTests(unittest.TestCase):
             self.assertIsNone(metadata["runtime_override"])
 
     def test_clone_validation_and_tensor_selector_conflict(self):
-        with patch.object(mm, "registry", self.registry):
-            with self.assertRaisesRegex(ValueError, "one value"):
-                run(self.manager.clone_model("model", [0, 1], [1]))
-            with self.assertRaisesRegex(ValueError, "positive total"):
-                run(self.manager.clone_model("model", [0, 1], [0, 0]))
-            for value in ([True, 1], ["1", 1], [object(), 1]):
-                with self.assertRaisesRegex(ValueError, "numeric values"):
-                    run(self.manager.clone_model("model", [0, 1], value))
-            self.registry.get.return_value = {"file": "model.gguf", "extra-args": ["--tensor-split", "2,1"]}
-            with self.assertRaisesRegex(ValueError, "conflicts"):
-                run(self.manager.clone_model("model", [0, 1], [1, 1]))
+        with self.assertRaisesRegex(ValueError, "one value"):
+            run(self.manager.clone_model("model", [0, 1], [1]))
+        with self.assertRaisesRegex(ValueError, "positive total"):
+            run(self.manager.clone_model("model", [0, 1], [0, 0]))
+        for value in ([True, 1], ["1", 1], [object(), 1]):
+            with self.assertRaisesRegex(ValueError, "numeric values"):
+                run(self.manager.clone_model("model", [0, 1], value))
+        self.registry.get.return_value = {"file": "model.gguf", "extra-args": ["--tensor-split", "2,1"]}
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            run(self.manager.clone_model("model", [0, 1], [1, 1]))
 
     def test_override_publication_waits_for_replacement_success(self):
         async def scenario():
@@ -88,8 +86,7 @@ class RuntimeControlTests(unittest.TestCase):
                 self.manager.active["model"] = replacement
                 return replacement
 
-            with patch.object(mm, "registry", self.registry), \
-                    patch.object(self.manager, "_start_model_locked", new=AsyncMock(side_effect=launch)):
+            with patch.object(self.manager, "_start_model_locked", new=AsyncMock(side_effect=launch)):
                 task = asyncio.create_task(self.manager.clone_model("model", [0, 1]))
                 await startup_entered.wait()
                 pending = self.manager.override_metadata("model")
@@ -112,8 +109,7 @@ class RuntimeControlTests(unittest.TestCase):
         async def restore(active):
             restored.append(active)
 
-        with patch.object(mm, "registry", self.registry), \
-                patch.object(self.manager, "_start_model_locked", new=AsyncMock(side_effect=RuntimeError("start failed"))), \
+        with patch.object(self.manager, "_start_model_locked", new=AsyncMock(side_effect=RuntimeError("start failed"))), \
                 patch.object(self.manager, "_start_active_model", new=AsyncMock(side_effect=restore)):
             with self.assertRaisesRegex(RuntimeError, "start failed"):
                 run(self.manager.clone_model("model", [0, 1]))
@@ -132,8 +128,7 @@ class RuntimeControlTests(unittest.TestCase):
             self.manager.active["model"] = replacement
             return replacement
 
-        with patch.object(mm, "registry", self.registry), \
-                patch.object(self.manager, "_start_model_locked", new=AsyncMock(side_effect=launch)) as start:
+        with patch.object(self.manager, "_start_model_locked", new=AsyncMock(side_effect=launch)) as start:
             run(self.manager.pin_model("model", 0))
             self.assertEqual(old.stop_calls, 0)
             start.assert_not_awaited()
@@ -145,13 +140,12 @@ class RuntimeControlTests(unittest.TestCase):
     def test_runtime_pin_protects_and_explicit_unpin_exposes_victim(self):
         incumbent = FakeActive("model", (0,))
         self.manager.active = {"model": incumbent}
-        with patch.object(mm, "registry", self.registry):
-            run(self.manager.pin_model("model", 0))
-            with self.assertRaisesRegex(RuntimeError, "Cannot evict pinned"):
-                run(self.manager._allocate_gpu("other", {"gpu-ids": [0, 1]}))
-            run(self.manager.unpin_model("model"))
-            _, victims = run(self.manager._allocate_gpu("other", {"gpu-ids": [0, 1]}))
-            self.assertEqual(victims, [("model", incumbent)])
+        run(self.manager.pin_model("model", 0))
+        with self.assertRaisesRegex(RuntimeError, "Cannot evict pinned"):
+            run(self.manager._allocate_gpu("other", {"gpu-ids": [0, 1]}))
+        run(self.manager.unpin_model("model"))
+        _, victims = run(self.manager._allocate_gpu("other", {"gpu-ids": [0, 1]}))
+        self.assertEqual(victims, [("model", incumbent)])
 
     def test_manual_preset_transition_retains_overrides_and_enforces_mask(self):
         self.manager._runtime_overrides["model"] = mm.RuntimeModelOverride(pin_state=1)
@@ -159,9 +153,8 @@ class RuntimeControlTests(unittest.TestCase):
         self.assertEqual(active, [])
         self.assertEqual(cleared, [])
         self.assertEqual(self.manager.runtime_override_names(), ["model"])
-        with patch.object(mm, "registry", self.registry):
-            with self.assertRaisesRegex(RuntimeError, "excluded by active GPU mask"):
-                run(self.manager.pin_model("model", 1))
+        with self.assertRaisesRegex(RuntimeError, "excluded by active GPU mask"):
+            run(self.manager.pin_model("model", 1))
 
     def test_locked_preset_does_not_gate_remote_models(self):
         remote_cfg = {"backend": "vllm-remote", "remote-agent-url": "http://agent:9700",
@@ -169,8 +162,7 @@ class RuntimeControlTests(unittest.TestCase):
         self.registry.resolve.side_effect = lambda name: name
         self.registry.get.side_effect = lambda name: remote_cfg if name == "remote" else {"file": "model.gguf"}
         self.manager.preset_lock = "training"
-        with patch.object(mm, "registry", self.registry), \
-                patch.object(self.manager, "_start_model_locked", new=AsyncMock(return_value="started")) as start:
+        with patch.object(self.manager, "_start_model_locked", new=AsyncMock(return_value="started")) as start:
             self.assertEqual(run(self.manager.start_model("remote")), "started")
             start.assert_awaited_once_with("remote", evict=True)
             self.assertFalse(run(self.manager.stop_model("remote")))

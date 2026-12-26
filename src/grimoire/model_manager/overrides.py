@@ -3,7 +3,6 @@
 import asyncio
 import copy
 import math
-import sys
 
 from grimoire.registry import BACKEND_VLLM_REMOTE
 from grimoire.schemas import validate_gpu_placement
@@ -14,10 +13,6 @@ from grimoire.model_manager.placement import (
     _PIN_UNPINNED,
     effective_extra_args,
 )
-
-
-def _registry():
-    return sys.modules[__package__].registry
 
 
 class _RuntimeOverridesMixin:
@@ -32,7 +27,7 @@ class _RuntimeOverridesMixin:
         return sorted(self._runtime_overrides)
 
     def effective_config(self, model_name, *, include_pending=True):
-        cfg = copy.deepcopy(_registry().get(model_name) or {})
+        cfg = copy.deepcopy(self._registry.get(model_name) or {})
         override = self._override(model_name, include_pending=include_pending)
         if override.gpu_ids is not None:
             cfg["gpu-ids"] = list(override.gpu_ids)
@@ -48,7 +43,7 @@ class _RuntimeOverridesMixin:
             return state
         if state == _PIN_UNPINNED:
             return None
-        return _registry().get_fixed_gpu(model_name)
+        return self._registry.get_fixed_gpu(model_name)
 
     def is_effectively_fixed(self, model_name):
         state = self._override(model_name).pin_state
@@ -56,10 +51,10 @@ class _RuntimeOverridesMixin:
             return True
         if state == _PIN_UNPINNED:
             return False
-        return _registry().is_fixed(model_name)
+        return self._registry.is_fixed(model_name)
 
     def override_metadata(self, model_name):
-        reg = _registry()
+        reg = self._registry
         override = self._override(model_name, include_pending=False)
         cfg = self.effective_config(model_name, include_pending=False)
         active = self.get_active(model_name)
@@ -107,6 +102,7 @@ class _RuntimeOverridesMixin:
             cfg,
             gpu_count=self.gpu_count,
             fixed_gpu=self.effective_fixed_gpu(model_name),
+            family_defaults_getter=getattr(self._registry, "get_family_defaults", None),
         )
 
     def _require_manual_control(self):
@@ -115,9 +111,8 @@ class _RuntimeOverridesMixin:
                 f"Preset '{self.preset_lock}' is active. Deactivate the preset before changing runtime controls."
             )
 
-    @staticmethod
-    def _has_tensor_split_selector(cfg):
-        args = effective_extra_args(cfg)
+    def _has_tensor_split_selector(self, cfg):
+        args = effective_extra_args(cfg, registry=self._registry)
         for token in args:
             if token.partition("=")[0] in {"--tensor-split", "-ts"}:
                 return True
@@ -176,7 +171,7 @@ class _RuntimeOverridesMixin:
             raise
 
     async def clone_model(self, model_name, gpu_ids, tensor_split=None):
-        reg = _registry()
+        reg = self._registry
         model_name = reg.resolve(model_name) or model_name
         if not reg.get(model_name):
             raise KeyError(f"Model '{model_name}' not found in registry")
@@ -212,7 +207,7 @@ class _RuntimeOverridesMixin:
         return active, self.override_metadata(model_name)
 
     async def declone_model(self, model_name):
-        reg = _registry()
+        reg = self._registry
         model_name = reg.resolve(model_name) or model_name
         if not reg.get(model_name):
             raise KeyError(f"Model '{model_name}' not found in registry")
@@ -226,7 +221,7 @@ class _RuntimeOverridesMixin:
         return active, self.override_metadata(model_name)
 
     async def pin_model(self, model_name, gpu):
-        reg = _registry()
+        reg = self._registry
         model_name = reg.resolve(model_name) or model_name
         if not reg.get(model_name):
             raise KeyError(f"Model '{model_name}' not found in registry")
@@ -248,7 +243,7 @@ class _RuntimeOverridesMixin:
         return active, self.override_metadata(model_name)
 
     async def unpin_model(self, model_name):
-        reg = _registry()
+        reg = self._registry
         model_name = reg.resolve(model_name) or model_name
         if not reg.get(model_name):
             raise KeyError(f"Model '{model_name}' not found in registry")

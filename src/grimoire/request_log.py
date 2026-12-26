@@ -17,8 +17,10 @@ import time
 import urllib.parse
 import uuid
 from collections import deque
+from typing import Any
 
 from grimoire import config
+from grimoire.proxy.streaming import SSELineBuffer, extract_sse_data
 from grimoire.registry import registry
 
 logger = logging.getLogger(__name__)
@@ -49,7 +51,7 @@ class Record:
         self.body = body
         self.chunks = deque()
         self.dropped = False
-        self.buffer = b""
+        self.buffer = SSELineBuffer(keepends=False)
         self.sse = False
         self.calls = {}
         self.stored = False
@@ -57,7 +59,7 @@ class Record:
         self.end = None  # (state, time, error), set once
         self.earlier = []  # fingerprints of the conversation before each of its later messages
         referer = urllib.parse.urlsplit(headers.get("http-referer") or headers.get("referer") or "")
-        self.row = dict.fromkeys(COLUMNS)
+        self.row: dict[str, Any] = dict.fromkeys(COLUMNS)
         self.row.update(
             id=uuid.uuid4().hex,
             started_at=time.time(),
@@ -102,18 +104,22 @@ class Record:
             return False
         while self.chunks:
             at, chunk = self.chunks.popleft()
-            self.buffer += chunk
             if self.sse:
-                *lines, self.buffer = self.buffer.split(b"\n")
-                for line in lines:
-                    if line.startswith(b"data:"):
-                        self._read_event(line[5:], at)
+                for line in self.buffer.feed(chunk):
+                    data = extract_sse_data(line, skip_done=False)
+                    if data is not None:
+                        self._read_event(data, at)
+            else:
+                self.buffer.append_raw(chunk)
         if ended:
-            if not self.sse:
-                self._read_event(self.buffer, None)
-            elif self.buffer.startswith(b"data:"):
-                self._read_event(self.buffer[5:], ended[1])
-            self.buffer = b""
+            rest = self.buffer.flush()
+            if rest is not None:
+                if not self.sse:
+                    self._read_event(rest, None)
+                else:
+                    data = extract_sse_data(rest, skip_done=False)
+                    if data is not None:
+                        self._read_event(data, ended[1])
             state, row["finished_at"], error = ended
             if state == "cancelled" and row["finish_reason"]:
                 state = "done"  # many clients hang up as soon as the reply is complete

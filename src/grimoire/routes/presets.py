@@ -5,32 +5,30 @@ import logging
 from fastapi import APIRouter, HTTPException, Request
 
 from grimoire.auth import require_admin, require_api
-from grimoire.presets import presets
-from grimoire.registry import registry
+from grimoire.deps import ManagerDep, PresetsDep, RegistryDep
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
 
-def _get_manager():
-    from grimoire.entrypoint import manager
-    return manager
-
-
 @router.get("/presets")
-async def list_presets(request: Request):
+async def list_presets(request: Request, presets: PresetsDep):
     require_api(request)
     return {"presets": presets.list(), "active": presets.get_active_name()}
 
 
 @router.get("/presets/{name}")
-async def get_preset(name: str, request: Request):
+async def get_preset(
+    name: str,
+    request: Request,
+    mgr: ManagerDep,
+    presets: PresetsDep,
+):
     require_api(request)
     preset = presets.get(name)
     if preset is None:
         raise HTTPException(status_code=404, detail=f"Preset '{name}' not found")
-    mgr = _get_manager()
     loaded = [m for m in preset.get("models", []) if mgr.get_active(m)]
     return {
         "name": name,
@@ -45,7 +43,13 @@ async def get_preset(name: str, request: Request):
 
 
 @router.put("/presets/{name}")
-async def upsert_preset(name: str, request: Request):
+async def upsert_preset(
+    name: str,
+    request: Request,
+    mgr: ManagerDep,
+    reg: RegistryDep,
+    presets: PresetsDep,
+):
     require_admin(request)
     try:
         data = await request.json()
@@ -69,7 +73,6 @@ async def upsert_preset(name: str, request: Request):
     if fixed is not None:
         if not isinstance(fixed, dict):
             raise HTTPException(status_code=400, detail="'fixed' must be an object")
-        mgr = _get_manager()
         for k, v in fixed.items():
             if not isinstance(k, str):
                 raise HTTPException(status_code=400, detail=f"Fixed key '{k}' must be a string")
@@ -77,7 +80,7 @@ async def upsert_preset(name: str, request: Request):
                 raise HTTPException(status_code=400, detail=f"Fixed GPU ID '{v}' for '{k}' is invalid")
 
     for model_name in models:
-        if not registry.get(model_name):
+        if not reg.get(model_name):
             raise HTTPException(status_code=400, detail=f"Model '{model_name}' not found in registry")
 
     gpus = data.get("gpus")
@@ -86,15 +89,16 @@ async def upsert_preset(name: str, request: Request):
             raise HTTPException(status_code=400, detail="'gpus' must be an array")
         if not all(isinstance(g, int) for g in gpus):
             raise HTTPException(status_code=400, detail="'gpus' must be an array of integers")
-        mgr = _get_manager()
         for g in gpus:
             if g < 0 or g >= mgr.gpu_count:
                 raise HTTPException(status_code=400, detail=f"GPU ID {g} in 'gpus' is out of range")
         if fixed:
             for model, gpu_id in fixed.items():
                 if gpu_id not in gpus:
-                    raise HTTPException(status_code=400,
-                        detail=f"Model '{model}' pinned to GPU {gpu_id} not in 'gpus' {gpus}")
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Model '{model}' pinned to GPU {gpu_id} not in 'gpus' {gpus}",
+                    )
 
     mirror = data.get("mirror", False)
     if not isinstance(mirror, bool):
@@ -105,7 +109,7 @@ async def upsert_preset(name: str, request: Request):
 
 
 @router.delete("/presets/{name}")
-async def delete_preset(name: str, request: Request):
+async def delete_preset(name: str, request: Request, presets: PresetsDep):
     require_admin(request)
     try:
         ok = presets.delete(name)
@@ -117,11 +121,16 @@ async def delete_preset(name: str, request: Request):
 
 
 @router.post("/presets/{name}/activate")
-async def activate_preset(name: str, request: Request):
+async def activate_preset(
+    name: str,
+    request: Request,
+    mgr: ManagerDep,
+    reg: RegistryDep,
+    presets: PresetsDep,
+):
     require_admin(request)
-    mgr = _get_manager()
     try:
-        result = await presets.activate(name, mgr, registry)
+        result = await presets.activate(name, mgr, reg)
     except KeyError:
         raise HTTPException(status_code=404, detail=f"Preset '{name}' not found")
     except ValueError as e:

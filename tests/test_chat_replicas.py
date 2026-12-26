@@ -42,13 +42,8 @@ class FakeActive:
 
 class PickReplicaTests(unittest.TestCase):
     def setUp(self):
-        self._old_registry = mm_module.registry
-        mm_module.registry = FakeRegistry()
-        self.manager = mm_module.ModelManager(gpu_count=2)
+        self.manager = mm_module.ModelManager(gpu_count=2, registry=FakeRegistry())
         self.manager.active = {"chat": FakeActive("chat"), "chat-g1": FakeActive("chat-g1")}
-
-    def tearDown(self):
-        mm_module.registry = self._old_registry
 
     def test_least_busy_and_available_replica_wins(self):
         self.manager.active["solo"] = FakeActive("solo")
@@ -138,14 +133,16 @@ async def _ready(active, timeout=None):
 
 class MirrorModeTests(unittest.TestCase):
     def setUp(self):
-        self.manager = mm_module.ModelManager(gpu_count=2)
+        self.manager = mm_module.ModelManager(
+            gpu_count=2,
+            registry=MirrorRegistry(),
+            route_publisher=lambda _: None,
+        )
         self.manager.mirror = True
         self.patches = [
-            patch.object(mm_module, "registry", MirrorRegistry()),
             patch.object(mm_module.ActiveModel, "start", _fake_start),
             patch.object(mm_module.ActiveModel, "stop", _fake_stop),
             patch.object(mm_module.ActiveModel, "wait_ready", _ready),
-            patch.object(self.manager, "_publish_routes", lambda: None),
             patch.object(self.manager, "_get_gpu_free_vram_mib", lambda gpu: 20000),
         ]
         for p in self.patches:

@@ -2,11 +2,13 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
 
-import grimoire.model_manager as mm
+import grimoire.deps as deps
+import grimoire.model_manager.active_model as active_model_mod
 from grimoire.model_manager import ActiveModel, ModelManager
 from grimoire.registry import ModelRegistry
 
@@ -82,7 +84,7 @@ class _AsyncClient:
 def test_remote_active_model_controls_agent_and_exposes_backend_url():
     _Client.calls = []
     active = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
-    with patch.object(mm.httpx, "Client", _Client):
+    with patch.object(active_model_mod.httpx, "Client", _Client):
         active.start()
         assert active.is_running()
         assert active.backend_url("v1/chat/completions") == (
@@ -132,17 +134,15 @@ class _Registry:
 
 
 def test_manager_remote_start_bypasses_local_gpu_allocator():
-    manager = ModelManager(gpu_count=1)
+    manager = ModelManager(gpu_count=1, registry=_Registry(), route_publisher=lambda _: None)
 
     async def start_active(active):
         active.remote_running = True
         active.status = "loaded"
 
     with (
-        patch.object(mm, "registry", _Registry()),
         patch.object(manager, "_allocate_gpu", AsyncMock(side_effect=AssertionError("allocator called"))),
         patch.object(manager, "_start_active_model", side_effect=start_active),
-        patch.object(manager, "_publish_routes"),
     ):
         active = asyncio.run(manager.start_model("remote"))
 
@@ -153,15 +153,14 @@ def test_manager_remote_start_bypasses_local_gpu_allocator():
 
 
 def test_manager_failed_remote_unload_keeps_claim_for_retry():
-    manager = ModelManager(gpu_count=1)
+    publish = Mock()
+    manager = ModelManager(gpu_count=1, registry=_Registry(), route_publisher=publish)
     active = ActiveModel("remote", dict(REMOTE), port=None, gpu=None)
     active.remote_running = True
     active.status = "loaded"
     manager.active["remote"] = active
-    with patch.object(mm, "registry", _Registry()), \
-            patch.object(mm.httpx, "Client", _Client), \
-            patch.object(mm, "_publish_route_table") as publish:
-        with patch.object(_Client, "post", side_effect=mm.httpx.ConnectError("agent unavailable")):
+    with patch.object(active_model_mod.httpx, "Client", _Client):
+        with patch.object(_Client, "post", side_effect=httpx.ConnectError("agent unavailable")):
             with pytest.raises(RuntimeError, match="failed to stop remote"):
                 asyncio.run(manager.stop_model("remote"))
         assert active.remote_running
@@ -180,7 +179,7 @@ def test_remote_health_probe_states():
     agent_url = "http://mangchi.tail.lost.plus:9700/models/remote%2Fmodel/status"
     backend_url = "http://mangchi.tail.lost.plus:8001/health"
 
-    with patch.object(mm.httpx, "AsyncClient", _AsyncClient):
+    with patch.object(active_model_mod.httpx, "AsyncClient", _AsyncClient):
         _AsyncClient.calls = []
         _AsyncClient.responses = {
             agent_url: _AsyncResponse({"resident": True, "alive": True}),
@@ -196,19 +195,18 @@ def test_remote_health_probe_states():
         _AsyncClient.responses = {agent_url: _AsyncResponse({"resident": True, "alive": True, "status": "loading"})}
         assert asyncio.run(active.probe_remote_health()) == "loading"
 
-        _AsyncClient.responses = {agent_url: mm.httpx.ReadTimeout("agent timed out")}
+        _AsyncClient.responses = {agent_url: httpx.ReadTimeout("agent timed out")}
         assert asyncio.run(active.probe_remote_health()) is None
 
 
 def test_remote_status_refresh_transitions_and_preserves_ambiguous():
-    manager = ModelManager(gpu_count=1)
+    manager = ModelManager(gpu_count=1, registry=_Registry())
     active = ActiveModel("remote", dict(REMOTE), port=None, gpu=None)
     active.remote_running = True
     active.status = "loaded"
     manager.active["remote"] = active
 
     with (
-        patch.object(mm, "registry", _Registry()),
         patch.object(active, "probe_remote_health", AsyncMock(side_effect=[None, "loading", True, False])),
         patch.object(manager, "_publish_routes") as publish,
     ):
@@ -224,10 +222,9 @@ def test_remote_status_refresh_transitions_and_preserves_ambiguous():
 
 
 def test_remote_status_refresh_recovers_untracked_healthy_resident():
-    manager = ModelManager(gpu_count=1)
+    manager = ModelManager(gpu_count=1, registry=_Registry())
 
     with (
-        patch.object(mm, "registry", _Registry()),
         patch.object(
             ActiveModel,
             "probe_remote_health",
@@ -257,7 +254,7 @@ def test_external_remote_has_no_agent_lifecycle(tmp_path):
 
     _Client.calls = []
     active = ActiveModel("alias", dict(EXTERNAL), port=None, gpu=None)
-    with patch.object(mm.httpx, "Client", _Client):
+    with patch.object(active_model_mod.httpx, "Client", _Client):
         active.start()
         assert active.is_running()
         active.stop()
@@ -269,12 +266,12 @@ def test_external_remote_health_probe_reads_backend_health():
     active = ActiveModel("alias", dict(EXTERNAL), port=None, gpu=None)
     backend_url = "http://mangchi.tail.lost.plus:8001/health"
     _AsyncClient.calls = []
-    with patch.object(mm.httpx, "AsyncClient", _AsyncClient):
+    with patch.object(active_model_mod.httpx, "AsyncClient", _AsyncClient):
         _AsyncClient.responses = {backend_url: _AsyncResponse(status_code=200)}
         assert asyncio.run(active.probe_remote_health()) is True
-        _AsyncClient.responses = {backend_url: mm.httpx.ConnectError("refused")}
+        _AsyncClient.responses = {backend_url: httpx.ConnectError("refused")}
         assert asyncio.run(active.probe_remote_health()) is False
-        _AsyncClient.responses = {backend_url: mm.httpx.ReadTimeout("slow")}
+        _AsyncClient.responses = {backend_url: httpx.ReadTimeout("slow")}
         assert asyncio.run(active.probe_remote_health()) is None
     assert _AsyncClient.calls == [backend_url] * 3
 
@@ -283,7 +280,7 @@ def test_remote_eviction_flag_and_agent_refusal():
     _Client.calls, _Client.params = [], []
     active = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
     active.allow_evict = False
-    with patch.object(mm.httpx, "Client", _Client):
+    with patch.object(active_model_mod.httpx, "Client", _Client):
         active.start()
     assert _Client.params == [{"evict": "false"}]
 
@@ -291,7 +288,7 @@ def test_remote_eviction_flag_and_agent_refusal():
     _Client.response = _Response({"detail": "would unload another model"}, status_code=409)
     refused = ActiveModel("alias", dict(REMOTE), port=None, gpu=None)
     try:
-        with patch.object(mm.httpx, "Client", _Client):
+        with patch.object(active_model_mod.httpx, "Client", _Client):
             with pytest.raises(RuntimeError, match="would unload another model"):
                 refused.start()
     finally:
@@ -343,7 +340,7 @@ def test_hosted_remote_health_probe_lists_models_with_key(monkeypatch):
 
     _AsyncClient.calls = []
     _AsyncClient.responses = {models_url: _AsyncResponse(status_code=200)}
-    with patch.object(mm.httpx, "AsyncClient", _KeyedClient):
+    with patch.object(active_model_mod.httpx, "AsyncClient", _KeyedClient):
         assert asyncio.run(active.probe_remote_health()) is True
     assert _AsyncClient.calls == [models_url]
     assert seen[0]["authorization"] == "Bearer secret"
@@ -389,7 +386,7 @@ class _FallbackRegistry:
 
 
 @pytest.mark.parametrize("error", [
-    mm.httpx.ConnectError("refused"),
+    httpx.ConnectError("refused"),
     TimeoutError("not ready"),
 ])
 def test_unreachable_model_runs_on_its_fallback(error):
@@ -397,6 +394,7 @@ def test_unreachable_model_runs_on_its_fallback(error):
 
     manager = _FallbackManager()
     registry = _FallbackRegistry({"primary": dict(EXTERNAL, fallback=OPENCODE)})
+    tracker = deps.FallbackTracker()
 
     async def attempt(active):
         if active.cfg["remote-url"] == EXTERNAL["remote-url"]:
@@ -406,14 +404,25 @@ def test_unreachable_model_runs_on_its_fallback(error):
 
     hosted_url = "https://opencode.ai/zen/go/v1/chat/completions"
     request = type("Req", (), {"headers": {}})()
-    with patch.object(ep, "manager", manager), patch.object(ep, "registry", registry), \
-         patch.object(ep, "_fallback_until", {}), patch.object(ep.time, "monotonic", return_value=1000.0):
-        assert asyncio.run(ep._with_fallback("primary", request, attempt)) == hosted_url
+    with patch.object(deps.time, "monotonic", return_value=1000.0):
+        assert asyncio.run(
+            ep._with_fallback(
+                "primary", request, attempt, manager=manager, reg=registry, fallback_tracker=tracker
+            )
+        ) == hosted_url
         # Inside the hold the fallback serves directly; after it the model is tried again.
-        assert asyncio.run(ep._with_fallback("primary", request, attempt)) == hosted_url
+        assert asyncio.run(
+            ep._with_fallback(
+                "primary", request, attempt, manager=manager, reg=registry, fallback_tracker=tracker
+            )
+        ) == hosted_url
         assert manager.started == ["primary"]
-        ep.time.monotonic.return_value = 1000.0 + ep.FALLBACK_HOLD_SECONDS
-        assert asyncio.run(ep._with_fallback("primary", request, attempt)) == hosted_url
+        deps.time.monotonic.return_value = 1000.0 + deps.FALLBACK_HOLD_SECONDS
+        assert asyncio.run(
+            ep._with_fallback(
+                "primary", request, attempt, manager=manager, reg=registry, fallback_tracker=tracker
+            )
+        ) == hosted_url
     assert manager.started == ["primary", "primary"]
 
 
@@ -422,20 +431,27 @@ def test_unreachable_model_without_fallback_and_other_errors_raise():
 
     manager = _FallbackManager()
     registry = _FallbackRegistry({"lonely": dict(EXTERNAL), "primary": dict(EXTERNAL, fallback=OPENCODE)})
+    tracker = deps.FallbackTracker()
     request = type("Req", (), {"headers": {}})()
 
     async def unreachable(active):
-        raise mm.httpx.ConnectError("refused")
+        raise httpx.ConnectError("refused")
 
     async def broken(active):
-        raise mm.httpx.ReadError("dropped mid-reply")
+        raise httpx.ReadError("dropped mid-reply")
 
-    with patch.object(ep, "manager", manager), patch.object(ep, "registry", registry), \
-         patch.object(ep, "_fallback_until", {}):
-        with pytest.raises(mm.httpx.ConnectError):
-            asyncio.run(ep._with_fallback("lonely", request, unreachable))
-        with pytest.raises(mm.httpx.ReadError):
-            asyncio.run(ep._with_fallback("primary", request, broken))
+    with pytest.raises(httpx.ConnectError):
+        asyncio.run(
+            ep._with_fallback(
+                "lonely", request, unreachable, manager=manager, reg=registry, fallback_tracker=tracker
+            )
+        )
+    with pytest.raises(httpx.ReadError):
+        asyncio.run(
+            ep._with_fallback(
+                "primary", request, broken, manager=manager, reg=registry, fallback_tracker=tracker
+            )
+        )
     assert manager.started == ["lonely", "primary"]
 
 
@@ -444,8 +460,8 @@ def test_refused_model_with_fallback_does_not_wait_for_startup():
     active.remote_running = True
     health_url = "http://mangchi.tail.lost.plus:8001/health"
     _AsyncClient.calls = []
-    _AsyncClient.responses = {health_url: mm.httpx.ConnectError("refused")}
-    with patch.object(mm.httpx, "AsyncClient", _AsyncClient):
-        with pytest.raises(mm.httpx.ConnectError):
+    _AsyncClient.responses = {health_url: httpx.ConnectError("refused")}
+    with patch.object(active_model_mod.httpx, "AsyncClient", _AsyncClient):
+        with pytest.raises(httpx.ConnectError):
             asyncio.run(active.wait_ready(timeout=30))
     assert _AsyncClient.calls == [health_url]

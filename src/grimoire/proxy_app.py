@@ -12,17 +12,15 @@ so throughput scales with --workers past the single-process ceiling.
 """
 
 import asyncio
-import contextlib
+from contextlib import asynccontextmanager
 import copy
 import json
 import logging
 import os
 import re
 import urllib.parse
-import weakref
 from pathlib import Path
 
-import anyio
 import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
@@ -32,6 +30,13 @@ from grimoire.auth import AuthIdentity, authenticate_mcp_public, authenticate_pu
 from grimoire.proxy.client import init_proxy_client, close_proxy_client, get_proxy_client, send_while_connected
 from grimoire.proxy.llama import _backend_request_headers, _backend_response_headers
 from grimoire.proxy.routes_table import RouteTableReader
+from grimoire.proxy.streaming import (
+    ANTHROPIC_PING,
+    SSE_COMMENT_PING,
+    SSE_KEEPALIVE_SECONDS,
+    UpstreamStreamingResponse,
+    with_sse_keepalive as _with_sse_keepalive,
+)
 from grimoire.registry import registry
 from grimoire.request_log import request_log
 
@@ -42,28 +47,20 @@ MANAGER_URL = os.environ.get("GRIMOIRE_MANAGER_URL", "http://127.0.0.1:9000").rs
 # (chat/completions, responses, models, props, ...) forwards to the manager.
 STATELESS_SUFFIXES = {"embeddings", "rerank", "reranking"}
 
-# Cloudflare drops a proxied response that sends no bytes for ~120s, and a cold
-# prefill of a long prompt can stay silent longer than that. Silent event
-# streams get a ping this often: Anthropic's own ping event on /v1/messages,
-# an SSE comment (which every SSE client ignores) everywhere else.
-SSE_KEEPALIVE_SECONDS = 15.0
-ANTHROPIC_PING = b'event: ping\ndata: {"type": "ping"}\n\n'
-SSE_COMMENT_PING = b": ping\n\n"
 
-app = FastAPI(title="Grimoire Proxy", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    init_proxy_client()
+    try:
+        yield
+    finally:
+        await close_proxy_client()
+
+
+app = FastAPI(title="Grimoire Proxy", version="0.1.0", lifespan=lifespan)
 
 _routes = RouteTableReader()
 _rr: dict[str, int] = {}
-
-
-@app.on_event("startup")
-async def _startup():
-    init_proxy_client()
-
-
-@app.on_event("shutdown")
-async def _shutdown():
-    await close_proxy_client()
 
 
 def _next_replica(model: str, replicas: list[dict]) -> dict:
@@ -103,42 +100,6 @@ def _enforce_expected_identity(request: Request, identity: AuthIdentity) -> None
     expected = request.headers.get("x-grimoire-expected-sub")
     if expected is not None and expected != identity.sub:
         raise HTTPException(status_code=409, detail="Browser account changed; reload and retry")
-
-
-async def _with_sse_keepalive(chunks, ping, interval=SSE_KEEPALIVE_SECONDS):
-    """Yield `chunks`, inserting `ping` whenever the stream is silent for `interval`.
-
-    Pings go out only between events, so they never split an upstream event.
-    """
-    it = chunks.__aiter__()
-    pending = None
-    tail = b"\n\n"  # last bytes sent; an event may end across two chunks
-    try:
-        while True:
-            if pending is None:
-                pending = asyncio.ensure_future(it.__anext__())
-            done, _ = await asyncio.wait({pending}, timeout=interval)
-            if not done:
-                if tail.endswith((b"\n\n", b"\r\n\r\n")):
-                    yield ping
-                continue
-            task, pending = pending, None
-            try:
-                chunk = task.result()
-            except StopAsyncIteration:
-                return
-            tail = (tail + chunk)[-4:]
-            yield chunk
-    finally:
-        if pending is not None:
-            pending.cancel()
-            # Shield awaiting the cancelled reader: when Starlette cancels
-            # StreamingResponse on client disconnect, an unshielded await
-            # exits immediately before httpcore finishes closing the upstream
-            # socket, leaving the manager and backend request running.
-            with anyio.CancelScope(shield=True):
-                with contextlib.suppress(BaseException):
-                    await pending
 
 
 _CHAT_RUN_START_PATH_RE = re.compile(r"^history/[^/]+/runs$")
@@ -225,7 +186,7 @@ async def _forward_to_upstream(
     chunks = upstream.aiter_raw()
     if upstream.headers.get("content-type", "").startswith("text/event-stream"):
         ping = ANTHROPIC_PING if path.rstrip("/").endswith("v1/messages") else SSE_COMMENT_PING
-        chunks = _with_sse_keepalive(chunks, ping)
+        chunks = _with_sse_keepalive(chunks, ping, interval=SSE_KEEPALIVE_SECONDS)
 
     async def body_iter():
         try:
@@ -239,20 +200,25 @@ async def _forward_to_upstream(
             if record is not None:
                 record.finish("error", type(exc).__name__)
             raise
-        finally:
-            if record is not None:
-                record.finish("cancelled")
-            with anyio.CancelScope(shield=True):
-                try:
-                    await chunks.aclose()
-                finally:
-                    await upstream.aclose()
 
-    response = StreamingResponse(body_iter(), status_code=upstream.status_code, headers=response_headers)
-    if record is not None:
-        # A client that leaves before the first chunk never starts body_iter.
-        weakref.finalize(response, record.finish, "cancelled")
-    return response
+    async def _close():
+        if record is not None:
+            record.finish("cancelled")
+        try:
+            aclose = getattr(chunks, "aclose", None)
+            if callable(aclose):
+                res = aclose()
+                if asyncio.iscoroutine(res):
+                    await res
+        finally:
+            await upstream.aclose()
+
+    return UpstreamStreamingResponse(
+        body_iter(),
+        on_close=_close,
+        status_code=upstream.status_code,
+        headers=response_headers,
+    )
 
 
 async def _forward_to_manager(
@@ -303,16 +269,9 @@ async def _forward_public_to_chat_server(request: Request, path: str) -> Streami
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="Chat server unavailable") from exc
 
-    async def body_iter():
-        try:
-            async for chunk in upstream.aiter_raw():
-                yield chunk
-        finally:
-            with anyio.CancelScope(shield=True):
-                await upstream.aclose()
-
-    return StreamingResponse(
-        body_iter(),
+    return UpstreamStreamingResponse(
+        upstream.aiter_raw(),
+        on_close=upstream.aclose,
         status_code=upstream.status_code,
         headers=_backend_response_headers(upstream.headers),
     )
@@ -365,16 +324,12 @@ async def proxy_v1(request: Request, path: str):
         logger.error(f"backend {backend['port']} unavailable: {e}")
         raise HTTPException(status_code=502, detail="Model server unavailable")
 
-    async def body_iter():
-        try:
-            async for chunk in upstream.aiter_raw():
-                yield chunk
-        finally:
-            with anyio.CancelScope(shield=True):
-                await upstream.aclose()
-
-    return StreamingResponse(body_iter(), status_code=upstream.status_code,
-                             headers=_backend_response_headers(upstream.headers))
+    return UpstreamStreamingResponse(
+        upstream.aiter_raw(),
+        on_close=upstream.aclose,
+        status_code=upstream.status_code,
+        headers=_backend_response_headers(upstream.headers),
+    )
 
 
 @app.get("/health")

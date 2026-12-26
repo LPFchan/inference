@@ -1,7 +1,6 @@
 """Tests for the Spark request log and its hook in the public proxy."""
 
 import asyncio
-import gc
 import json
 import os
 import sqlite3
@@ -170,10 +169,9 @@ def test_client_leaving_before_the_first_chunk_closes_the_record(monkeypatch, lo
         response = await proxy_app._forward_to_manager(_request(), "v1/chat/completions", b'{"model":"spark"}', ALICE)
         assert log._open[0].end is None
         await response.body_iterator.aclose()
+        assert log._open[0].end[0] == "cancelled"
 
     asyncio.run(abandon())
-    gc.collect()
-    assert log._open[0].end[0] == "cancelled"
 
 
 def _log(log, *turns, sub="u-1", path="v1/chat/completions"):

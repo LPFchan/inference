@@ -217,7 +217,7 @@ class ResidencyManager:
         if r.container:
             return self._container_running(r.container)
         if r.pgid is None:
-            return r.process.poll() is None
+            return r.process is not None and r.process.poll() is None
         try:
             os.killpg(r.pgid, 0)
             return True
@@ -312,7 +312,7 @@ class ResidencyManager:
         deadline = time.time() + timeout
         while True:
             self._reap_launcher(r)
-            if not self._group_alive(r):
+            if not await asyncio.to_thread(self._group_alive, r):
                 return True
             if time.time() >= deadline:
                 return False
@@ -341,15 +341,15 @@ class ResidencyManager:
 
     async def _reap_container(self, r: Resident) -> None:
         """Stop+remove the model's container, confirming it is gone."""
+        assert r.container is not None
         name = r.container
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._stop_container, name, int(STOP_TIMEOUT_S))
+        await asyncio.to_thread(self._stop_container, name, int(STOP_TIMEOUT_S))
         deadline = time.time() + STOP_TIMEOUT_S + 15
-        while self._container_running(name):
+        while await asyncio.to_thread(self._container_running, name):
             if time.time() >= deadline:
                 raise RuntimeError(f"container '{name}' would not stop")
             await asyncio.sleep(0.5)
-        await loop.run_in_executor(None, self._remove_container, name)
+        await asyncio.to_thread(self._remove_container, name)
 
     def _ensure_stop_task(self, name: str) -> "asyncio.Task":
         """Return the single in-flight stop task for name, creating it if needed.
@@ -467,9 +467,7 @@ class ResidencyManager:
                     # path. Waiting a normal 60 seconds here would let a CUDA
                     # allocation continue pushing the unified-memory host.
                     if r.container:
-                        loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(
-                            None,
+                        await asyncio.to_thread(
                             self._stop_container,
                             r.container,
                             STARTUP_ABORT_TIMEOUT_S,
@@ -488,11 +486,14 @@ class ResidencyManager:
                 # container instead of treating the launcher exit as failure.
                 now = time.time()
                 if now >= next_health_probe:
-                    if not self._group_alive(r):
+                    if not await asyncio.to_thread(self._group_alive, r):
                         if r.container:
-                            exit_detail = self._container_exit_detail(r.container)
+                            exit_detail = await asyncio.to_thread(
+                                self._container_exit_detail, r.container
+                            )
                         else:
-                            exit_detail = f"exit={r.process.returncode}"
+                            rc = r.process.returncode if r.process is not None else None
+                            exit_detail = f"exit={rc}"
                         raise HTTPException(
                             status_code=500,
                             detail=f"vLLM for '{r.name}' exited during startup ({exit_detail})",
@@ -545,7 +546,7 @@ class ResidencyManager:
                 raise HTTPException(status_code=404, detail=f"unknown model '{name}'")
             if name in self.resident:
                 r = self.resident[name]
-                if self._group_alive(r):
+                if await asyncio.to_thread(self._group_alive, r):
                     r.last_used = time.time()
                     return {"name": name, "status": "already-resident", "port": r.port}
                 logger.warning("discarding dead resident %s before reload", name)
@@ -565,14 +566,45 @@ class ResidencyManager:
                 # Clear any stale container with our name from a prior run, then
                 # launch. docker run -d returns immediately; the tracked entity
                 # is the named container, not the (already-exited) CLI process.
-                self._remove_container(f"mangchi-vllm-{name}")
+                await asyncio.to_thread(self._remove_container, f"mangchi-vllm-{name}")
             proc = subprocess.Popen(cmd, env=env, start_new_session=True)
             if spec.vllm_docker_image:
                 pgid = None
                 container = f"mangchi-vllm-{name}"
-                rc = proc.wait()
+                try:
+                    rc = await asyncio.to_thread(proc.wait)
+                except BaseException:
+                    # Unload/shutdown cancelled the load before the resident was
+                    # registered: ensure the docker CLI exits and reap any
+                    # container it already created before releasing self._lock.
+                    def _settle_launcher() -> None:
+                        if proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                            try:
+                                proc.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                                proc.wait()
+
+                    await asyncio.to_thread(_settle_launcher)
+                    stub = Resident(
+                        name=name,
+                        spec=spec,
+                        process=None,
+                        port=spec.port,
+                        pgid=None,
+                        container=container,
+                    )
+                    await self._reap_container(stub)
+                    raise
                 if rc != 0:
-                    self._remove_container(container)
+                    await asyncio.to_thread(self._remove_container, container)
                     raise HTTPException(
                         status_code=500,
                         detail=f"docker run for '{name}' failed (rc={rc})",
@@ -633,9 +665,10 @@ class ResidencyManager:
         """
         for name, spec in self.specs.items():
             container = f"mangchi-vllm-{name}"
-            if not self._container_running(container):
+            if not await asyncio.to_thread(self._container_running, container):
                 continue
             if await self._probe_health(spec.port):
+                started_at = await asyncio.to_thread(self._container_started_at, container)
                 r = Resident(
                     name=name,
                     spec=spec,
@@ -643,7 +676,7 @@ class ResidencyManager:
                     port=spec.port,
                     container=container,
                     status="loaded",
-                    started_at=self._container_started_at(container),
+                    started_at=started_at,
                 )
                 self.resident[name] = r
                 logger.info(
@@ -656,8 +689,8 @@ class ResidencyManager:
             logger.warning(
                 "container for '%s' is running but not serving; stopping it", name
             )
-            self._stop_container(container, STOP_TIMEOUT_S)
-            self._remove_container(container)
+            await asyncio.to_thread(self._stop_container, container, int(STOP_TIMEOUT_S))
+            await asyncio.to_thread(self._remove_container, container)
 
     async def _probe_health(self, port: int) -> bool:
         try:
@@ -676,24 +709,41 @@ class ResidencyManager:
         except ValueError:
             return time.time()
 
+    @staticmethod
+    def _resident_payload(
+        r: Resident,
+        *,
+        alive: bool,
+        pid: Optional[int],
+        status: str,
+        min_host_available_gib: Optional[float],
+    ) -> dict:
+        return {
+            "name": r.name,
+            "port": r.port,
+            "pid": pid,
+            "alive": alive,
+            "status": status,
+            "pinned": r.spec.pinned,
+            "resident_gb": r.spec.resident_gb,
+            "min_host_available_gib": (
+                round(min_host_available_gib, 2)
+                if min_host_available_gib is not None
+                else None
+            ),
+            "uptime_s": round(time.time() - r.started_at, 1),
+            "url": f"http://127.0.0.1:{r.port}/v1",
+        }
+
     def status(self, name: Optional[str] = None) -> dict:
         def one(r: Resident) -> dict:
-            return {
-                "name": r.name,
-                "port": r.port,
-                "pid": _pid_of(r),
-                "alive": self._group_alive(r),
-                "status": r.status,
-                "pinned": r.spec.pinned,
-                "resident_gb": r.spec.resident_gb,
-                "min_host_available_gib": (
-                    round(r.min_host_available_gib, 2)
-                    if r.min_host_available_gib is not None
-                    else None
-                ),
-                "uptime_s": round(time.time() - r.started_at, 1),
-                "url": f"http://127.0.0.1:{r.port}/v1",
-            }
+            return self._resident_payload(
+                r,
+                alive=self._group_alive(r),
+                pid=_pid_of(r),
+                status=r.status,
+                min_host_available_gib=r.min_host_available_gib,
+            )
 
         if name is not None:
             r = self.resident.get(name)
@@ -710,6 +760,60 @@ class ResidencyManager:
             "host_memory_floor_gib": self.memory_floor_gib,
             "registered": sorted(self.specs.keys()),
             "resident": [one(r) for r in self.resident.values()],
+        }
+
+    async def status_async(self, name: Optional[str] = None) -> dict:
+        """Snapshot resident state on the event loop, then offload blocking probes."""
+        if name is not None:
+            r = self.resident.get(name)
+            if not r:
+                return {"name": name, "resident": False, "registered": name in self.specs}
+            pid = _pid_of(r)
+            status = r.status
+            min_avail = r.min_host_available_gib
+            alive = await asyncio.to_thread(self._group_alive, r)
+            d = self._resident_payload(
+                r,
+                alive=alive,
+                pid=pid,
+                status=status,
+                min_host_available_gib=min_avail,
+            )
+            d["resident"] = True
+            return d
+
+        snapshots = [
+            (r, _pid_of(r), r.status, r.min_host_available_gib)
+            for r in list(self.resident.values())
+        ]
+        used_gib = sum(r.spec.resident_gb for r, _, _, _ in snapshots)
+        free_gib = self.budget_gib - used_gib
+        registered = sorted(self.specs.keys())
+
+        def probe() -> tuple[float, list[bool]]:
+            return (
+                self._available_gib(),
+                [self._group_alive(r) for r, _, _, _ in snapshots],
+            )
+
+        host_avail, alives = await asyncio.to_thread(probe)
+        return {
+            "budget_gib": self.budget_gib,
+            "used_gib": round(used_gib, 2),
+            "free_gib": round(free_gib, 2),
+            "host_available_gib": round(host_avail, 2),
+            "host_memory_floor_gib": self.memory_floor_gib,
+            "registered": registered,
+            "resident": [
+                self._resident_payload(
+                    r,
+                    alive=alive,
+                    pid=pid,
+                    status=status,
+                    min_host_available_gib=min_avail,
+                )
+                for (r, pid, status, min_avail), alive in zip(snapshots, alives)
+            ],
         }
 
     async def shutdown(self) -> None:
@@ -776,11 +880,11 @@ def create_app(manager: Optional[ResidencyManager] = None) -> FastAPI:
 
     @app.get("/models/{name}/status")
     async def model_status(name: str):
-        return mgr.status(name)
+        return await mgr.status_async(name)
 
     @app.get("/status")
     async def global_status():
-        return mgr.status()
+        return await mgr.status_async()
 
     @app.get("/healthz")
     async def healthz():
