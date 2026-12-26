@@ -363,8 +363,9 @@ async def _proxy_chat(
         client = get_proxy_client()
         needs_slot_guard = validated_conversation_id is not None and supports_kv_slots
         if needs_slot_guard:
-            slot_guard = _slot_lock(active)
-            await slot_guard.acquire()
+            lock = _slot_lock(active)
+            await lock.acquire()
+            slot_guard = lock
 
         payload = await active_plugins.before_backend_request(
             payload, requested_name, model_cfg, backend_model_id, client, url, headers

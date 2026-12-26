@@ -678,24 +678,41 @@ class ResidencyManager:
         except ValueError:
             return time.time()
 
+    @staticmethod
+    def _resident_payload(
+        r: Resident,
+        *,
+        alive: bool,
+        pid: Optional[int],
+        status: str,
+        min_host_available_gib: Optional[float],
+    ) -> dict:
+        return {
+            "name": r.name,
+            "port": r.port,
+            "pid": pid,
+            "alive": alive,
+            "status": status,
+            "pinned": r.spec.pinned,
+            "resident_gb": r.spec.resident_gb,
+            "min_host_available_gib": (
+                round(min_host_available_gib, 2)
+                if min_host_available_gib is not None
+                else None
+            ),
+            "uptime_s": round(time.time() - r.started_at, 1),
+            "url": f"http://127.0.0.1:{r.port}/v1",
+        }
+
     def status(self, name: Optional[str] = None) -> dict:
         def one(r: Resident) -> dict:
-            return {
-                "name": r.name,
-                "port": r.port,
-                "pid": _pid_of(r),
-                "alive": self._group_alive(r),
-                "status": r.status,
-                "pinned": r.spec.pinned,
-                "resident_gb": r.spec.resident_gb,
-                "min_host_available_gib": (
-                    round(r.min_host_available_gib, 2)
-                    if r.min_host_available_gib is not None
-                    else None
-                ),
-                "uptime_s": round(time.time() - r.started_at, 1),
-                "url": f"http://127.0.0.1:{r.port}/v1",
-            }
+            return self._resident_payload(
+                r,
+                alive=self._group_alive(r),
+                pid=_pid_of(r),
+                status=r.status,
+                min_host_available_gib=r.min_host_available_gib,
+            )
 
         if name is not None:
             r = self.resident.get(name)
@@ -712,6 +729,60 @@ class ResidencyManager:
             "host_memory_floor_gib": self.memory_floor_gib,
             "registered": sorted(self.specs.keys()),
             "resident": [one(r) for r in self.resident.values()],
+        }
+
+    async def status_async(self, name: Optional[str] = None) -> dict:
+        """Snapshot resident state on the event loop, then offload blocking probes."""
+        if name is not None:
+            r = self.resident.get(name)
+            if not r:
+                return {"name": name, "resident": False, "registered": name in self.specs}
+            pid = _pid_of(r)
+            status = r.status
+            min_avail = r.min_host_available_gib
+            alive = await asyncio.to_thread(self._group_alive, r)
+            d = self._resident_payload(
+                r,
+                alive=alive,
+                pid=pid,
+                status=status,
+                min_host_available_gib=min_avail,
+            )
+            d["resident"] = True
+            return d
+
+        snapshots = [
+            (r, _pid_of(r), r.status, r.min_host_available_gib)
+            for r in list(self.resident.values())
+        ]
+        used_gib = sum(r.spec.resident_gb for r, _, _, _ in snapshots)
+        free_gib = self.budget_gib - used_gib
+        registered = sorted(self.specs.keys())
+
+        def probe() -> tuple[float, list[bool]]:
+            return (
+                self._available_gib(),
+                [self._group_alive(r) for r, _, _, _ in snapshots],
+            )
+
+        host_avail, alives = await asyncio.to_thread(probe)
+        return {
+            "budget_gib": self.budget_gib,
+            "used_gib": round(used_gib, 2),
+            "free_gib": round(free_gib, 2),
+            "host_available_gib": round(host_avail, 2),
+            "host_memory_floor_gib": self.memory_floor_gib,
+            "registered": registered,
+            "resident": [
+                self._resident_payload(
+                    r,
+                    alive=alive,
+                    pid=pid,
+                    status=status,
+                    min_host_available_gib=min_avail,
+                )
+                for (r, pid, status, min_avail), alive in zip(snapshots, alives)
+            ],
         }
 
     async def shutdown(self) -> None:
@@ -778,11 +849,11 @@ def create_app(manager: Optional[ResidencyManager] = None) -> FastAPI:
 
     @app.get("/models/{name}/status")
     async def model_status(name: str):
-        return await asyncio.to_thread(mgr.status, name)
+        return await mgr.status_async(name)
 
     @app.get("/status")
     async def global_status():
-        return await asyncio.to_thread(mgr.status)
+        return await mgr.status_async()
 
     @app.get("/healthz")
     async def healthz():

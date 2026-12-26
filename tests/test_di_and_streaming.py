@@ -270,3 +270,88 @@ def test_mangchi_agent_docker_calls_do_not_block_event_loop(monkeypatch):
     ticks = asyncio.run(scenario())
     assert ticks >= 3
     assert called_threads and all(tid != main_tid for tid in called_threads)
+
+
+def test_llama_slot_guard_cancel_while_waiting_does_not_release_other_owner(monkeypatch):
+    """Cancelling a chat request queued on the KV-slot lock must not release the current owner's lock."""
+    from grimoire.proxy import llama as llama_proxy
+
+    class FakeActive:
+        name = "test-model"
+        backend_type = "llama"
+        supports_kv_slots = True
+        cfg = {"ctx-size": 4096}
+        port = 8080
+        inflight = 0
+
+        async def get_backend_model_id(self):
+            return "test-model"
+
+    active = FakeActive()
+    monkeypatch.setattr(llama_proxy, "_kv_store", lambda _a: object())
+    monkeypatch.setattr(llama_proxy, "get_proxy_client", lambda: object())
+    monkeypatch.setattr(llama_proxy.plugin_manager, "before_request", lambda p, *a: p)
+
+    async def scenario():
+        lock = llama_proxy._slot_lock(active)
+        await lock.acquire()
+        try:
+            waiter = asyncio.create_task(
+                llama_proxy._proxy_chat(
+                    active.name,
+                    {"model": active.name, "messages": [{"role": "user", "content": "hi"}], "stream": True},
+                    active,
+                    user_hash="u1",
+                    conversation_id="conv-queued",
+                )
+            )
+            # Let waiter reach `await lock.acquire()`.
+            await asyncio.sleep(0.02)
+            assert waiter.done() is False
+            assert lock.locked() is True
+            assert active.inflight == 1
+
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+
+            # Original owner's lock must still be held and releasable without RuntimeError.
+            assert lock.locked() is True
+            assert active.inflight == 0
+        finally:
+            lock.release()
+        assert lock.locked() is False
+
+    asyncio.run(scenario())
+
+
+def test_mangchi_agent_status_async_snapshots_residents_across_concurrent_mutation(monkeypatch):
+    """status_async must snapshot mgr.resident on the event loop so concurrent dict mutations cannot raise."""
+    spec_a = LaunchSpec(model_path="/models/a", resident_gb=10, port=8005, vllm_docker_image="vllm:test")
+    spec_b = LaunchSpec(model_path="/models/b", resident_gb=12, port=8006, vllm_docker_image="vllm:test")
+    mgr = ResidencyManager({"a": spec_a, "b": spec_b}, budget_gib=100, available_gib=lambda: 80.0)
+    mgr.resident["a"] = Resident(name="a", spec=spec_a, process=None, port=8005, container="mangchi-vllm-a")
+    mgr.resident["b"] = Resident(name="b", spec=spec_b, process=None, port=8006, container="mangchi-vllm-b")
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_alive(_r):
+        started.set()
+        release.wait(timeout=2.0)
+        return True
+
+    monkeypatch.setattr(mgr, "_group_alive", slow_alive)
+
+    async def scenario():
+        task = asyncio.create_task(mgr.status_async())
+        await asyncio.to_thread(started.wait, 2.0)
+        # Mutate mgr.resident on the event loop while worker thread runs blocking probes.
+        mgr.resident.pop("b")
+        release.set()
+        result = await task
+        assert result["used_gib"] == 22.0
+        assert sorted(r["name"] for r in result["resident"]) == ["a", "b"]
+        assert all(r["alive"] is True for r in result["resident"])
+
+    asyncio.run(scenario())
