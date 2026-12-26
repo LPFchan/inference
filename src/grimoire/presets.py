@@ -1,14 +1,12 @@
 """Preset manager — named GPU model configurations with activation, locking, and boot restore."""
 
+import asyncio
 import copy
 import json
 import logging
 import os
-from typing import Optional
 
-import asyncio
-
-from grimoire.registry import BACKEND_VLLM_REMOTE, ModelRegistry
+from grimoire.registry import BACKEND_VLLM_REMOTE
 
 logger = logging.getLogger(__name__)
 

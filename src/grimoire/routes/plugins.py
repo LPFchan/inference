@@ -49,14 +49,56 @@ PLUGINS_HTML = """<!doctype html>
   <div class="grid" id="plugin-grid"></div>
 </div>
 <script>
-async function load(){try{const r=await fetch('/stats/plugins');if(!r.ok)throw new Error(r.status);const p=await r.json(),g=document.getElementById('plugin-grid');g.innerHTML='';if(p.length===0){g.innerHTML='<div class="empty">No plugins loaded.</div>';return}p.forEach(pl=>{const c=document.createElement('div');c.className='card';c.innerHTML=\`
-  <div class="card-header">
-    <span class="card-name">\${pl.name}</span>
-    <span class="badge \${pl.enabled?'badge-on':'badge-off'}">\${pl.enabled?'Active':'Disabled'}</span>
-  </div>
-  <div class="card-desc">\${pl.description}</div>
-  <span class="card-key">\${pl.key}</span>
-\`;g.appendChild(c)})}catch(e){document.getElementById('plugin-grid').innerHTML='<div class="empty">Failed to load plugins: '+e.message+'</div>'}}load()
+async function load() {
+  const grid = document.getElementById('plugin-grid');
+  const setEmpty = (msg) => {
+    const empty = document.createElement('div');
+    empty.className = 'empty';
+    empty.textContent = msg;
+    grid.replaceChildren(empty);
+  };
+  try {
+    const r = await fetch('/stats/plugins');
+    if (!r.ok) throw new Error(String(r.status));
+    const plugins = await r.json();
+    if (!Array.isArray(plugins) || plugins.length === 0) {
+      setEmpty('No plugins loaded.');
+      return;
+    }
+    const cards = plugins.map((pl) => {
+      const card = document.createElement('div');
+      card.className = 'card';
+
+      const header = document.createElement('div');
+      header.className = 'card-header';
+
+      const name = document.createElement('span');
+      name.className = 'card-name';
+      name.textContent = pl.name ?? '';
+
+      const badge = document.createElement('span');
+      badge.className = 'badge ' + (pl.enabled ? 'badge-on' : 'badge-off');
+      badge.textContent = pl.enabled ? 'Active' : 'Disabled';
+
+      header.append(name, badge);
+
+      const desc = document.createElement('div');
+      desc.className = 'card-desc';
+      desc.textContent = pl.description ?? '';
+
+      const key = document.createElement('span');
+      key.className = 'card-key';
+      key.textContent = pl.key ?? '';
+
+      card.append(header, desc, key);
+      return card;
+    });
+    grid.replaceChildren(...cards);
+  } catch (e) {
+    setEmpty('Failed to load plugins: ' + (e && e.message ? e.message : String(e)));
+  }
+}
+load();
 </script>
 </body>
 </html>"""

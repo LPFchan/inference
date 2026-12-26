@@ -14,8 +14,6 @@ Alternatively, run each config manually with the curl commands below.
 
 import argparse
 import json
-import subprocess
-import sys
 import time
 import urllib.request
 

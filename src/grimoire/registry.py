@@ -5,17 +5,19 @@ import json
 import logging
 import os
 import re
-import struct
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Optional
-from urllib.parse import urlsplit
 
-from grimoire import config
 from grimoire.chat_template import (
     configured_reasoning_capability,
     vllm_remote_reasoning_capability,
+)
+from grimoire.schemas import (
+    BACKEND_LLAMA,
+    BACKEND_VLLM_REMOTE,
+    validate_model_config,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,8 +28,6 @@ DEFAULT_REGISTRY_SEED_PATH = "/etc/grimoire/models.json"
 REGISTRY_PATH = os.environ.get("GRIMOIRE_REGISTRY_PATH", DEFAULT_REGISTRY_PATH)
 REGISTRY_SEED_PATH = os.environ.get("GRIMOIRE_REGISTRY_SEED_PATH", DEFAULT_REGISTRY_SEED_PATH)
 
-BACKEND_LLAMA = "llama"
-BACKEND_VLLM_REMOTE = "vllm-remote"
 DEFAULT_MODEL_SLUG = "default"
 
 
@@ -67,23 +67,7 @@ _GGUF_FIXED_VALUE_SIZES = {
 
 def _get_backend(cfg: dict) -> str:
     """Get the backend type for a model config. Defaults to llama."""
-    return cfg.get("backend", "llama")
-
-
-def _valid_remote_base_url(value: object, allow_path: bool = False) -> bool:
-    """A credential-free HTTP(S) origin; with ``allow_path``, a hosted API's base path too."""
-    if not isinstance(value, str) or not value:
-        return False
-    parsed = urlsplit(value)
-    return (
-        parsed.scheme in {"http", "https"}
-        and bool(parsed.hostname)
-        and parsed.username is None
-        and parsed.password is None
-        and (allow_path or parsed.path in {"", "/"})
-        and not parsed.query
-        and not parsed.fragment
-    )
+    return cfg.get("backend", BACKEND_LLAMA)
 
 
 def resolve_path(cfg: dict, key: str) -> Optional[str]:
@@ -483,114 +467,20 @@ class ModelRegistry:
         if not cfg:
             return False, f"Model '{model_name}' not found"
 
-        backend = _get_backend(cfg)
-        if backend == BACKEND_LLAMA:
-            if not cfg.get("file"):
-                return False, "Missing 'file' field"
-            model_path = os.path.join(MODELS_DIR, cfg["file"])
+        try:
+            parsed = validate_model_config(
+                cfg,
+                gpu_count=gpu_count,
+                fixed_gpu=self.get_fixed_gpu(model_name),
+                family_defaults_getter=self.get_family_defaults,
+            )
+        except ValueError as exc:
+            return False, str(exc)
+
+        if parsed.backend == BACKEND_LLAMA and parsed.file:
+            model_path = os.path.join(MODELS_DIR, parsed.file)
             if not os.path.exists(model_path):
                 return False, f"Model file not found at {model_path}"
-            spec_type = cfg.get("speculative-type")
-            if spec_type and spec_type not in config.SUPPORTED_SPECULATIVE_TYPES:
-                supported = ", ".join(sorted(config.SUPPORTED_SPECULATIVE_TYPES))
-                return False, (
-                    f"Unsupported speculative-type '{spec_type}' "
-                    f"(supported: {supported})"
-                )
-            for field in config.RETIRED_MODEL_FIELDS:
-                if cfg.get(field):
-                    return False, f"'{field}' is no longer supported"
-        elif backend == BACKEND_VLLM_REMOTE:
-            if not _valid_remote_base_url(cfg.get("remote-url"), allow_path=True):
-                return False, "'remote-url' must be a credential-free HTTP(S) URL"
-            for field in ("remote-api-key-env", "remote-session-header"):
-                if field in cfg and (not isinstance(cfg[field], str) or not cfg[field]):
-                    return False, f"'{field}' must be a non-empty string"
-            # Without a residency agent the remote is kept running externally.
-            if cfg.get("remote-agent-url") is not None:
-                if not _valid_remote_base_url(cfg["remote-agent-url"]):
-                    return False, "'remote-agent-url' must be a credential-free HTTP(S) origin"
-                if not isinstance(cfg.get("remote-model-id"), str) or not cfg["remote-model-id"]:
-                    return False, "Missing 'remote-model-id' field"
-            incompatible = [
-                field for field in ("file", "cpu-only", "gpu-ids", "vram-budget-mib")
-                if cfg.get(field)
-            ]
-            if incompatible:
-                return False, f"Remote backend is incompatible with {', '.join(incompatible)}"
-            if self.get_fixed_gpu(model_name) is not None:
-                return False, "Remote backend cannot use a grimoire GPU pin"
-        else:
-            return False, f"Unknown backend '{backend}'"
-
-        fallback = cfg.get("fallback")
-        if fallback is not None:
-            # The fallback overlays an always-up remote on this entry: no agent, no load.
-            backend_cfg = {key: value for key, value in cfg.items() if key != "fallback"}
-            backend_cfg.update(fallback if isinstance(fallback, dict) else {})
-            if (
-                not isinstance(fallback, dict)
-                or _get_backend(backend_cfg) != BACKEND_VLLM_REMOTE
-                or backend_cfg.get("remote-agent-url") is not None
-                or not _valid_remote_base_url(backend_cfg.get("remote-url"), allow_path=True)
-            ):
-                return False, "'fallback' must give an agentless remote's fields, such as 'remote-url'"
-
-        fixed_gpu = self.get_fixed_gpu(model_name)
-        if fixed_gpu is not None:
-            if isinstance(fixed_gpu, bool) or not isinstance(fixed_gpu, int) or fixed_gpu < 0:
-                return False, f"Invalid pinned GPU ID for '{model_name}': {fixed_gpu}"
-            if gpu_count is not None and fixed_gpu >= gpu_count:
-                return False, f"Pinned GPU {fixed_gpu} is outside available range 0-{gpu_count - 1}"
-
-        gpu_ids = cfg.get("gpu-ids")
-        if gpu_ids is not None:
-            if not isinstance(gpu_ids, list) or len(gpu_ids) < 2:
-                return False, f"'gpu-ids' for '{model_name}' must contain at least two GPU IDs"
-            if any(isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0 for gpu in gpu_ids):
-                return False, f"'gpu-ids' for '{model_name}' must contain non-negative integers"
-            if len(set(gpu_ids)) != len(gpu_ids):
-                return False, f"'gpu-ids' for '{model_name}' must not contain duplicates"
-            if gpu_count is not None and any(gpu >= gpu_count for gpu in gpu_ids):
-                return False, f"'gpu-ids' for '{model_name}' contains a GPU outside range 0-{gpu_count - 1}"
-            incompatible = []
-            if cfg.get("cpu-only"):
-                incompatible.append("cpu-only")
-            if cfg.get("vram-budget-mib") is not None:
-                incompatible.append("vram-budget-mib")
-            if incompatible:
-                return False, f"'gpu-ids' for '{model_name}' is incompatible with {', '.join(incompatible)}"
-            if fixed_gpu is not None and fixed_gpu != gpu_ids[0]:
-                return False, (
-                    f"Pinned GPU {fixed_gpu} for '{model_name}' must equal primary "
-                    f"gpu-ids[0] ({gpu_ids[0]})"
-                )
-            try:
-                from grimoire.model_manager import GpuPlacement, validate_multi_gpu_selectors
-                validate_multi_gpu_selectors(
-                    cfg,
-                    GpuPlacement(tuple(gpu_ids)),
-                    family_defaults_getter=self.get_family_defaults,
-                )
-            except ValueError as exc:
-                return False, str(exc)
-
-        # A malformed vram-budget-mib (string/float/<=0) would otherwise be
-        # silently coerced to None by the allocator and revert the model to
-        # exclusive one-per-GPU — surface it as a config error instead.
-        budget = cfg.get("vram-budget-mib")
-        if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0):
-            return False, f"'vram-budget-mib' for '{model_name}' must be a positive integer, got {budget!r}"
-
-        accounts = cfg.get("accounts")
-        if accounts is not None and not (
-            isinstance(accounts, list) and accounts and all(isinstance(sub, str) and sub for sub in accounts)
-        ):
-            return False, f"'accounts' for '{model_name}' must be a non-empty array of auth.lost.plus account ids"
-
-        api_only = cfg.get("api-only")
-        if api_only is not None and not isinstance(api_only, bool):
-            return False, f"'api-only' for '{model_name}' must be a boolean"
 
         return True, "OK"
 

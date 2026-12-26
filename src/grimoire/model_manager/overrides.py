@@ -6,13 +6,13 @@ import math
 import sys
 
 from grimoire.registry import BACKEND_VLLM_REMOTE
+from grimoire.schemas import validate_gpu_placement
 from grimoire.model_manager.placement import (
     GpuPlacement,
     RuntimeModelOverride,
     _PIN_INHERIT,
     _PIN_UNPINNED,
     effective_extra_args,
-    validate_multi_gpu_selectors,
 )
 
 
@@ -101,24 +101,13 @@ class _RuntimeOverridesMixin:
         }
 
     def _validate_effective_config(self, model_name, cfg):
-        gpu_ids = cfg.get("gpu-ids")
-        if gpu_ids is None:
+        if cfg.get("gpu-ids") is None:
             return
-        placement = GpuPlacement(tuple(gpu_ids))
-        if len(gpu_ids) < 2:
-            raise ValueError("gpu_ids must contain at least two GPU IDs")
-        if any(gpu >= self.gpu_count for gpu in gpu_ids):
-            raise ValueError(f"gpu_ids contains a GPU outside range 0-{self.gpu_count - 1}")
-        incompatible = []
-        for field in ("cpu-only", "vram-budget-mib"):
-            if cfg.get(field):
-                incompatible.append(field)
-        if incompatible:
-            raise ValueError(f"gpu_ids is incompatible with {', '.join(incompatible)}")
-        pin = self.effective_fixed_gpu(model_name)
-        if pin is not None and pin != placement.primary:
-            raise ValueError(f"Pinned GPU {pin} must equal primary gpu_ids[0] ({placement.primary})")
-        validate_multi_gpu_selectors(cfg, placement)
+        validate_gpu_placement(
+            cfg,
+            gpu_count=self.gpu_count,
+            fixed_gpu=self.effective_fixed_gpu(model_name),
+        )
 
     def _require_manual_control(self):
         if self.preset_lock is not None and not self.preset_allows_manual_control:

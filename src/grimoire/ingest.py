@@ -6,30 +6,14 @@ import socket
 import urllib.parse
 import urllib.request
 
+from grimoire.config import env_bool, env_int
+
 DEFAULT_MAX_BYTES = 80 * 1024 * 1024 * 1024
 CHUNK_SIZE = 1024 * 1024
 
-
-def _env_bool(name, default=False):
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.lower() in {"1", "true", "yes", "on"}
-
-
-def _env_int(name, default):
-    value = os.environ.get(name)
-    if not value:
-        return default
-    try:
-        return int(value)
-    except ValueError:
-        return default
-
-
-ALLOW_HTTP = _env_bool("GRIMOIRE_ALLOW_HTTP_INGEST", False)
-ALLOW_PRIVATE = _env_bool("GRIMOIRE_ALLOW_PRIVATE_INGEST", False)
-MAX_BYTES = _env_int("GRIMOIRE_INGEST_MAX_BYTES", DEFAULT_MAX_BYTES)
+ALLOW_HTTP = env_bool("GRIMOIRE_ALLOW_HTTP_INGEST", False)
+ALLOW_PRIVATE = env_bool("GRIMOIRE_ALLOW_PRIVATE_INGEST", False)
+MAX_BYTES = env_int("GRIMOIRE_INGEST_MAX_BYTES", DEFAULT_MAX_BYTES)
 
 
 def model_filename_from_url(model_url):

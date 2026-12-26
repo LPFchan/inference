@@ -3,26 +3,21 @@
 import asyncio
 import logging
 import os
+import time as _time
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from grimoire.auth import require_api, require_admin
-from grimoire.config import (
-    RETIRED_MODEL_FIELDS,
-    SUPPORTED_SPECULATIVE_TYPES,
-)
 from grimoire.ingest import parse_hf_url, download_model_file_with_progress, _DownloadCancelled, MAX_BYTES as INGEST_MAX_BYTES
 from grimoire.registry import (
-    BACKEND_LLAMA,
-    BACKEND_VLLM_REMOTE,
     DEFAULT_MODEL_SLUG,
     MODELS_DIR,
-    _valid_remote_base_url,
     is_default_slug,
     registry,
 )
+from grimoire.schemas import validate_model_config
 
 _REFERENCE_FIELDS = ("file", "mmproj", "mtp-head", "spec-draft-model", "draft", "drafter")
 _MAX_GGUF_UPLOAD_BYTES = int(os.environ.get("GRIMOIRE_MAX_GGUF_UPLOAD_BYTES", 40 * 1024**3))
@@ -87,128 +82,11 @@ def _scan_gguf_files() -> list[dict]:
     return files
 
 
-def _validate_model_config(data: dict, gpu_count=None) -> None:
-    if not isinstance(data, dict):
-        raise HTTPException(status_code=400, detail="Body must be a JSON object")
-    backend = data.get("backend", BACKEND_LLAMA)
-    if backend == BACKEND_LLAMA:
-        file_val = data.get("file")
-        if not file_val or not isinstance(file_val, str):
-            raise HTTPException(status_code=400, detail="'file' is required and must be a string")
-    elif backend == BACKEND_VLLM_REMOTE:
-        # Without a residency agent the remote is kept running externally.
-        has_agent = data.get("remote-agent-url") is not None
-        if not _valid_remote_base_url(data.get("remote-url"), allow_path=True):
-            raise HTTPException(status_code=400, detail="'remote-url' must be a credential-free HTTP(S) URL")
-        if has_agent and not _valid_remote_base_url(data.get("remote-agent-url")):
-            raise HTTPException(
-                status_code=400,
-                detail="'remote-agent-url' must be a credential-free HTTP(S) origin",
-            )
-        for field in ("remote-api-key-env", "remote-session-header"):
-            if field in data and (not isinstance(data[field], str) or not data[field]):
-                raise HTTPException(status_code=400, detail=f"'{field}' must be a non-empty string")
-        remote_model_id = data.get("remote-model-id")
-        if has_agent and (not isinstance(remote_model_id, str) or not remote_model_id):
-            raise HTTPException(status_code=400, detail="'remote-model-id' is required and must be a string")
-        incompatible = [
-            field for field in ("file", "cpu-only", "gpu-ids", "vram-budget-mib")
-            if data.get(field)
-        ]
-        if incompatible:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Remote backend is incompatible with {', '.join(incompatible)}",
-            )
-    else:
-        raise HTTPException(status_code=400, detail=f"Unknown backend '{backend}'")
-    for field in ("ctx-size", "predict", "parallel", "n-gpu-layers",
-                  "image-min-tokens", "image-max-tokens", "vram-budget-mib"):
-        val = data.get(field)
-        # bool is an int subclass; reject it so `true` isn't read as 1.
-        if val is not None:
-            if isinstance(val, bool) or not isinstance(val, int):
-                message = "'predict' must be -1 or a positive integer" if field == "predict" else f"'{field}' must be a positive integer"
-                raise HTTPException(status_code=400, detail=message)
-            if field == "predict":
-                invalid_value = val != -1 and val <= 0
-                message = "'predict' must be -1 or a positive integer"
-            else:
-                invalid_value = val <= 0
-                message = f"'{field}' must be a positive integer"
-            if invalid_value:
-                raise HTTPException(status_code=400, detail=message)
-    for field in ("cache-type-k", "cache-type-v"):
-        val = data.get(field)
-        if val is not None and val not in ("q8_0", "q4_0", "turbo4", "f16"):
-            raise HTTPException(status_code=400,
-                                detail=f"'{field}' must be one of: q8_0, q4_0, turbo4, f16")
-    cost = data.get("cost")
-    if cost is not None:
-        if not isinstance(cost, dict):
-            raise HTTPException(status_code=400, detail="'cost' must be an object")
-        for key in ("input", "output", "cache_read"):
-            val = cost.get(key)
-            if val is not None and (not isinstance(val, (int, float)) or val < 0):
-                raise HTTPException(status_code=400,
-                                    detail=f"'cost.{key}' must be a non-negative number")
-    extra_args = data.get("extra-args")
-    if extra_args is not None:
-        if not isinstance(extra_args, list) or not all(isinstance(a, str) for a in extra_args):
-            raise HTTPException(status_code=400, detail="'extra-args' must be an array of strings")
-    accounts = data.get("accounts")
-    if accounts is not None and not (
-        isinstance(accounts, list) and accounts and all(isinstance(sub, str) and sub for sub in accounts)
-    ):
-        raise HTTPException(status_code=400, detail="'accounts' must be a non-empty array of account ids")
-    replica_peers = data.get("replica_peers")
-    if replica_peers is not None:
-        if not isinstance(replica_peers, list) or not all(isinstance(a, str) for a in replica_peers):
-            raise HTTPException(status_code=400, detail="'replica_peers' must be an array of strings")
-    gpu_ids = data.get("gpu-ids")
-    if gpu_ids is not None:
-        if not isinstance(gpu_ids, list) or len(gpu_ids) < 2:
-            raise HTTPException(status_code=400, detail="'gpu-ids' must contain at least two GPU IDs")
-        if any(isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0 for gpu in gpu_ids):
-            raise HTTPException(status_code=400, detail="'gpu-ids' must contain non-negative integers")
-        if len(set(gpu_ids)) != len(gpu_ids):
-            raise HTTPException(status_code=400, detail="'gpu-ids' must not contain duplicates")
-        if gpu_count is not None and any(gpu >= gpu_count for gpu in gpu_ids):
-            raise HTTPException(
-                status_code=400,
-                detail=f"'gpu-ids' contains a GPU outside range 0-{gpu_count - 1}",
-            )
-        incompatible = []
-        if data.get("cpu-only"):
-            incompatible.append("cpu-only")
-        if data.get("vram-budget-mib") is not None:
-            incompatible.append("vram-budget-mib")
-        if incompatible:
-            raise HTTPException(
-                status_code=400,
-                detail=f"'gpu-ids' is incompatible with {', '.join(incompatible)}",
-            )
-        try:
-            from grimoire.model_manager import GpuPlacement, validate_multi_gpu_selectors
-            validate_multi_gpu_selectors(data, GpuPlacement(tuple(gpu_ids)))
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    spec_type = data.get("speculative-type")
-    if spec_type and spec_type not in SUPPORTED_SPECULATIVE_TYPES:
-        supported = ", ".join(sorted(SUPPORTED_SPECULATIVE_TYPES))
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported speculative-type '{spec_type}' (supported: {supported})",
-        )
-    for field in RETIRED_MODEL_FIELDS:
-        if data.get(field):
-            raise HTTPException(status_code=400, detail=f"'{field}' is no longer supported")
-    if spec_type == "mtp":
-        if not data.get("mtp-head"):
-            raise HTTPException(status_code=400, detail="'mtp-head' is required when speculative-type is 'mtp'")
-    api_only = data.get("api-only")
-    if api_only is not None and not isinstance(api_only, bool):
-        raise HTTPException(status_code=400, detail="'api-only' must be a boolean")
+def _validate_model_config(data: dict, gpu_count=None, fixed_gpu=None) -> None:
+    try:
+        validate_model_config(data, gpu_count=gpu_count, fixed_gpu=fixed_gpu)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -302,14 +180,11 @@ async def put_registry_model(name: str, request: Request):
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
     manager = _get_manager()
-    _validate_model_config(data, gpu_count=manager.gpu_count)
-    fixed_gpu = registry.get_fixed_gpu(name)
-    gpu_ids = data.get("gpu-ids")
-    if fixed_gpu is not None and gpu_ids is not None and fixed_gpu != gpu_ids[0]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Pinned GPU {fixed_gpu} must equal primary gpu-ids[0] ({gpu_ids[0]})",
-        )
+    _validate_model_config(
+        data,
+        gpu_count=manager.gpu_count,
+        fixed_gpu=registry.get_fixed_gpu(name),
+    )
 
     created = False
     try:
@@ -455,8 +330,6 @@ async def upload_registry_gguf(request: Request, file: UploadFile):
 # ---------------------------------------------------------------------------
 # Ingest infrastructure (background downloads with progress)
 # ---------------------------------------------------------------------------
-
-import time as _time
 
 _ingest_tasks: dict[str, dict] = {}
 _ingest_lock = asyncio.Lock()

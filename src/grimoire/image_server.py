@@ -135,7 +135,7 @@ def read_conversation(messages):
     pictures = pictures[drop:]
 
     def relabel(labels):
-        kept = [int(PICTURE_LABEL.match(l).group(1)) - drop for l in labels]
+        kept = [int(PICTURE_LABEL.match(label).group(1)) - drop for label in labels]
         return [f"<Picture {n}>" for n in kept if n > 0]
 
     turns = [(role, text, relabel(labels)) for role, text, labels in turns]

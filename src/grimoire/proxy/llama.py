@@ -50,7 +50,7 @@ def _slot_lock(active):
     lock = getattr(active, "_kv_slot_lock", None)
     if lock is None:
         lock = asyncio.Lock()
-        setattr(active, "_kv_slot_lock", lock)
+        active._kv_slot_lock = lock
     return lock
 
 
@@ -376,8 +376,6 @@ async def _forward_chat(
     active_cfg = active.cfg
     requested_name = resolved_model or registry.resolve(requested_model) or requested_model
     model_cfg = active_cfg if requested_name == active.name else (registry.get(requested_name) or active_cfg)
-
-    log = logging.getLogger(__name__)
 
     payload = copy.deepcopy(payload)
     if payload.get("stream"):

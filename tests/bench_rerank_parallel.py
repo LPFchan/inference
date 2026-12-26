@@ -86,7 +86,7 @@ async def main():
         wall, lats = await _run_phase(client, args, args.requests, rng)
 
     pairs = args.requests * args.docs
-    lats_ms = sorted(l * 1000 for l in lats)
+    lats_ms = sorted(lat * 1000 for lat in lats)
 
     def pct(p):
         return lats_ms[min(len(lats_ms) - 1, int(p / 100 * len(lats_ms)))]

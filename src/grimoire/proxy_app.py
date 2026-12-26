@@ -484,7 +484,8 @@ SKILL_MD = (_HERE / "skill.md").read_text()
 
 def _h3_reference():
     """The caption-writing guide with MiniMax's official prompts filled in."""
-    prompt = lambda name: (_HERE / "minimax_h3_pe" / name).read_text(encoding="utf-8").rstrip("\n")
+    def prompt(name):
+        return (_HERE / "minimax_h3_pe" / name).read_text(encoding="utf-8").rstrip("\n")
     return (_HERE / "references" / "minimax-h3-image.md").read_text(encoding="utf-8").format(
         t2i_system=prompt("t2i_system_prompt.txt"),
         t2i_task=prompt("t2i_task_prompt.txt").format("<USER_REQUEST>"),

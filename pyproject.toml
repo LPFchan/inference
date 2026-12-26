@@ -38,3 +38,66 @@ grimoire = ["skill.md", "references/*.md", "minimax_h3_pe/*.txt"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = [
+    "vendor",
+    "webui",
+    "deploy",
+    "docker",
+    "patches",
+    "training",
+    "demo",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W605", "B"]
+ignore = [
+    "B904",  # legacy baseline: raise-without-from-inside-except
+    "B905",  # legacy baseline: zip-without-explicit-strict
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/grimoire/**/__init__.py" = ["F401"]
+"src/grimoire/entrypoint.py" = ["F401"]  # legacy re-export facade (Wave 1B)
+"tests/*.py" = ["E402", "E731"]  # tests configure env/sys.path before importing grimoire
+"tests/test_stt_training.py" = ["B023"]  # immediate mx.grad(lambda ...) calls
+
+[tool.pyright]
+include = ["src/grimoire"]
+exclude = [
+    "vendor",
+    "webui",
+    "deploy",
+    "docker",
+    "patches",
+    "training",
+    "demo",
+    "**/__pycache__",
+]
+# Explicit ratchet baseline: legacy untyped / mixin / macOS-only modules with
+# pre-existing type errors. Remove entries as each module is typed.
+ignore = [
+    "src/grimoire/cli.py",
+    "src/grimoire/entrypoint.py",
+    "src/grimoire/image_server.py",
+    "src/grimoire/mangchi_agent.py",
+    "src/grimoire/model_manager/active_model.py",
+    "src/grimoire/model_manager/allocator.py",
+    "src/grimoire/model_manager/manager.py",
+    "src/grimoire/model_manager/overrides.py",
+    "src/grimoire/model_manager/placement.py",
+    "src/grimoire/model_manager/replicas.py",
+    "src/grimoire/proxy/anthropic.py",
+    "src/grimoire/proxy/llama.py",
+    "src/grimoire/proxy/sse.py",
+    "src/grimoire/proxy_app.py",
+    "src/grimoire/request_log.py",
+    "src/grimoire/routes/models.py",
+    "src/grimoire/stt_mlx_worker.py",
+    "src/grimoire/stt_server.py",
+]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+extraPaths = ["src"]
