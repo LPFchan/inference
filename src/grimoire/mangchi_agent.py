@@ -571,7 +571,38 @@ class ResidencyManager:
             if spec.vllm_docker_image:
                 pgid = None
                 container = f"mangchi-vllm-{name}"
-                rc = await asyncio.to_thread(proc.wait)
+                try:
+                    rc = await asyncio.to_thread(proc.wait)
+                except BaseException:
+                    # Unload/shutdown cancelled the load before the resident was
+                    # registered: ensure the docker CLI exits and reap any
+                    # container it already created before releasing self._lock.
+                    def _settle_launcher() -> None:
+                        if proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                            try:
+                                proc.wait(timeout=10)
+                            except subprocess.TimeoutExpired:
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
+                                proc.wait()
+
+                    await asyncio.to_thread(_settle_launcher)
+                    stub = Resident(
+                        name=name,
+                        spec=spec,
+                        process=None,
+                        port=spec.port,
+                        pgid=None,
+                        container=container,
+                    )
+                    await self._reap_container(stub)
+                    raise
                 if rc != 0:
                     await asyncio.to_thread(self._remove_container, container)
                     raise HTTPException(

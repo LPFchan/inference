@@ -355,3 +355,57 @@ def test_mangchi_agent_status_async_snapshots_residents_across_concurrent_mutati
         assert all(r["alive"] is True for r in result["resident"])
 
     asyncio.run(scenario())
+
+
+def test_mangchi_agent_cancelled_docker_launch_reaps_container(monkeypatch):
+    """Cancelling load() while docker run -d is still executing must settle the launcher and reap its container."""
+    from grimoire import mangchi_agent
+
+    spec = LaunchSpec(
+        model_path="/models/m",
+        resident_gb=10,
+        port=8005,
+        vllm_docker_image="vllm:test",
+    )
+    mgr = ResidencyManager({"m": spec}, budget_gib=100, available_gib=lambda: 100.0)
+
+    wait_started = threading.Event()
+    terminated = threading.Event()
+    reaped: list[str] = []
+
+    class FakeProc:
+        pid = 99999
+
+        def poll(self):
+            return 0 if terminated.is_set() else None
+
+        def terminate(self):
+            terminated.set()
+
+        def kill(self):
+            terminated.set()
+
+        def wait(self, timeout=None):
+            wait_started.set()
+            terminated.wait(timeout=2.0)
+            return 0
+
+    monkeypatch.setattr(mangchi_agent.subprocess, "Popen", lambda *a, **kw: FakeProc())
+    monkeypatch.setattr(mgr, "_remove_container", lambda name: reaped.append(f"rm:{name}"))
+    monkeypatch.setattr(mgr, "_stop_container", lambda name, _t: reaped.append(f"stop:{name}"))
+    monkeypatch.setattr(mgr, "_container_running", lambda _name: False)
+
+    async def scenario():
+        load_task = asyncio.create_task(mgr.load("m"))
+        await asyncio.to_thread(wait_started.wait, 2.0)
+        res = await mgr.unload("m")
+        assert res["status"] == "unloaded"
+        with pytest.raises(mangchi_agent.HTTPException) as exc_info:
+            await load_task
+        assert exc_info.value.status_code == 409
+        assert terminated.is_set()
+        assert "stop:mangchi-vllm-m" in reaped
+        assert reaped.count("rm:mangchi-vllm-m") >= 2
+        assert "m" not in mgr.resident
+
+    asyncio.run(scenario())
