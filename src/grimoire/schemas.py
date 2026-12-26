@@ -93,7 +93,6 @@ class ModelConfig(BaseModel):
 
     model_config = ConfigDict(
         extra="allow",
-        populate_by_name=True,
         allow_inf_nan=False,
     )
 

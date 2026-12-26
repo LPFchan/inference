@@ -73,6 +73,7 @@ def test_extra_fields_are_preserved_for_wire_compatibility():
         ({"file": "m.gguf", "gpu-ids": [0, 1], "cpu-only": True}, "cpu-only"),
         ({"file": "m.gguf", "gpu-ids": [0, 1], "vram-budget-mib": 1000}, "vram-budget-mib"),
         ({"backend": "vllm-remote", "remote-url": "http://user:pass@host:8000"}, "'remote-url'"),
+        ({"backend": "vllm-remote", "remote_url": "http://host:8000"}, "'remote-url'"),
         (
             {
                 "backend": "vllm-remote",
