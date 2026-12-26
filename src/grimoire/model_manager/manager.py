@@ -3,22 +3,22 @@
 import asyncio
 import logging
 import os
-import sys
 from collections import OrderedDict
 
 from grimoire import config
-from grimoire.registry import BACKEND_VLLM_REMOTE, is_completion_model
+from grimoire.proxy.routes_table import publish as default_route_publisher
+from grimoire.registry import (
+    BACKEND_VLLM_REMOTE,
+    is_completion_model,
+    registry as default_registry,
+)
 from grimoire.model_manager.active_model import ActiveModel, LoadRefused
 from grimoire.model_manager.allocator import _GpuAllocatorMixin
 from grimoire.model_manager.overrides import _RuntimeOverridesMixin
-from grimoire.model_manager.placement import RuntimeModelOverride
+from grimoire.model_manager.placement import RuntimeModelOverride, detect_gpu_count
 from grimoire.model_manager.replicas import _ReplicaRoutingMixin
 
 logger = logging.getLogger(__name__)
-
-
-def _pkg():
-    return sys.modules[__package__]
 
 
 def _has_usable_fallback(cfg):
@@ -39,9 +39,19 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
     3. If no free GPU, evict the oldest-loaded non-pinned model
     """
 
-    def __init__(self, gpu_count=2):
+    def __init__(
+        self,
+        gpu_count: int | None = 2,
+        *,
+        registry=None,
+        active_model_factory=None,
+        route_publisher=None,
+    ):
         self.active = {}
-        self.gpu_count = gpu_count
+        self._gpu_count = gpu_count
+        self._registry = registry if registry is not None else default_registry
+        self._active_model_factory = active_model_factory or ActiveModel
+        self._route_publisher = route_publisher or default_route_publisher
         self._lock = asyncio.Lock()
         self.preset_lock = None
         self.preset_allows_manual_control = False
@@ -52,6 +62,21 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
         self.mirror = False
         # (model, conversation) -> replica that holds the conversation's KV cache.
         self._replica_affinity: OrderedDict[tuple[str, str], str] = OrderedDict()
+
+    @property
+    def gpu_count(self):
+        if self._gpu_count is None:
+            self._gpu_count = detect_gpu_count()
+        return self._gpu_count
+
+    @gpu_count.setter
+    def gpu_count(self, value):
+        self._gpu_count = value
+
+    def _new_active_model(self, name, cfg, port, gpu):
+        if self._active_model_factory is ActiveModel:
+            return ActiveModel(name, cfg, port, gpu, registry=self._registry)
+        return self._active_model_factory(name, cfg, port, gpu)
 
     async def prepare_preset_activation(self, name, *, manual_control, gpu_mask, mirror=False):
         async with self._lock:
@@ -125,7 +150,6 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
 
         evict=False refuses a start that would stop another model to make room.
         """
-        pkg = _pkg()
         existing_direct = self.active.get(model_name)
         if existing_direct is not None:
             if (existing_direct.status == config.MODEL_STATUS_LOADED
@@ -139,13 +163,13 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
         _, existing = self._compatible_active_entry(model_name, cfg, ready_only=True)
         if existing is not None:
             return existing
-        valid, reason = pkg.registry.validate(model_name, gpu_count=self.gpu_count)
+        valid, reason = self._registry.validate(model_name, gpu_count=self.gpu_count)
         if not valid:
             raise RuntimeError(reason)
         self._validate_effective_config(model_name, cfg)
 
         if cfg.get("backend") == BACKEND_VLLM_REMOTE:
-            active = pkg.ActiveModel(model_name, cfg, port=None, gpu=None)
+            active = self._new_active_model(model_name, cfg, port=None, gpu=None)
             active.allow_evict = evict
             self.active[model_name] = active
             try:
@@ -163,7 +187,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
 
         if cfg.get("cpu-only"):
             port = self._find_cpu_port()
-            active = pkg.ActiveModel(model_name, cfg, port, gpu=None)
+            active = self._new_active_model(model_name, cfg, port, gpu=None)
             self.active[model_name] = active
             await self._start_active_model(active)
             self._publish_routes()
@@ -179,7 +203,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
         gpu = placement.primary
         ignored_ports = {incumbent.port for _, incumbent in incumbents if incumbent.port is not None}
         port = self._find_available_port_excluding(gpu, ignored_ports)
-        active = pkg.ActiveModel(model_name, cfg, port, placement)
+        active = self._new_active_model(model_name, cfg, port, placement)
         stopped_incumbents = []
         try:
             for name, incumbent in incumbents:
@@ -225,7 +249,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
 
     async def start_model(self, model_name, _preset_bypass=False, *, evict=True):
         """Start a model with GPU allocation priority: pinned, free, oldest eviction."""
-        resolved_name = _pkg().registry.resolve(model_name)
+        resolved_name = self._registry.resolve(model_name)
         if not resolved_name:
             raise KeyError(f"Model '{model_name}' not found in registry")
         model_name = resolved_name
@@ -257,7 +281,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
 
     def get_status(self, model_name):
         """Return router-mode status for a registry entry."""
-        model_name = _pkg().registry.resolve(model_name) or model_name
+        model_name = self._registry.resolve(model_name) or model_name
         _, active = self._compatible_active_entry(model_name)
         if not active:
             return config.MODEL_STATUS_UNLOADED
@@ -265,8 +289,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
 
     async def refresh_remote_statuses(self):
         """Refresh remote models without replacing ambiguous status."""
-        pkg = _pkg()
-        reg = pkg.registry
+        reg = self._registry
         candidates = []
         for name in reg.list_all():
             cfg = reg.get(name) or {}
@@ -281,7 +304,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
                 and not active.remote_running
             ):
                 continue
-            active = active or pkg.ActiveModel(name, cfg, port=None, gpu=None)
+            active = active or self._new_active_model(name, cfg, port=None, gpu=None)
             candidates.append((name, active, active._unload_token))
         if not candidates:
             return {}
@@ -326,7 +349,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
 
     async def stop_model(self, model_name, _preset_bypass=False):
         """Stop an active model."""
-        model_name = _pkg().registry.resolve(model_name) or model_name
+        model_name = self._registry.resolve(model_name) or model_name
         async with self._lock:
             active_name, active = self._compatible_active_entry(model_name)
             if self.preset_lock is not None and self._preset_blocks(
@@ -336,7 +359,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
                     f"Preset '{self.preset_lock}' is active. "
                     f"Deactivate the preset before manually stopping models."
                 )
-            if not active:
+            if not active or active_name is None:
                 return False
             await self._stop_active_model(active_name, active)
             logger.info(f"Stopped {active_name}")
@@ -344,7 +367,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
 
     def get_active(self, model_name):
         """Get active model info."""
-        model_name = _pkg().registry.resolve(model_name) or model_name
+        model_name = self._registry.resolve(model_name) or model_name
         _, active = self._compatible_active_entry(model_name)
         return active
 
@@ -363,8 +386,7 @@ class ModelManager(_GpuAllocatorMixin, _RuntimeOverridesMixin, _ReplicaRoutingMi
         automatically among online completion models (preferring non-api-only
         models, then most recently started).
         """
-        pkg = _pkg()
-        reg = pkg.registry
+        reg = self._registry
         excluded = set(exclude or ())
 
         def _eligible(statuses):

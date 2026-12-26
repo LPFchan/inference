@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
 
 from grimoire.auth import require_api, require_admin
+from grimoire.deps import ManagerDep, RegistryDep
 from grimoire.ingest import parse_hf_url, download_model_file_with_progress, _DownloadCancelled, MAX_BYTES as INGEST_MAX_BYTES
 from grimoire.registry import (
     DEFAULT_MODEL_SLUG,
@@ -26,16 +27,6 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-@router.on_event("startup")
-async def _on_startup():
-    asyncio.create_task(prune_old_ingest_tasks())
-
-
-def _get_manager():
-    from grimoire.entrypoint import manager
-    return manager
-
-
 def _containment_check(filename: str) -> str:
     real_models = os.path.realpath(MODELS_DIR)
     resolved = os.path.realpath(os.path.join(MODELS_DIR, filename))
@@ -44,8 +35,9 @@ def _containment_check(filename: str) -> str:
     return resolved
 
 
-def _file_referenced_by(filename: str) -> list[str]:
-    models = registry.snapshot().get("models", {})
+def _file_referenced_by(filename: str, reg=None) -> list[str]:
+    active_registry = reg if reg is not None else registry
+    models = active_registry.snapshot().get("models", {})
     refs = []
     for name, cfg in models.items():
         for field in _REFERENCE_FIELDS:
@@ -56,11 +48,12 @@ def _file_referenced_by(filename: str) -> list[str]:
     return refs
 
 
-def _scan_gguf_files() -> list[dict]:
+def _scan_gguf_files(reg=None) -> list[dict]:
+    active_registry = reg if reg is not None else registry
     gguf_dir = os.path.join(MODELS_DIR, "gguf")
     if not os.path.isdir(gguf_dir):
         return []
-    models = registry.snapshot().get("models", {})
+    models = active_registry.snapshot().get("models", {})
     used_map: dict[str, list[str]] = {}
     for name, cfg in models.items():
         for field in _REFERENCE_FIELDS:
@@ -95,11 +88,15 @@ def _validate_model_config(data: dict, gpu_count=None, fixed_gpu=None) -> None:
 
 
 @router.get("/registry")
-async def get_registry(request: Request):
+async def get_registry_endpoint(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     """Return full models.json snapshot + GGUF directory scan."""
     require_api(request)
-    manager = _get_manager()
-    snapshot = registry.snapshot()
+    snapshot = reg.snapshot()
+    gguf_files = _scan_gguf_files(reg)
     return {
         "models": snapshot.get("models", {}),
         "fixed": snapshot.get("fixed", {}),
@@ -107,12 +104,12 @@ async def get_registry(request: Request):
         "family_defaults": snapshot.get("family_defaults", {}),
         "active": manager.list_active(),
         "gpu_count": manager.gpu_count,
-        "gguf_files": _scan_gguf_files(),
+        "gguf_files": gguf_files,
         "mmproj_files": [
-            f for f in _scan_gguf_files()
+            f for f in gguf_files
             if (isinstance(f.get("used_by"), list) and len(f["used_by"]) >= 1
                 and any(
-                    (registry.get(m) or {}).get("mmproj") == f["filename"]
+                    (reg.get(m) or {}).get("mmproj") == f["filename"]
                     for m in f["used_by"]
                 ))
         ],
@@ -121,19 +118,26 @@ async def get_registry(request: Request):
 
 
 @router.get("/registry/default")
-async def get_registry_default(request: Request):
+async def get_registry_default(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     """Return the configured preferred default target and currently resolved online model."""
     require_api(request)
-    manager = _get_manager()
     resolve_default = getattr(manager, "resolve_default_model", None)
     return {
-        "preferred": registry.get_default_target(),
+        "preferred": reg.get_default_target(),
         "resolved": resolve_default(include_loading=True) if callable(resolve_default) else None,
     }
 
 
 @router.put("/registry/default")
-async def put_registry_default(request: Request):
+async def put_registry_default(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     """Set or clear the preferred target for the automatic 'default' model slug."""
     require_admin(request)
     try:
@@ -143,12 +147,11 @@ async def put_registry_default(request: Request):
     if not isinstance(data, dict) or "model" not in data:
         raise HTTPException(status_code=400, detail="Body must be a JSON object with a 'model' key")
     try:
-        preferred = registry.set_default_target(data.get("model"))
+        preferred = reg.set_default_target(data.get("model"))
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    manager = _get_manager()
     resolve_default = getattr(manager, "resolve_default_model", None)
     return {
         "preferred": preferred,
@@ -157,17 +160,22 @@ async def put_registry_default(request: Request):
 
 
 @router.get("/registry/model/{name}")
-async def get_registry_model(name: str, request: Request):
+async def get_registry_model(name: str, request: Request, reg: RegistryDep):
     """Return a single model config from the registry."""
     require_api(request)
-    cfg = registry.get(name)
+    cfg = reg.get(name)
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"Model '{name}' not found")
     return cfg
 
 
 @router.put("/registry/model/{name}")
-async def put_registry_model(name: str, request: Request):
+async def put_registry_model(
+    name: str,
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     """Upsert a model entry."""
     require_admin(request)
     if is_default_slug(name):
@@ -179,21 +187,20 @@ async def put_registry_model(name: str, request: Request):
         data = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON")
-    manager = _get_manager()
     _validate_model_config(
         data,
         gpu_count=manager.gpu_count,
-        fixed_gpu=registry.get_fixed_gpu(name),
+        fixed_gpu=reg.get_fixed_gpu(name),
     )
 
     created = False
     try:
-        result = registry.add(name, data)
+        result = reg.add(name, data)
         created = True
     except ValueError:
-        result = registry.update(name, data)
+        result = reg.update(name, data)
 
-    valid, msg = registry.validate(name, gpu_count=manager.gpu_count)
+    valid, msg = reg.validate(name, gpu_count=manager.gpu_count)
     return JSONResponse(
         content={"model": result, "valid": valid, "message": msg},
         status_code=201 if created else 200,
@@ -204,13 +211,14 @@ async def put_registry_model(name: str, request: Request):
 async def delete_registry_model(
     name: str,
     request: Request,
+    reg: RegistryDep,
     delete_gguf: bool = False,
     delete_mtp_head: bool = False,
     force: bool = False,
 ):
     """Remove a model entry with optional shared-file gate."""
     require_admin(request)
-    cfg = registry.get(name)
+    cfg = reg.get(name)
     if cfg is None:
         raise HTTPException(status_code=404, detail=f"Model '{name}' not found")
 
@@ -223,12 +231,12 @@ async def delete_registry_model(
     # mmproj is never deleted (frequently shared)
 
     # Remove the registry entry first
-    registry.remove(name)
+    reg.remove(name)
 
     # Check shared references
     shared = {}
     for _, rel_path in files_to_maybe_delete:
-        other_refs = _file_referenced_by(rel_path)
+        other_refs = _file_referenced_by(rel_path, reg)
         if other_refs:
             shared[rel_path] = other_refs
 
@@ -253,7 +261,11 @@ async def delete_registry_model(
 
 
 @router.delete("/registry/gguf")
-async def delete_registry_gguf(request: Request, filename: str = ""):
+async def delete_registry_gguf(
+    request: Request,
+    reg: RegistryDep,
+    filename: str = "",
+):
     """Delete an orphaned GGUF file."""
     require_admin(request)
     if not filename:
@@ -261,7 +273,7 @@ async def delete_registry_gguf(request: Request, filename: str = ""):
     real_path = _containment_check(filename)
     if not os.path.isfile(real_path):
         raise HTTPException(status_code=404, detail=f"File not found: {filename}")
-    refs = _file_referenced_by(filename)
+    refs = _file_referenced_by(filename, reg)
     if refs:
         raise HTTPException(
             status_code=409,
@@ -380,7 +392,7 @@ async def prune_old_ingest_tasks():
 
 
 @router.post("/registry/ingest-start")
-async def ingest_start(request: Request):
+async def ingest_start(request: Request, reg: RegistryDep):
     """Parse a HuggingFace URL and start a background download."""
     require_admin(request)
     try:
@@ -432,7 +444,7 @@ async def ingest_start(request: Request):
             )
             async with _ingest_lock:
                 if task["configured"]:
-                    _register_model(task_id)
+                    _register_model(task_id, reg)
                     task["status"] = "done"
                 else:
                     task["status"] = "awaiting_configure"
@@ -463,7 +475,7 @@ async def ingest_start(request: Request):
 
 
 @router.post("/registry/ingest-configure")
-async def ingest_configure(request: Request):
+async def ingest_configure(request: Request, reg: RegistryDep):
     """Save config for a download task. Model is registered when download completes."""
     require_admin(request)
     try:
@@ -499,14 +511,14 @@ async def ingest_configure(request: Request):
 
         # Validate merged config if settings source specified
         if load_settings_from:
-            src = registry.get(load_settings_from)
+            src = reg.get(load_settings_from)
             if not src:
                 raise HTTPException(status_code=404, detail=f"Source model '{load_settings_from}' not found")
 
         if task["status"] in ("awaiting_configure", "downloading"):
             # If download is already done, register immediately
             if task["status"] == "awaiting_configure":
-                _register_model(task_id)
+                _register_model(task_id, reg)
                 task["status"] = "done"
 
     return {"status": "configured"}
@@ -591,7 +603,12 @@ async def ingest_cancel(task_id: str, request: Request):
 
 
 @router.patch("/registry/gguf")
-async def rename_gguf(request: Request, filename: str = "", new_filename: str = ""):
+async def rename_gguf(
+    request: Request,
+    reg: RegistryDep,
+    filename: str = "",
+    new_filename: str = "",
+):
     """Rename a GGUF file and update all model configs referencing it."""
     require_admin(request)
     if not filename or not new_filename:
@@ -624,7 +641,6 @@ async def rename_gguf(request: Request, filename: str = "", new_filename: str = 
         raise HTTPException(status_code=500, detail=f"Rename failed: {e}")
 
     # Update all model configs referencing the old filename
-    from grimoire.registry import registry as reg
     updated = []
     for model_name in reg.list_all():
         cfg = reg.get(model_name)
@@ -640,8 +656,9 @@ async def rename_gguf(request: Request, filename: str = "", new_filename: str = 
     return {"status": "renamed", "updated_models": updated}
 
 
-def _register_model(task_id: str):
+def _register_model(task_id: str, reg=None):
     """Register a completed download into the registry. Caller must hold _ingest_lock."""
+    active_registry = reg if reg is not None else registry
     task = _ingest_tasks.get(task_id)
     if not task:
         return
@@ -666,7 +683,7 @@ def _register_model(task_id: str):
     # Merge settings from source model if specified
     load_from = task.get("load_settings_from")
     if load_from:
-        src = registry.get(load_from)
+        src = active_registry.get(load_from)
         if src:
             for k, v in src.items():
                 if k not in ("file", "alias", "added", "backend",
@@ -680,5 +697,5 @@ def _register_model(task_id: str):
     if ("multimodal" in caps or "vision" in caps) and not config.get("mmproj"):
         config["capabilities"] = [c for c in caps if c not in ("multimodal", "vision")]
 
-    registry.add(alias, config)
+    active_registry.add(alias, config)
     task["alias"] = alias

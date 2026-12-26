@@ -8,6 +8,9 @@ api.anthropic.com are translated to /v1/messages and its replies back.
 import json
 import re
 import time
+from typing import Any
+
+from grimoire.proxy.streaming import iter_sse_json_stream
 
 URL = "https://api.anthropic.com"
 # The Messages API requires a limit. Every current Claude model allows this one.
@@ -72,7 +75,7 @@ def _messages(messages):
         if role in ("system", "developer"):
             system.extend(blocks)
         elif role == "tool":
-            result = {"type": "tool_result", "tool_use_id": _tool_id(message.get("tool_call_id"))}
+            result: dict[str, Any] = {"type": "tool_result", "tool_use_id": _tool_id(message.get("tool_call_id"))}
             if blocks:
                 result["content"] = blocks
             add("user", [result])
@@ -119,22 +122,25 @@ def to_messages(payload):
     choice, forced = payload.get("tool_choice"), False
     if payload.get("tools"):
         body["tools"] = [_tool(tool) for tool in payload["tools"]]
+        tool_choice: dict[str, Any] | None = None
         if choice == "none":
-            body["tool_choice"] = {"type": "none"}
+            tool_choice = {"type": "none"}
         elif choice == "required":
             if always_thinks:
-                body["tool_choice"] = {"type": "auto"}
+                tool_choice = {"type": "auto"}
             else:
-                body["tool_choice"], forced = {"type": "any"}, True
+                tool_choice, forced = {"type": "any"}, True
         elif isinstance(choice, dict):
             if always_thinks:
-                body["tool_choice"] = {"type": "auto"}
+                tool_choice = {"type": "auto"}
             else:
-                body["tool_choice"], forced = {"type": "tool", "name": choice["function"]["name"]}, True
+                tool_choice, forced = {"type": "tool", "name": choice["function"]["name"]}, True
         elif payload.get("parallel_tool_calls") is False:
-            body["tool_choice"] = {"type": "auto"}
-        if payload.get("parallel_tool_calls") is False and choice != "none":
-            body["tool_choice"]["disable_parallel_tool_use"] = True
+            tool_choice = {"type": "auto"}
+        if payload.get("parallel_tool_calls") is False and choice != "none" and tool_choice is not None:
+            tool_choice["disable_parallel_tool_use"] = True
+        if tool_choice is not None:
+            body["tool_choice"] = tool_choice
 
     effort = payload.get("reasoning_effort")
     if not always_thinks and (effort in ("none", "off") or forced):
@@ -161,7 +167,7 @@ def _usage(usage):
 
 def _completion(message):
     blocks = message.get("content") or []
-    reply = {"role": "assistant", "content": "".join(b["text"] for b in blocks if b["type"] == "text")}
+    reply: dict[str, Any] = {"role": "assistant", "content": "".join(b["text"] for b in blocks if b["type"] == "text")}
     thinking = "".join(b["thinking"] for b in blocks if b["type"] == "thinking")
     if thinking:
         reply["reasoning_content"] = thinking
@@ -176,13 +182,8 @@ def _completion(message):
 
 
 async def _events(stream):
-    buffer = b""
-    async for chunk in stream:
-        buffer += chunk
-        *lines, buffer = buffer.split(b"\n")
-        for line in lines:
-            if line.startswith(b"data:"):
-                yield json.loads(line[5:])
+    async for event in iter_sse_json_stream(stream):
+        yield event
 
 
 async def from_messages(stream, streaming):

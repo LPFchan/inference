@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import logging
-import sys
 
 from grimoire import config
 from grimoire.chat_template import (
@@ -18,10 +17,6 @@ from grimoire.model_manager.placement import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _pkg():
-    return sys.modules[__package__]
 
 
 class _ReplicaRoutingMixin:
@@ -42,10 +37,10 @@ class _ReplicaRoutingMixin:
             return None, None
         if cfg.get("gpu-ids") is not None:
             return None, None
-        get_family_defaults = getattr(_pkg().registry, "get_family_defaults", lambda _family: {})
+        get_family_defaults = getattr(self._registry, "get_family_defaults", lambda _family: {})
         family_defaults = get_family_defaults(cfg.get("family"))
         requested_template_kwargs = configured_chat_template_kwargs(cfg, family_defaults)
-        signature = runtime_command_signature(cfg)
+        signature = runtime_command_signature(cfg, registry=self._registry)
         if signature is None:
             return None, None
         for active_name, active in self.active.items():
@@ -73,7 +68,7 @@ class _ReplicaRoutingMixin:
             active_gpu = self.effective_fixed_gpu(active_name)
             if requested_gpu != active_gpu:
                 continue
-            if runtime_command_signature(active_cfg) == signature:
+            if runtime_command_signature(active_cfg, registry=self._registry) == signature:
                 return active_name, active
         return None, None
 
@@ -88,7 +83,7 @@ class _ReplicaRoutingMixin:
         hashing the caller, so one client's back-to-back requests keep landing
         where their prompt is already cached.
         """
-        peers = list((_pkg().registry.get(model_name) or {}).get("replica_peers") or [])
+        peers = list((self._registry.get(model_name) or {}).get("replica_peers") or [])
         if mirror_twin_name(model_name) in self.active:
             peers.append(mirror_twin_name(model_name))
         if not peers:
@@ -154,7 +149,7 @@ class _ReplicaRoutingMixin:
                 "backend_model_id": a.cfg.get("alias") or a.backend_model_id or name,
             }
 
-        reg = _pkg().registry
+        reg = self._registry
         models = {}
         for name in running:
             if getattr(running[name], "twin_of", None) is not None:
@@ -171,7 +166,7 @@ class _ReplicaRoutingMixin:
     def _publish_routes(self):
         """Publish the current route table for the stateless proxy workers."""
         try:
-            _pkg()._publish_route_table(self._build_route_table())
+            self._route_publisher(self._build_route_table())
         except Exception as e:
             logger.warning(f"route table publish failed: {e}")
 
@@ -219,7 +214,7 @@ class _ReplicaRoutingMixin:
             for name, incumbent in incumbents:
                 logger.info("Mirror: evicting %s from GPU %s for the twin of %s", name, gpu, model_name)
                 await self._stop_active_model(name, incumbent)
-            twin = _pkg().ActiveModel(twin_name, cfg, self._find_available_port(gpu), placement)
+            twin = self._new_active_model(twin_name, cfg, self._find_available_port(gpu), placement)
             twin.twin_of = model_name
             self.active[twin_name] = twin
             try:

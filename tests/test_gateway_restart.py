@@ -51,26 +51,41 @@ def test_restart_route_is_admin_only(monkeypatch):
 
 
 def test_lifespan_boot_survives_remote_probe_error(monkeypatch):
-    async def _failing_refresh():
-        raise RuntimeError("remote host unreachable")
+    class FakeUsage:
+        def import_legacy_token_stats(self, *a, **kw):
+            return 0
 
-    async def _fake_shutdown(keep_remote=False):
-        return None
+    class FakePresets:
+        def get_active_name(self):
+            return None
+
+    class FakeRegistry:
+        def snapshot(self):
+            return {"models": {}}
+
+    class FakeManager:
+        gpu_count = 1
+
+        async def refresh_remote_statuses(self):
+            raise RuntimeError("remote host unreachable")
+
+        async def shutdown(self, keep_remote=False):
+            return None
 
     monkeypatch.setattr(entrypoint, "init_proxy_client", lambda: None)
     monkeypatch.setattr(entrypoint, "close_proxy_client", lambda: asyncio.sleep(0))
-    monkeypatch.setattr(entrypoint.usage_store, "import_legacy_token_stats", lambda *a, **kw: 0)
-    monkeypatch.setattr(entrypoint.presets, "get_active_name", lambda: None)
-    monkeypatch.setattr(entrypoint.registry, "snapshot", lambda: {"models": {}})
-    monkeypatch.setattr(entrypoint.manager, "refresh_remote_statuses", _failing_refresh)
-    monkeypatch.setattr(entrypoint.manager, "shutdown", _fake_shutdown)
-    monkeypatch.setattr(entrypoint.app.state, "initial_model", None, raising=False)
-    monkeypatch.setattr(entrypoint.app.state, "restarting", False, raising=False)
+
+    test_app = entrypoint.create_app(
+        registry=FakeRegistry(),
+        manager=FakeManager(),
+        presets=FakePresets(),
+        usage_store=FakeUsage(),
+    )
 
     entered = []
 
     async def _run():
-        async with entrypoint.lifespan(entrypoint.app):
+        async with entrypoint.lifespan(test_app):
             entered.append(True)
 
     asyncio.run(_run())

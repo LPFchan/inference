@@ -1,9 +1,12 @@
 """Model management route handlers (/v1/models, /models, /switch, /stop, /props, /ingest)."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
 import math
 import os
+from typing import Any
 
 import httpx
 from fastapi import APIRouter, HTTPException, Request
@@ -16,13 +19,18 @@ from grimoire.config import (
     MODEL_STATUS_LOADED,
     MODEL_STATUS_UNLOADED,
 )
+from grimoire.deps import (
+    FallbackTrackerDep,
+    ManagerDep,
+    RegistryDep,
+)
 from grimoire.ingest import download_model_file, model_filename_from_url
 from grimoire.registry import (
     DEFAULT_MODEL_SLUG,
     MODELS_DIR,
     is_completion_model,
     is_default_slug,
-    registry,
+    registry as default_registry,
 )
 
 
@@ -30,20 +38,16 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-def _backend_url(active, path):
+def _backend_url(active: Any, path: str) -> str:
     builder = getattr(active, "backend_url", None)
     if builder is not None:
         return builder(path)
     return f"http://127.0.0.1:{active.port}/{path.lstrip('/')}"
 
 
-def _get_manager():
-    from grimoire.entrypoint import manager
-    return manager
-
-
-def _synthetic_props(model_name=None):
-    cfg = registry.get(model_name) if model_name else None
+def _synthetic_props(model_name: str | None = None, reg: Any = None) -> dict[str, Any]:
+    active_registry = reg if reg is not None else default_registry
+    cfg = active_registry.get(model_name) if model_name else None
     capabilities = (cfg or {}).get("capabilities", []) or []
     has_vision = "multimodal" in capabilities or "vision" in capabilities
     return {
@@ -74,14 +78,14 @@ def _synthetic_props(model_name=None):
     }
 
 
-def _model_payload_name(payload):
+def _model_payload_name(payload: Any) -> str | None:
     if not isinstance(payload, dict):
         return None
     name = payload.get("model")
     return name if isinstance(name, str) and name else None
 
 
-def _alpha_payload_value(payload, body: bytes):
+def _alpha_payload_value(payload: Any, body: bytes) -> float | None:
     if isinstance(payload, bool):
         return None
     if isinstance(payload, (int, float)):
@@ -110,11 +114,10 @@ def _alpha_payload_value(payload, body: bytes):
     return None
 
 
-async def _active_alpha_target(request: Request):
-    manager = _get_manager()
+async def _active_alpha_target(request: Request, manager: Any, reg: Any) -> tuple[str, Any]:
     requested = request.query_params.get("model")
     if requested:
-        resolved = registry.resolve(requested)
+        resolved = reg.resolve(requested)
         if not resolved:
             raise HTTPException(status_code=404, detail=f"Model '{requested}' was not found in the registry")
         active = manager.get_active(resolved)
@@ -135,7 +138,7 @@ async def _active_alpha_target(request: Request):
     return model_name, active
 
 
-async def _backend_lora_adapters(active) -> list[dict]:
+async def _backend_lora_adapters(active: Any) -> list[dict[str, Any]]:
     async with httpx.AsyncClient(timeout=10.0) as client:
         resp = await client.get(_backend_url(active, "lora-adapters"))
     if resp.status_code != 200:
@@ -147,22 +150,22 @@ async def _backend_lora_adapters(active) -> list[dict]:
     return data if isinstance(data, list) else []
 
 
-def _default_model_v1_entry(manager, legacy_chat_app: bool) -> dict:
+def _default_model_v1_entry(manager: Any, reg: Any, legacy_chat_app: bool) -> dict[str, Any]:
     """Build the virtual 'default' /v1/models entry reflecting the active hardware model."""
     resolve_default = getattr(manager, "resolve_default_model", None)
     resolved = resolve_default(include_loading=True) if callable(resolve_default) else None
 
     meta_source = resolved
     if meta_source is None:
-        get_default = getattr(registry, "get_default_target", None)
+        get_default = getattr(reg, "get_default_target", None)
         preferred = get_default() if callable(get_default) else None
         if preferred:
-            preferred = registry.resolve(preferred) or preferred
-            if is_completion_model(registry.get(preferred)):
+            preferred = reg.resolve(preferred) or preferred
+            if is_completion_model(reg.get(preferred)):
                 meta_source = preferred
 
-    base = registry.model_metadata(meta_source) if meta_source else None
-    cfg = (registry.get(meta_source) or {}) if meta_source else {}
+    base = reg.model_metadata(meta_source) if meta_source else None
+    cfg = (reg.get(meta_source) or {}) if meta_source else {}
     if base is None:
         base = {
             "id": DEFAULT_MODEL_SLUG,
@@ -208,20 +211,25 @@ def _default_model_v1_entry(manager, legacy_chat_app: bool) -> dict:
 
 
 @router.get("/v1/models")
-async def get_v1_models(request: Request, refresh_remote: bool = False):
+async def get_v1_models(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+    fallback_tracker: FallbackTrackerDep,
+    refresh_remote: bool = False,
+):
     """Return all registry models in OpenAI-compatible + llama.cpp router shape."""
+    del refresh_remote
     require_api(request)
-    manager = _get_manager()
-    from grimoire import entrypoint
     # Chat pickers group by live remote availability, so probe the backends
     # instead of trusting cached status.
     await manager.refresh_remote_statuses()
-    data = [item for item in registry.list_metadata() if may_use(request, registry.get(item["id"]))]
+    data = [item for item in reg.list_metadata() if may_use(request, reg.get(item["id"]))]
     headers = getattr(request, "headers", None) or {}
     legacy_chat_app = str(headers.get("user-agent") or "").startswith("LostPlusChat/0.1")
     for item in data:
         name = item["id"]
-        cfg = registry.get(name) or {}
+        cfg = reg.get(name) or {}
         primary_status = manager.get_status(name)
         # A model with a fallback is api-only for non-admin callers while
         # requests fall back to it: its own backend is unloaded, or routing is
@@ -231,7 +239,7 @@ async def get_v1_models(request: Request, refresh_remote: bool = False):
         is_api_only = bool(cfg.get("api-only", False)) or (
             not is_admin(request)
             and bool(cfg.get("fallback"))
-            and (primary_status == MODEL_STATUS_UNLOADED or entrypoint.fallback_hold_active(name))
+            and (primary_status == MODEL_STATUS_UNLOADED or fallback_tracker.is_active(name))
         )
         item["api_only"] = is_api_only
         item["active"] = manager.get_active(name) is not None
@@ -253,31 +261,37 @@ async def get_v1_models(request: Request, refresh_remote: bool = False):
         item["path"] = cfg.get("file") or cfg.get("target") or ""
         item["context_window"] = cfg.get("ctx-size", DEFAULT_CTX_SIZE)
     if not any(item.get("id") == DEFAULT_MODEL_SLUG for item in data):
-        data.append(_default_model_v1_entry(manager, legacy_chat_app))
+        data.append(_default_model_v1_entry(manager, reg, legacy_chat_app))
     return {"object": "list", "data": data}
 
 
 @router.get("/models")
-async def get_models(request: Request):
+async def get_models(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     """Return registry and active model info."""
     require_api(request)
-    manager = _get_manager()
     return {
-        "models": registry.list_all(),
-        "metadata": registry.list_metadata(),
-        "fixed": registry.list_fixed(),
+        "models": reg.list_all(),
+        "metadata": reg.list_metadata(),
+        "fixed": reg.list_fixed(),
         # chat-server picks background models from this list for every account.
-        "active": [name for name in manager.list_active() if not (registry.get(name) or {}).get("accounts")],
-        "gpu_count": manager.gpu_count
+        "active": [name for name in manager.list_active() if not (reg.get(name) or {}).get("accounts")],
+        "gpu_count": manager.gpu_count,
     }
 
 
 @router.get("/status")
-async def status(request: Request):
+async def status(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     """Return system status."""
     require_api(request)
-    manager = _get_manager()
-    active_info = {}
+    active_info: dict[str, Any] = {}
     for name in manager.list_active():
         active = manager.get_active(name)
         if not active:
@@ -290,10 +304,10 @@ async def status(request: Request):
             "mirror_gpu": manager.mirror_gpu(name),
         }
     resolve_default = getattr(manager, "resolve_default_model", None)
-    get_default = getattr(registry, "get_default_target", None)
+    get_default = getattr(reg, "get_default_target", None)
     return {
-        "models": registry.list_all(),
-        "fixed": registry.list_fixed(),
+        "models": reg.list_all(),
+        "fixed": reg.list_fixed(),
         "active": active_info,
         "default": {
             "preferred": get_default() if callable(get_default) else None,
@@ -308,7 +322,7 @@ async def status(request: Request):
     }
 
 
-def _runtime_control_response(model_name, operation, manager):
+def _runtime_control_response(model_name: str, operation: str, manager: Any) -> dict[str, Any]:
     metadata = manager.override_metadata(model_name)
     return {
         "status": operation,
@@ -319,11 +333,16 @@ def _runtime_control_response(model_name, operation, manager):
     }
 
 
-async def _runtime_control_call(model_name, operation, call):
-    manager = _get_manager()
+async def _runtime_control_call(
+    model_name: str,
+    operation: str,
+    call: Any,
+    manager: Any,
+    reg: Any,
+) -> dict[str, Any]:
     try:
         await call(manager)
-        resolved = registry.resolve(model_name) or model_name
+        resolved = reg.resolve(model_name) or model_name
         return _runtime_control_response(resolved, operation, manager)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -334,7 +353,12 @@ async def _runtime_control_call(model_name, operation, call):
 
 
 @router.post("/models/{model_name}/clone")
-async def clone_model_endpoint(model_name: str, request: Request):
+async def clone_model_endpoint(
+    model_name: str,
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     require_admin(request)
     try:
         data = await request.json()
@@ -343,31 +367,52 @@ async def clone_model_endpoint(model_name: str, request: Request):
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="Body must be a JSON object")
     gpu_ids = data.get("gpu_ids")
-    if (not isinstance(gpu_ids, list) or len(gpu_ids) < 2
-            or any(isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0 for gpu in gpu_ids)
-            or len(set(gpu_ids)) != len(gpu_ids)):
+    if (
+        not isinstance(gpu_ids, list)
+        or len(gpu_ids) < 2
+        or any(isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0 for gpu in gpu_ids)
+        or len(set(gpu_ids)) != len(gpu_ids)
+    ):
         raise HTTPException(status_code=400, detail="gpu_ids must contain at least two unique non-negative integers")
     tensor_split = data.get("tensor_split")
     if tensor_split is not None:
-        if (not isinstance(tensor_split, list)
-                or any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in tensor_split)):
+        if not isinstance(tensor_split, list) or any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) for value in tensor_split
+        ):
             raise HTTPException(status_code=400, detail="tensor_split must be an array of numbers")
     return await _runtime_control_call(
-        model_name, "cloned",
-        lambda manager: manager.clone_model(model_name, gpu_ids, tensor_split),
+        model_name,
+        "cloned",
+        lambda mgr: mgr.clone_model(model_name, gpu_ids, tensor_split),
+        manager,
+        reg,
     )
 
 
 @router.post("/models/{model_name}/declone")
-async def declone_model_endpoint(model_name: str, request: Request):
+async def declone_model_endpoint(
+    model_name: str,
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     require_admin(request)
     return await _runtime_control_call(
-        model_name, "decloned", lambda manager: manager.declone_model(model_name),
+        model_name,
+        "decloned",
+        lambda mgr: mgr.declone_model(model_name),
+        manager,
+        reg,
     )
 
 
 @router.post("/models/{model_name}/pin")
-async def pin_model_endpoint(model_name: str, request: Request):
+async def pin_model_endpoint(
+    model_name: str,
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     require_admin(request)
     try:
         data = await request.json()
@@ -376,23 +421,39 @@ async def pin_model_endpoint(model_name: str, request: Request):
     if not isinstance(data, dict) or "gpu" not in data:
         raise HTTPException(status_code=400, detail="Body must contain gpu")
     return await _runtime_control_call(
-        model_name, "pinned", lambda manager: manager.pin_model(model_name, data["gpu"]),
+        model_name,
+        "pinned",
+        lambda mgr: mgr.pin_model(model_name, data["gpu"]),
+        manager,
+        reg,
     )
 
 
 @router.post("/models/{model_name}/unpin")
-async def unpin_model_endpoint(model_name: str, request: Request):
+async def unpin_model_endpoint(
+    model_name: str,
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     require_admin(request)
     return await _runtime_control_call(
-        model_name, "unpinned", lambda manager: manager.unpin_model(model_name),
+        model_name,
+        "unpinned",
+        lambda mgr: mgr.unpin_model(model_name),
+        manager,
+        reg,
     )
 
 
 @router.post("/switch/{model_name}")
-async def switch_model(model_name: str, request: Request):
+async def switch_model(
+    model_name: str,
+    request: Request,
+    manager: ManagerDep,
+):
     """Start a model with GPU allocation."""
     require_admin(request)
-    manager = _get_manager()
     try:
         active = await manager.start_model(model_name)
         return {
@@ -400,7 +461,7 @@ async def switch_model(model_name: str, request: Request):
             "model": model_name,
             "gpu": active.gpu,
             "gpus": getattr(active, "gpus", [] if active.gpu is None else [active.gpu]),
-            "port": active.port
+            "port": active.port,
         }
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -414,10 +475,13 @@ async def switch_model(model_name: str, request: Request):
 
 
 @router.post("/stop/{model_name}")
-async def stop_model_endpoint(model_name: str, request: Request):
+async def stop_model_endpoint(
+    model_name: str,
+    request: Request,
+    manager: ManagerDep,
+):
     """Stop an active model."""
     require_admin(request)
-    manager = _get_manager()
     if not manager.get_active(model_name):
         raise HTTPException(status_code=404, detail=f"Model '{model_name}' is not active")
     try:
@@ -428,7 +492,10 @@ async def stop_model_endpoint(model_name: str, request: Request):
 
 
 @router.post("/models/load")
-async def models_load(request: Request):
+async def models_load(
+    request: Request,
+    manager: ManagerDep,
+):
     """Router-mode alias of /switch/{name}, called by stock llama.cpp webui."""
     require_admin(request)
     try:
@@ -438,11 +505,14 @@ async def models_load(request: Request):
     name = _model_payload_name(payload)
     if not name:
         raise HTTPException(status_code=400, detail="Missing 'model' in body")
-    return await switch_model(name, request)
+    return await switch_model(name, request, manager=manager)
 
 
 @router.post("/models/unload")
-async def models_unload(request: Request):
+async def models_unload(
+    request: Request,
+    manager: ManagerDep,
+):
     """Router-mode alias of /stop/{name}, called by stock llama.cpp webui."""
     require_admin(request)
     try:
@@ -452,14 +522,18 @@ async def models_unload(request: Request):
     name = _model_payload_name(payload)
     if not name:
         raise HTTPException(status_code=400, detail="Missing 'model' in body")
-    return await stop_model_endpoint(name, request)
+    return await stop_model_endpoint(name, request, manager=manager)
 
 
 @router.get("/alpha")
-async def get_alpha(request: Request):
+async def get_alpha(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     """Return runtime LoRA adapter scales for the active backend."""
     require_api(request)
-    model_name, active = await _active_alpha_target(request)
+    model_name, active = await _active_alpha_target(request, manager, reg)
     return {
         "model": model_name,
         "port": active.port,
@@ -468,7 +542,11 @@ async def get_alpha(request: Request):
 
 
 @router.post("/alpha")
-async def set_alpha(request: Request):
+async def set_alpha(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+):
     """Set runtime LoRA alpha for the active backend without rebaking GGUFs."""
     require_admin(request)
     body = await request.body()
@@ -494,7 +572,7 @@ async def set_alpha(request: Request):
     if adapter_id < 0:
         raise HTTPException(status_code=400, detail="'id' must be non-negative")
 
-    model_name, active = await _active_alpha_target(request)
+    model_name, active = await _active_alpha_target(request, manager, reg)
     before = await _backend_lora_adapters(active)
     # The backend replaces its entire adapter-scale list on every call, so a
     # single-entry payload silently zeroes every other adapter's scale. Preserve
@@ -528,7 +606,10 @@ async def set_alpha(request: Request):
 
 
 @router.post("/ingest")
-async def ingest_model(request: Request):
+async def ingest_model(
+    request: Request,
+    reg: RegistryDep,
+):
     """Download and register a new model."""
     require_admin(request)
     try:
@@ -564,7 +645,7 @@ async def ingest_model(request: Request):
         raise HTTPException(status_code=500, detail=f"Failed to download model: {str(e)}")
 
     try:
-        registry.add(model_alias, {
+        reg.add(model_alias, {
             "file": f"gguf/{model_filename}",
             "mmproj": None,
             "ctx-size": ctx_size,
@@ -576,7 +657,12 @@ async def ingest_model(request: Request):
 
 
 @router.get("/props")
-async def props(request: Request):
+async def props(
+    request: Request,
+    manager: ManagerDep,
+    reg: RegistryDep,
+    fallback_tracker: FallbackTrackerDep,
+):
     """Router-mode /props for the stock llama.cpp webui.
 
     Without ?model=<id> returns server-wide router props.
@@ -588,10 +674,9 @@ async def props(request: Request):
     autoload = request.query_params.get("autoload", "true").lower() not in {"false", "0", "no", "off"}
 
     if not model_name:
-        return _synthetic_props()
+        return _synthetic_props(reg=reg)
 
-    resolved = registry.resolve(model_name)
-    manager = _get_manager()
+    resolved = reg.resolve(model_name)
     is_default = not resolved and is_default_slug(model_name)
     if is_default:
         resolved = manager.resolve_default_model(include_loading=not autoload)
@@ -600,8 +685,8 @@ async def props(request: Request):
             resolved = manager.resolve_default_model(include_loading=False)
         if not resolved:
             if not autoload:
-                preferred = registry.get_default_target()
-                return _synthetic_props(registry.resolve(preferred) if preferred else None)
+                preferred = reg.get_default_target()
+                return _synthetic_props(reg.resolve(preferred) if preferred else None, reg=reg)
             raise HTTPException(
                 status_code=503,
                 detail="No online completion model available for 'default'",
@@ -611,12 +696,11 @@ async def props(request: Request):
 
     active = manager.get_active(resolved)
     if not autoload and (not active or getattr(active, "status", None) != MODEL_STATUS_LOADED):
-        return _synthetic_props(resolved)
+        return _synthetic_props(resolved, reg=reg)
 
-    resolved_cfg = registry.get(resolved) or {}
-    from grimoire import entrypoint
-    if resolved_cfg.get("fallback") and entrypoint.fallback_hold_active(resolved):
-        return _synthetic_props(resolved)
+    resolved_cfg = reg.get(resolved) or {}
+    if resolved_cfg.get("fallback") and fallback_tracker.is_active(resolved):
+        return _synthetic_props(resolved, reg=reg)
 
     try:
         active = await manager.start_model(resolved, evict=False if is_default else is_admin(request))
@@ -627,7 +711,7 @@ async def props(request: Request):
     except Exception as e:
         if resolved_cfg.get("fallback"):
             logger.info(f"Falling back to synthetic /props for {resolved}: {e}")
-            return _synthetic_props(resolved)
+            return _synthetic_props(resolved, reg=reg)
         logger.error(f"Failed to start {resolved} for /props: {e}")
         raise HTTPException(status_code=502, detail="Model server unavailable")
 
@@ -640,4 +724,4 @@ async def props(request: Request):
             return data
     except Exception as e:
         logger.info(f"Falling back to synthetic /props for {resolved}: {e}")
-    return _synthetic_props(resolved)
+    return _synthetic_props(resolved, reg=reg)

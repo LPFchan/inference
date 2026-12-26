@@ -9,7 +9,6 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import grimoire.launcher as launcher
-import grimoire.model_manager as mm
 from grimoire.model_manager import (
     ActiveModel,
     GpuPlacement,
@@ -94,9 +93,12 @@ class PlacementTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=cfg):
                 validate_multi_gpu_selectors(cfg, placement)
 
-        with patch.object(mm.registry, "get_family_defaults", return_value={"extra-args": ["--tensor-split", "1"]}):
-            with self.assertRaisesRegex(ValueError, "has 1 values"):
-                validate_multi_gpu_selectors({"family": "test"}, placement)
+        with self.assertRaisesRegex(ValueError, "has 1 values"):
+            validate_multi_gpu_selectors(
+                {"family": "test"},
+                placement,
+                family_defaults_getter=lambda _f: {"extra-args": ["--tensor-split", "1"]},
+            )
 
     def test_registry_gpu_ids_validation(self):
         with tempfile.TemporaryDirectory() as td:
@@ -132,61 +134,52 @@ class PlacementTests(unittest.TestCase):
                     self.assertFalse(registry.validate("model", gpu_count=2)[0], field)
 
     def test_explicit_allocation_dedupes_incumbents_and_blocks_fixed(self):
-        manager = ModelManager(gpu_count=2)
-        spanning = FakeActive("spanning", [0, 1], 8001)
-        manager.active = {"spanning": spanning}
         registry = MagicMock()
         registry.get_fixed_gpu.return_value = None
         registry.is_fixed.return_value = False
-        with patch.object(mm, "registry", registry):
-            placement, victims = run(manager._allocate_gpu("new", {"gpu-ids": [0, 1]}))
+        manager = ModelManager(gpu_count=2, registry=registry)
+        spanning = FakeActive("spanning", [0, 1], 8001)
+        manager.active = {"spanning": spanning}
+        placement, victims = run(manager._allocate_gpu("new", {"gpu-ids": [0, 1]}))
         self.assertEqual(placement.device_ids, (0, 1))
         self.assertEqual(victims, [("spanning", spanning)])
 
         registry.is_fixed.return_value = True
-        with patch.object(mm, "registry", registry):
-            with self.assertRaisesRegex(RuntimeError, "Cannot evict pinned model"):
-                run(manager._allocate_gpu("new", {"gpu-ids": [0, 1]}))
+        with self.assertRaisesRegex(RuntimeError, "Cannot evict pinned model"):
+            run(manager._allocate_gpu("new", {"gpu-ids": [0, 1]}))
 
     def test_explicit_allocation_honors_full_gpu_mask(self):
-        manager = ModelManager(gpu_count=2)
-        manager.gpu_mask = {0}
         registry = MagicMock()
         registry.get_fixed_gpu.return_value = None
-        with patch.object(mm, "registry", registry):
-            with self.assertRaisesRegex(RuntimeError, "excluded by active GPU mask"):
-                run(manager._allocate_gpu("new", {"gpu-ids": [0, 1]}))
+        manager = ModelManager(gpu_count=2, registry=registry)
+        manager.gpu_mask = {0}
+        with self.assertRaisesRegex(RuntimeError, "excluded by active GPU mask"):
+            run(manager._allocate_gpu("new", {"gpu-ids": [0, 1]}))
 
     def test_scalar_replacement_can_evict_sharded_incumbent_from_allowed_member(self):
-        manager = ModelManager(gpu_count=2)
-        manager.gpu_mask = {1}
-        spanning = FakeActive("spanning", [0, 1], 8001)
-        manager.active = {"spanning": spanning}
         registry = MagicMock()
         registry.get_fixed_gpu.return_value = None
         registry.is_fixed.return_value = False
-        with patch.object(mm, "registry", registry):
-            placement, victims = run(manager._allocate_gpu("new", {}))
+        manager = ModelManager(gpu_count=2, registry=registry)
+        manager.gpu_mask = {1}
+        spanning = FakeActive("spanning", [0, 1], 8001)
+        manager.active = {"spanning": spanning}
+        placement, victims = run(manager._allocate_gpu("new", {}))
         self.assertEqual(placement.device_ids, (1,))
         self.assertEqual(victims, [("spanning", spanning)])
 
     def test_budgeted_model_cannot_colocate_with_pinned_sharded_incumbent(self):
-        manager = ModelManager(gpu_count=2)
-        spanning = FakeActive("spanning", [0, 1], 8001)
-        manager.active = {"spanning": spanning}
         registry = MagicMock()
         registry.get_fixed_gpu.return_value = 1
         registry.is_fixed.side_effect = lambda name: name == "spanning"
-        with patch.object(mm, "registry", registry), \
-             patch.object(manager, "_get_gpu_free_vram_mib", return_value=24000):
+        manager = ModelManager(gpu_count=2, registry=registry)
+        spanning = FakeActive("spanning", [0, 1], 8001)
+        manager.active = {"spanning": spanning}
+        with patch.object(manager, "_get_gpu_free_vram_mib", return_value=24000):
             with self.assertRaisesRegex(RuntimeError, "exclusively occupied"):
                 run(manager._allocate_gpu("budgeted", {"vram-budget-mib": 1000}))
 
     def test_partial_stop_failure_rolls_back_only_stopped_victims(self):
-        manager = ModelManager(gpu_count=2)
-        first = FakeActive("first", [0], 8001)
-        second = FakeActive("second", [1], 8011, stop_error=RuntimeError("stop failed"))
-        manager.active = {"first": first, "second": second}
         cfg = {"file": "model.gguf", "gpu-ids": [0, 1]}
         registry = MagicMock()
         registry.resolve.return_value = "new"
@@ -194,14 +187,18 @@ class PlacementTests(unittest.TestCase):
         registry.validate.return_value = (True, "OK")
         registry.get_fixed_gpu.return_value = None
         registry.is_fixed.return_value = False
+        registry.get_family_defaults.return_value = {}
+        manager = ModelManager(gpu_count=2, registry=registry, route_publisher=lambda _: None)
+        first = FakeActive("first", [0], 8001)
+        second = FakeActive("second", [1], 8011, stop_error=RuntimeError("stop failed"))
+        manager.active = {"first": first, "second": second}
         restored = []
 
         async def restore(victims):
             restored.extend(name for name, _ in victims)
             return []
 
-        with patch.object(mm, "registry", registry), \
-             patch.object(manager, "_restore_incumbents", new=AsyncMock(side_effect=restore)):
+        with patch.object(manager, "_restore_incumbents", new=AsyncMock(side_effect=restore)):
             with self.assertRaisesRegex(RuntimeError, "stop failed"):
                 run(manager.start_model("new"))
 

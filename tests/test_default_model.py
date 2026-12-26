@@ -32,10 +32,7 @@ from fastapi.testclient import TestClient
 
 import grimoire.config as config
 import grimoire.entrypoint as entrypoint
-import grimoire.model_manager as model_manager_pkg
 import grimoire.proxy.llama as llama_proxy
-import grimoire.routes.models as models_routes
-import grimoire.routes.registry as registry_routes
 from grimoire.model_manager.active_model import ActiveModel
 from grimoire.model_manager.manager import ModelManager
 from grimoire.registry import ModelRegistry
@@ -158,56 +155,55 @@ class DefaultModelSlugTests(unittest.TestCase):
             },
             default="Mistral-5-Flash-Preview",
         )
-        mgr = ModelManager(gpu_count=2)
+        mgr = ModelManager(gpu_count=2, registry=reg)
         t0 = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
 
-        with patch.object(model_manager_pkg, "registry", reg):
-            # Nothing online yet.
-            self.assertIsNone(mgr.resolve_default_model())
+        # Nothing online yet.
+        self.assertIsNone(mgr.resolve_default_model())
 
-            # Embedder and hosted API alone are not eligible hardware completion models.
-            mgr.active["eastself-embedder-0.6B"] = ActiveModel(
-                "eastself-embedder-0.6B", reg.get("eastself-embedder-0.6B"), port=8001, gpu=0
-            )
-            mgr.active["eastself-embedder-0.6B"].status = config.MODEL_STATUS_LOADED
-            mgr.active["eastself-embedder-0.6B"].is_running = lambda: True
-            mgr.active["Hosted-API"] = self._make_remote_active("Hosted-API", reg.get("Hosted-API"), started=t0)
-            self.assertIsNone(mgr.resolve_default_model())
+        # Embedder and hosted API alone are not eligible hardware completion models.
+        mgr.active["eastself-embedder-0.6B"] = ActiveModel(
+            "eastself-embedder-0.6B", reg.get("eastself-embedder-0.6B"), port=8001, gpu=0
+        )
+        mgr.active["eastself-embedder-0.6B"].status = config.MODEL_STATUS_LOADED
+        mgr.active["eastself-embedder-0.6B"].is_running = lambda: True
+        mgr.active["Hosted-API"] = self._make_remote_active("Hosted-API", reg.get("Hosted-API"), started=t0)
+        self.assertIsNone(mgr.resolve_default_model())
 
-            # When preferred is offline, picks whatever completion model is online.
-            mgr.active["DeepSeek-API"] = self._make_remote_active(
-                "DeepSeek-API", reg.get("DeepSeek-API"), started=t0 + timedelta(minutes=2)
-            )
-            self.assertEqual(mgr.resolve_default_model(), "DeepSeek-API")
+        # When preferred is offline, picks whatever completion model is online.
+        mgr.active["DeepSeek-API"] = self._make_remote_active(
+            "DeepSeek-API", reg.get("DeepSeek-API"), started=t0 + timedelta(minutes=2)
+        )
+        self.assertEqual(mgr.resolve_default_model(), "DeepSeek-API")
 
-            # Non-api-only model beats api-only model even if started earlier.
-            mgr.active["Qwen4-35B-A3B"] = self._make_remote_active(
-                "Qwen4-35B-A3B", reg.get("Qwen4-35B-A3B"), started=t0 + timedelta(minutes=1)
-            )
-            self.assertEqual(mgr.resolve_default_model(), "Qwen4-35B-A3B")
+        # Non-api-only model beats api-only model even if started earlier.
+        mgr.active["Qwen4-35B-A3B"] = self._make_remote_active(
+            "Qwen4-35B-A3B", reg.get("Qwen4-35B-A3B"), started=t0 + timedelta(minutes=1)
+        )
+        self.assertEqual(mgr.resolve_default_model(), "Qwen4-35B-A3B")
 
-            # Most recently started non-api-only model wins when preferred is offline.
-            mgr.active["Step-5-Preview"] = self._make_remote_active(
-                "Step-5-Preview", reg.get("Step-5-Preview"), started=t0 + timedelta(minutes=5)
-            )
-            self.assertEqual(mgr.resolve_default_model(), "Step-5-Preview")
+        # Most recently started non-api-only model wins when preferred is offline.
+        mgr.active["Step-5-Preview"] = self._make_remote_active(
+            "Step-5-Preview", reg.get("Step-5-Preview"), started=t0 + timedelta(minutes=5)
+        )
+        self.assertEqual(mgr.resolve_default_model(), "Step-5-Preview")
 
-            # Preferred model wins whenever it is online.
-            mgr.active["Mistral-5-Flash-Preview"] = self._make_remote_active(
-                "Mistral-5-Flash-Preview", reg.get("Mistral-5-Flash-Preview"), started=t0
-            )
-            self.assertEqual(mgr.resolve_default_model(), "Mistral-5-Flash-Preview")
+        # Preferred model wins whenever it is online.
+        mgr.active["Mistral-5-Flash-Preview"] = self._make_remote_active(
+            "Mistral-5-Flash-Preview", reg.get("Mistral-5-Flash-Preview"), started=t0
+        )
+        self.assertEqual(mgr.resolve_default_model(), "Mistral-5-Flash-Preview")
 
-            # Mirror twins are never returned.
-            twin = self._make_remote_active(
-                "Qwen4-35B-A3B@mirror", reg.get("Qwen4-35B-A3B"), started=t0 + timedelta(minutes=10)
-            )
-            twin.twin_of = "Qwen4-35B-A3B"
-            mgr.active["Qwen4-35B-A3B@mirror"] = twin
-            self.assertEqual(
-                mgr.resolve_default_model(exclude={"Mistral-5-Flash-Preview"}),
-                "Step-5-Preview",
-            )
+        # Mirror twins are never returned.
+        twin = self._make_remote_active(
+            "Qwen4-35B-A3B@mirror", reg.get("Qwen4-35B-A3B"), started=t0 + timedelta(minutes=10)
+        )
+        twin.twin_of = "Qwen4-35B-A3B"
+        mgr.active["Qwen4-35B-A3B@mirror"] = twin
+        self.assertEqual(
+            mgr.resolve_default_model(exclude={"Mistral-5-Flash-Preview"}),
+            "Step-5-Preview",
+        )
 
     def test_v1_models_status_registry_default_and_chat_routing(self):
         reg = self._make_registry(
@@ -241,7 +237,7 @@ class DefaultModelSlugTests(unittest.TestCase):
                 },
             },
         )
-        mgr = ModelManager(gpu_count=2)
+        mgr = ModelManager(gpu_count=2, registry=reg)
         t0 = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
         mgr.active["Mistral-5-Flash-Preview"] = self._make_remote_active(
             "Mistral-5-Flash-Preview", reg.get("Mistral-5-Flash-Preview"), started=t0
@@ -251,19 +247,18 @@ class DefaultModelSlugTests(unittest.TestCase):
             config.INTERNAL_AUTH_SUB_HEADER: "test-user",
             config.INTERNAL_AUTH_ROLE_HEADER: "administrator",
         }
-        client = TestClient(entrypoint.app)
+        recorded_usage = []
+
+        class _UsageSpy:
+            def record(self, *args, **kwargs):
+                recorded_usage.append((args, kwargs))
+
+        app = entrypoint.create_app(registry=reg, manager=mgr, usage_store=_UsageSpy())
+        client = TestClient(app)
 
         with (
-            patch.object(model_manager_pkg, "registry", reg),
-            patch.object(entrypoint, "registry", reg),
-            patch.object(entrypoint, "manager", mgr),
-            patch.object(models_routes, "registry", reg),
-            patch.object(models_routes, "_get_manager", return_value=mgr),
             # /v1/models probes remotes on every list. Keep this fixture's simulated availability.
             patch.object(mgr, "refresh_remote_statuses", new_callable=AsyncMock),
-            patch.object(registry_routes, "registry", reg),
-            patch.object(registry_routes, "_get_manager", return_value=mgr),
-            patch.object(llama_proxy, "registry", reg),
         ):
             # /v1/models advertises 'default' as api_only inheriting Mistral's capabilities.
             v1_resp = client.get("/v1/models", headers=auth)
@@ -321,7 +316,6 @@ class DefaultModelSlugTests(unittest.TestCase):
             # POST /v1/chat/completions with model="default" forwards to active backend,
             # echoes "model": "default", sets x-grimoire-resolved-model, and records real model usage.
             sent_payloads = []
-            recorded_usage = []
 
             class _FakeClient:
                 def build_request(self, method, url, headers=None, params=None, json=None, content=None):
@@ -342,11 +336,6 @@ class DefaultModelSlugTests(unittest.TestCase):
             with (
                 patch.object(llama_proxy, "get_proxy_client", return_value=_FakeClient()),
                 patch.object(llama_proxy, "send_while_connected", side_effect=_fake_send),
-                patch.object(
-                    entrypoint.usage_store,
-                    "record",
-                    side_effect=lambda *args, **kwargs: recorded_usage.append((args, kwargs)),
-                ),
             ):
                 resp = client.post(
                     "/v1/chat/completions",
@@ -537,7 +526,7 @@ class DefaultModelSlugTests(unittest.TestCase):
             },
             default="DeepSeek-V4.1-Flash-1214",
         )
-        mgr = ModelManager(gpu_count=2)
+        mgr = ModelManager(gpu_count=2, registry=reg)
         t0 = datetime(2026, 12, 25, 9, 0, tzinfo=timezone.utc)
         mgr.active["intangerine-gemma4-12b-v6"] = self._make_remote_active(
             "intangerine-gemma4-12b-v6",
@@ -549,7 +538,7 @@ class DefaultModelSlugTests(unittest.TestCase):
             config.INTERNAL_AUTH_SUB_HEADER: "test-user",
             config.INTERNAL_AUTH_ROLE_HEADER: "administrator",
         }
-        client = TestClient(entrypoint.app)
+        client = TestClient(entrypoint.create_app(registry=reg, manager=mgr))
         sent_requests = []
 
         class _FakeClient:
@@ -575,18 +564,9 @@ class DefaultModelSlugTests(unittest.TestCase):
 
         with (
             patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "test-opencode-key"}),
-            patch.object(model_manager_pkg, "registry", reg),
-            patch.object(entrypoint, "registry", reg),
-            patch.object(entrypoint, "manager", mgr),
-            patch.object(entrypoint, "_fallback_until", {}),
-            patch.object(models_routes, "registry", reg),
-            patch.object(models_routes, "_get_manager", return_value=mgr),
             patch.object(mgr, "refresh_remote_statuses", new_callable=AsyncMock),
             patch.object(mgr, "start_replica", side_effect=_unreachable_start),
             patch.object(mgr, "start_model", side_effect=_unreachable_start),
-            patch.object(registry_routes, "registry", reg),
-            patch.object(registry_routes, "_get_manager", return_value=mgr),
-            patch.object(llama_proxy, "registry", reg),
             patch.object(llama_proxy, "get_proxy_client", return_value=_FakeClient()),
             patch.object(llama_proxy, "send_while_connected", side_effect=_fake_send),
             patch.object(entrypoint, "get_proxy_client", return_value=_FakeClient()),

@@ -58,10 +58,11 @@ def _agent_detail(response):
 class ActiveModel:
     """Manage a running model backend process (llama-server)."""
 
-    def __init__(self, name, cfg, port, gpu):
+    def __init__(self, name, cfg, port, gpu, *, registry=None):
         self.name = name
         self.cfg = cfg
         self.port = port
+        self._registry = registry
         if isinstance(gpu, GpuPlacement):
             self.placement = gpu
         elif gpu is None:
@@ -79,7 +80,7 @@ class ActiveModel:
         # Set on a mirror-mode twin: the model this process is a copy of.
         self.twin_of = None
         self._unloading = False
-        self._unload_token = None
+        self._unload_token: object | None = None
         self.backend_type = cfg.get("backend", BACKEND_LLAMA)
         self.remote_running = False
         # A remote agent may stop other residents to fit this one; only
@@ -172,10 +173,10 @@ class ActiveModel:
 
     def _start_llama(self):
         """Start the llama-server process."""
-        cmd = build_cmd(self.cfg, self.port, alias=self.name)
+        cmd = build_cmd(self.cfg, self.port, alias=self.name, registry=self._registry)
         env = os.environ.copy()
         if self.placement is not None:
-            configure_gpu_environment(env, self.cfg, self.placement)
+            configure_gpu_environment(env, self.cfg, self.placement, registry=self._registry)
             # Put turboquant ggml libraries first for llama-server.
             _prepend_library_paths(
                 env,
@@ -189,7 +190,7 @@ class ActiveModel:
         self.process = subprocess.Popen(cmd, env=env, preexec_fn=_spawn_child_preexec)
         return self.process
 
-    async def wait_ready(self, timeout=config.DEFAULT_STARTUP_TIMEOUT):
+    async def wait_ready(self, timeout: float = config.DEFAULT_STARTUP_TIMEOUT):
         """Wait until the backend is ready."""
         deadline = asyncio.get_running_loop().time() + timeout
         url = self.backend_url(self.health_path)
@@ -357,7 +358,8 @@ class ActiveModel:
                 "an explicit tokenizer (HF repo id or local path) is required"
             )
         from transformers import AutoTokenizer
-        source = _strip_hf_prefix(resolve_path(self.cfg, "tokenizer") if _looks_like_local_path(spec) else spec)
+        resolved_source = resolve_path(self.cfg, "tokenizer") if _looks_like_local_path(spec) else spec
+        source = _strip_hf_prefix(str(resolved_source))
         trust_remote = bool(self.cfg.get("tokenizer-trust-remote-code", False))
         self._tokenizer = AutoTokenizer.from_pretrained(source, trust_remote_code=trust_remote)
         return self._tokenizer

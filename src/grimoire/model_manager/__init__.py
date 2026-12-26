@@ -1,11 +1,5 @@
 """Model backend lifecycle management — ActiveModel and ModelManager."""
 
-import asyncio
-import httpx
-
-from grimoire.proxy.routes_table import publish as _publish_route_table
-from grimoire.registry import MODELS_DIR, registry
-
 from grimoire.model_manager.placement import (
     GpuPlacement,
     MIRROR_SUFFIX,

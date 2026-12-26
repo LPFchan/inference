@@ -31,14 +31,11 @@ def lifecycle(monkeypatch, tmp_path):
     registry.get_family_defaults.return_value = {}
     registry.validate.return_value = (True, "OK")
     registry.swap_fixed.return_value = {}
-    monkeypatch.setattr(mm, "registry", registry)
-    manager = mm.ModelManager(gpu_count=1)
+    publish = Mock()
+    manager = mm.ModelManager(gpu_count=1, registry=registry, route_publisher=publish)
     allocate = AsyncMock(return_value=(mm.GpuPlacement((0,)), []))
     monkeypatch.setattr(manager, "_allocate_gpu", allocate)
     monkeypatch.setattr(manager, "_find_available_port_excluding", lambda *args: 8001)
-    publish = Mock()
-    monkeypatch.setattr(mm, "_publish_route_table", publish)
-    monkeypatch.setattr(routes, "_get_manager", lambda: manager)
     monkeypatch.setattr(routes, "require_admin", lambda request: None)
     return SimpleNamespace(
         manager=manager, registry=registry, configs=configs,
@@ -153,8 +150,8 @@ def test_failed_public_unload_retains_owner_and_allows_retry(
     async def unload():
         if webui:
             request = SimpleNamespace(json=AsyncMock(return_value={"model": requested}))
-            return await routes.models_unload(request)
-        return await routes.stop_model_endpoint(requested, None)
+            return await routes.models_unload(request, manager=manager)
+        return await routes.stop_model_endpoint(requested, None, manager=manager)
 
     with pytest.raises(HTTPException) as error:
         asyncio.run(unload())

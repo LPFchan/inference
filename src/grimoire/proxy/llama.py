@@ -7,13 +7,17 @@ import json
 import logging
 import re
 
-import anyio
-from fastapi.responses import StreamingResponse
-
 from grimoire import config
 from grimoire.chat_template import apply_chat_template_kwargs
 from grimoire.proxy import anthropic
 from grimoire.proxy.client import get_proxy_client, send_while_connected
+from grimoire.proxy.sse import record_response_stream
+from grimoire.proxy.streaming import (
+    SSE_LINE_PREFIXES,
+    SSELineBuffer,
+    UpstreamStreamingResponse,
+    extract_sse_data,
+)
 from grimoire.cache import KVCacheStore
 from grimoire.plugins import plugin_manager
 from grimoire.registry import registry
@@ -208,8 +212,8 @@ def _normalize_response_payload(data, model_name, seen_tool_call_ids=None):
 
 
 def _rewrite_sse_line(line, model_name, seen_tool_call_ids=None):
-    stripped = line.lstrip()
-    if not stripped.startswith(b"data:"):
+    body = extract_sse_data(line)
+    if body is None:
         return line
     if line.endswith(b"\r\n"):
         eol = b"\r\n"
@@ -217,10 +221,6 @@ def _rewrite_sse_line(line, model_name, seen_tool_call_ids=None):
         eol = b"\n"
     else:
         eol = b""
-    content = line[:len(line) - len(eol)] if eol else line
-    body = content[content.find(b":") + 1:].strip()
-    if not body or body == b"[DONE]":
-        return line
     try:
         data = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
@@ -256,108 +256,49 @@ def _rewrite_chunk_model(chunk, model_name):
     return chunk
 
 
-_SSE_LINE_PREFIXES = (b"data:", b":", b"event:", b"id:", b"retry:")
-
-
 async def _rewrite_stream_model(stream, model_name):
     """Yield response chunks with model ids and vLLM response fields normalized."""
-    buf = bytearray()
+    buf = SSELineBuffer(keepends=True)
     is_sse = None
     seen_tool_call_ids = {}
 
     async for chunk in stream:
         if not chunk:
             continue
-        buf.extend(chunk)
+        if is_sse is True:
+            lines = buf.feed(chunk)
+            if lines:
+                yield b"".join(
+                    _rewrite_sse_line(line, model_name, seen_tool_call_ids) for line in lines
+                )
+            continue
+
+        buf.append_raw(chunk)
         if is_sse is None:
-            stripped = bytes(buf).lstrip()
+            stripped = buf.raw_bytes().lstrip()
             if not stripped:
                 continue
-            if stripped.startswith(_SSE_LINE_PREFIXES):
+            if stripped.startswith(SSE_LINE_PREFIXES):
                 is_sse = True
-            elif any(p.startswith(stripped) for p in _SSE_LINE_PREFIXES):
+                lines = buf.drain_lines()
+                if lines:
+                    yield b"".join(
+                        _rewrite_sse_line(line, model_name, seen_tool_call_ids) for line in lines
+                    )
+            elif any(p.startswith(stripped) for p in SSE_LINE_PREFIXES):
                 continue
             else:
                 is_sse = False
-        if is_sse:
-            out_parts = []
-            while True:
-                nl = buf.find(b"\n")
-                if nl == -1:
-                    break
-                line = bytes(buf[:nl + 1])
-                del buf[:nl + 1]
-                out_parts.append(_rewrite_sse_line(line, model_name, seen_tool_call_ids))
-            if out_parts:
-                yield b"".join(out_parts)
 
-    if buf:
+    rest = buf.flush()
+    if rest:
         if is_sse:
-            yield _rewrite_sse_line(bytes(buf), model_name, seen_tool_call_ids)
+            yield _rewrite_sse_line(rest, model_name, seen_tool_call_ids)
         else:
-            yield _rewrite_chunk_model(bytes(buf), model_name)
+            yield _rewrite_chunk_model(rest, model_name)
 
 
-class _ManagedStream:
-    """Idempotent cleanup wrapper paired with a real async generator for ASGI finalization."""
-
-    def __init__(self, gen, on_close):
-        self._gen = gen
-        self._on_close = on_close
-        self._closed = False
-
-    async def aclose(self):
-        if self._closed:
-            return
-        self._closed = True
-        with anyio.CancelScope(shield=True):
-            try:
-                aclose = getattr(self._gen, "aclose", None)
-                if callable(aclose):
-                    await aclose()
-            finally:
-                res = self._on_close()
-                if asyncio.iscoroutine(res):
-                    await res
-
-    async def iterate(self):
-        try:
-            async for chunk in self._gen:
-                yield chunk
-        finally:
-            await self.aclose()
-
-
-async def _proxy_chat(requested_model, payload, active, **kwargs):
-    """Forward a chat request, counting it in flight on `active` until its response ends.
-
-    `ModelManager.pick_replica` sends new work to the mirrored copy with the
-    fewest requests in flight. The count starts before the first await, so a
-    burst of requests sees each other, and covers the wait for the conversation
-    slot.
-    """
-    active.inflight = getattr(active, "inflight", 0) + 1
-    try:
-        response = await _forward_chat(requested_model, payload, active, **kwargs)
-    except BaseException:
-        active.inflight -= 1
-        raise
-    forward_managed = getattr(response, "_managed_stream", None)
-
-    async def _cleanup_proxy():
-        try:
-            if forward_managed is not None:
-                await forward_managed.aclose()
-        finally:
-            active.inflight -= 1
-
-    managed = _ManagedStream(response.body_iterator, _cleanup_proxy)
-    response.body_iterator = managed.iterate()
-    response._managed_stream = managed
-    return response
-
-
-async def _forward_chat(
+async def _proxy_chat(
     requested_model,
     payload,
     active,
@@ -368,53 +309,70 @@ async def _forward_chat(
     request=None,
     resolved_model=None,
     response_model=None,
+    *,
+    reg=None,
+    usage_store=None,
+    plugins=None,
 ):
-    """Proxy chat completions while keeping the upstream client open."""
-    # Local imports avoid circular dependency with entrypoint.
-    from grimoire.entrypoint import _record_response_stream
+    """Forward a chat request, tracking inflight/KV slot/upstream in a single lifecycle.
 
-    active_cfg = active.cfg
-    requested_name = resolved_model or registry.resolve(requested_model) or requested_model
-    model_cfg = active_cfg if requested_name == active.name else (registry.get(requested_name) or active_cfg)
+    `ModelManager.pick_replica` sends new work to the mirrored copy with the
+    fewest requests in flight. The count starts before the first await, so a
+    burst of requests sees each other, and covers the wait for the conversation
+    slot.
+    """
+    del history_conversation_id
+    active_registry = reg if reg is not None else registry
+    active_plugins = plugins if plugins is not None else plugin_manager
 
-    payload = copy.deepcopy(payload)
-    if payload.get("stream"):
-        so = payload.get("stream_options")
-        if isinstance(so, dict):
-            so["include_usage"] = True
-        else:
-            payload["stream_options"] = {"include_usage": True}
-    family_defaults = registry.get_family_defaults(model_cfg.get("family"))
-    payload = apply_chat_template_kwargs(payload, model_cfg, family_defaults)
-    payload = plugin_manager.before_request(payload, requested_name, model_cfg)
-    backend_model_id = await active.get_backend_model_id()
-    payload["model"] = backend_model_id
-    claude = anthropic.is_anthropic(active_cfg)
-    url = _active_backend_url(active, "v1/messages" if claude else "v1/chat/completions")
-    headers = _remote_headers(active, request, user_hash)
-    validated_conversation_id = conversation_id if isinstance(conversation_id, str) else None
-    if validated_conversation_id:
-        validated_conversation_id = "\0".join(
-            (active.name, user_hash or "anonymous", validated_conversation_id)
+    active.inflight = getattr(active, "inflight", 0) + 1
+    slot_guard = None
+    try:
+        active_cfg = active.cfg
+        requested_name = resolved_model or active_registry.resolve(requested_model) or requested_model
+        model_cfg = (
+            active_cfg
+            if requested_name == active.name
+            else (active_registry.get(requested_name) or active_cfg)
         )
 
-    supports_kv_slots = getattr(active, "supports_kv_slots", active.backend_type == "llama")
-    store = _kv_store(active) if supports_kv_slots else None
+        payload = copy.deepcopy(payload)
+        if payload.get("stream"):
+            so = payload.get("stream_options")
+            if isinstance(so, dict):
+                so["include_usage"] = True
+            else:
+                payload["stream_options"] = {"include_usage": True}
+        family_defaults = active_registry.get_family_defaults(model_cfg.get("family"))
+        payload = apply_chat_template_kwargs(payload, model_cfg, family_defaults)
+        payload = active_plugins.before_request(payload, requested_name, model_cfg)
+        backend_model_id = await active.get_backend_model_id()
+        payload["model"] = backend_model_id
+        claude = anthropic.is_anthropic(active_cfg)
+        url = _active_backend_url(active, "v1/messages" if claude else "v1/chat/completions")
+        headers = _remote_headers(active, request, user_hash)
+        validated_conversation_id = conversation_id if isinstance(conversation_id, str) else None
+        if validated_conversation_id:
+            validated_conversation_id = "\0".join(
+                (active.name, user_hash or "anonymous", validated_conversation_id)
+            )
 
-    client = get_proxy_client()
-    slot_guard = None
-    slot_url = None
-    needs_slot_guard = validated_conversation_id is not None and supports_kv_slots
-    if needs_slot_guard:
-        slot_guard = _slot_lock(active)
-        await slot_guard.acquire()
-    try:
-        payload = await plugin_manager.before_backend_request(
+        supports_kv_slots = getattr(active, "supports_kv_slots", active.backend_type == "llama")
+        store = _kv_store(active) if supports_kv_slots else None
+
+        client = get_proxy_client()
+        needs_slot_guard = validated_conversation_id is not None and supports_kv_slots
+        if needs_slot_guard:
+            slot_guard = _slot_lock(active)
+            await slot_guard.acquire()
+
+        payload = await active_plugins.before_backend_request(
             payload, requested_name, model_cfg, backend_model_id, client, url, headers
         )
         payload = _apply_model_logit_bias(payload, model_cfg)
 
         if needs_slot_guard:
+            assert store is not None
             # Three-tier KV cache: VRAM -> RAM (tmpfs) -> SSD.
             # The guard is only for slot save/restore mutations; ordinary chat
             # completions carry no conversation id, skip this branch entirely,
@@ -447,6 +405,7 @@ async def _forward_chat(
     except BaseException:
         if slot_guard is not None:
             slot_guard.release()
+        active.inflight -= 1
         raise
 
     non_streaming = not payload.get("stream", True)
@@ -455,7 +414,7 @@ async def _forward_chat(
         stream = upstream.aiter_raw()
         if claude and upstream.status_code == 200:
             stream = anthropic.from_messages(stream, bool(payload.get("stream")))
-        stream = plugin_manager.wrap_response_stream(stream, requested_name, model_cfg)
+        stream = active_plugins.wrap_response_stream(stream, requested_name, model_cfg)
         # Echo explicit compatibility aliases (or a virtual slug like 'default').
         # Fuzzy matches still use the catalog name.
         if response_model is not None:
@@ -465,7 +424,7 @@ async def _forward_chat(
             response_name = requested_model if requested_model in aliases else requested_name
         stream = _rewrite_stream_model(stream, response_name)
         if user_hash:
-            stream = _record_response_stream(
+            stream = record_response_stream(
                 stream,
                 user_hash,
                 None,
@@ -474,6 +433,7 @@ async def _forward_chat(
                 payload,
                 record_history=False,
                 record_usage=record_usage,
+                usage_store=usage_store,
             )
         if non_streaming:
             body_parts = []
@@ -492,23 +452,24 @@ async def _forward_chat(
             async for chunk in stream:
                 yield chunk
 
-    async def _cleanup_forward():
+    async def _cleanup():
         try:
             await upstream.aclose()
         finally:
-            if slot_guard is not None:
-                slot_guard.release()
+            try:
+                if slot_guard is not None:
+                    slot_guard.release()
+            finally:
+                active.inflight -= 1
 
     resp_headers = {"x-request-id": requested_model, config.INTERNAL_BACKEND_HEADER: _backend_origin(active)}
     content_type = upstream.headers.get("content-type")
     if content_type:
         resp_headers["content-type"] = content_type
 
-    forward_managed = _ManagedStream(body_iter(), _cleanup_forward)
-    response = StreamingResponse(
-        forward_managed.iterate(),
+    return UpstreamStreamingResponse(
+        body_iter(),
+        on_close=_cleanup,
         status_code=upstream.status_code,
         headers=resp_headers,
     )
-    response._managed_stream = forward_managed
-    return response

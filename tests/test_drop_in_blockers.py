@@ -16,12 +16,14 @@ os.environ.setdefault("GRIMOIRE_HISTORY_PATH", str(Path(tempfile.gettempdir()) /
 os.environ.setdefault("GRIMOIRE_USAGE_PATH", str(Path(tempfile.gettempdir()) / "grimoire-test-usage.sqlite3"))
 
 from fastapi import HTTPException
+from fastapi.testclient import TestClient
 
 import grimoire.config as config
 import grimoire.entrypoint as entrypoint
-import grimoire.model_manager as mm_module
 import grimoire.routes.registry as registry_routes
 from grimoire.auth import identity_hash
+from grimoire.model_manager import ModelManager, build_cmd
+from grimoire.proxy.sse import record_response_stream
 from grimoire.registry import ModelRegistry
 
 
@@ -55,24 +57,22 @@ class DropInBlockerTests(unittest.TestCase):
 
     def test_build_cmd_binds_backend_to_loopback(self):
         with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file:
-            cmd = entrypoint.build_cmd({"file": model_file.name}, port=8001)
+            cmd = build_cmd({"file": model_file.name}, port=8001)
         self.assertEqual(cmd[cmd.index("--host") + 1], "127.0.0.1")
 
     def test_build_cmd_merges_template_kwargs_and_keeps_reasoning_per_request(self):
-        with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file, patch.object(
-            mm_module.registry,
-            "get_family_defaults",
-            return_value={
-                "extra-args": ["--chat-template-kwargs", '{"preserve_thinking":true}']
-            },
-        ):
+        class FakeFamilyRegistry:
+            def get_family_defaults(self, _family):
+                return {"extra-args": ["--chat-template-kwargs", '{"preserve_thinking":true}']}
+
+        with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file:
             cfg = {
                 "file": model_file.name,
                 "family": "qwen",
                 "extra-args": ["--chat-template-kwargs", '{"reasoning_effort":"low"}'],
             }
             original = json.loads(json.dumps(cfg))
-            cmd = entrypoint.build_cmd(cfg, port=8001)
+            cmd = build_cmd(cfg, port=8001, registry=FakeFamilyRegistry())
 
         self.assertEqual(cmd.count("--chat-template-kwargs"), 1)
         kwargs = json.loads(cmd[cmd.index("--chat-template-kwargs") + 1])
@@ -82,23 +82,25 @@ class DropInBlockerTests(unittest.TestCase):
     def test_build_cmd_uses_family_chat_template_with_model_override(self):
         with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file, \
              tempfile.NamedTemporaryFile(suffix=".jinja") as family_template, \
-             tempfile.NamedTemporaryFile(suffix=".jinja") as model_template, \
-             patch.object(
-                 mm_module.registry,
-                 "get_family_defaults",
-                 return_value={"chat-template-file": family_template.name},
-             ):
-            inherited = entrypoint.build_cmd(
+             tempfile.NamedTemporaryFile(suffix=".jinja") as model_template:
+            class FakeFamilyRegistry:
+                def get_family_defaults(self, _family):
+                    return {"chat-template-file": family_template.name}
+
+            reg = FakeFamilyRegistry()
+            inherited = build_cmd(
                 {"file": model_file.name, "family": "gemma4"},
                 port=8001,
+                registry=reg,
             )
-            overridden = entrypoint.build_cmd(
+            overridden = build_cmd(
                 {
                     "file": model_file.name,
                     "family": "gemma4",
                     "chat-template-file": model_template.name,
                 },
                 port=8001,
+                registry=reg,
             )
 
         self.assertEqual(
@@ -145,21 +147,16 @@ class DropInBlockerTests(unittest.TestCase):
                 def is_running(self):
                     return True
 
-            old_registry = mm_module.registry
-            try:
-                mm_module.registry = FakeRegistry()
-                manager = entrypoint.ModelManager(gpu_count=1)
-                active = FakeActive()
-                manager.active[active.name] = active
+            manager = ModelManager(gpu_count=1, registry=FakeRegistry(), route_publisher=lambda _: None)
+            active = FakeActive()
+            manager.active[active.name] = active
 
-                reused = asyncio.run(manager.start_model("qwen-low"))
+            reused = asyncio.run(manager.start_model("qwen-low"))
 
-                self.assertIs(reused, active)
-                self.assertIs(manager.get_active("qwen-low"), active)
-                self.assertEqual(manager.get_status("qwen-low"), config.MODEL_STATUS_LOADED)
-                self.assertEqual(list(manager.active), ["qwen-xhigh"])
-            finally:
-                mm_module.registry = old_registry
+            self.assertIs(reused, active)
+            self.assertIs(manager.get_active("qwen-low"), active)
+            self.assertEqual(manager.get_status("qwen-low"), config.MODEL_STATUS_LOADED)
+            self.assertEqual(list(manager.active), ["qwen-xhigh"])
 
     def test_command_equivalence_does_not_merge_unrelated_aliases_or_replicas(self):
         with tempfile.NamedTemporaryFile(suffix=".gguf") as model_file:
@@ -196,21 +193,16 @@ class DropInBlockerTests(unittest.TestCase):
                 def is_running(self):
                     return True
 
-            old_registry = mm_module.registry
-            try:
-                mm_module.registry = FakeRegistry()
-                manager = entrypoint.ModelManager(gpu_count=2)
-                manager.active["plain-a"] = FakeActive("plain-a")
-                self.assertEqual(manager._compatible_active_entry("plain-b"), (None, None))
+            manager = ModelManager(gpu_count=2, registry=FakeRegistry())
+            manager.active["plain-a"] = FakeActive("plain-a")
+            self.assertEqual(manager._compatible_active_entry("plain-b"), (None, None))
 
-                manager.active = {"reasoning-a": FakeActive("reasoning-a")}
-                self.assertEqual(manager._compatible_active_entry("reasoning-b"), (None, None))
+            manager.active = {"reasoning-a": FakeActive("reasoning-a")}
+            self.assertEqual(manager._compatible_active_entry("reasoning-b"), (None, None))
 
-                sharded = dict(configs["reasoning-b"], **{"gpu-ids": [0, 1]})
-                configs["reasoning-sharded"] = sharded
-                self.assertEqual(manager._compatible_active_entry("reasoning-sharded"), (None, None))
-            finally:
-                mm_module.registry = old_registry
+            sharded = dict(configs["reasoning-b"], **{"gpu-ids": [0, 1]})
+            configs["reasoning-sharded"] = sharded
+            self.assertEqual(manager._compatible_active_entry("reasoning-sharded"), (None, None))
 
     def test_webui_cache_id_does_not_enable_legacy_history_recording(self):
         request = FakeRequest(headers={"x-grimoire-kv-conversation-id": "conv-cache"})
@@ -268,23 +260,22 @@ class DropInBlockerTests(unittest.TestCase):
                     self.stop_calls += 1
                     self.running = False
 
-            with patch.object(mm_module, "registry", FakeRegistry()):
-                manager = entrypoint.ModelManager(gpu_count=2)
-                owner = FakeActive()
-                manager.active[owner.name] = owner
-                self.assertIs(manager.get_active("reasoning-low"), owner)
+            manager = ModelManager(gpu_count=2, registry=FakeRegistry(), route_publisher=lambda _: None)
+            owner = FakeActive()
+            manager.active[owner.name] = owner
+            self.assertIs(manager.get_active("reasoning-low"), owner)
 
-                active, metadata = asyncio.run(manager.pin_model("reasoning-low", 1))
+            active, metadata = asyncio.run(manager.pin_model("reasoning-low", 1))
 
-                self.assertIsNone(active)
-                self.assertIsNone(metadata["gpu"])
-                self.assertEqual(metadata["pinned_gpu"], 1)
-                self.assertEqual(owner.stop_calls, 0)
-                self.assertTrue(owner.is_running())
-                self.assertEqual(list(manager.active), ["reasoning-base"])
+            self.assertIsNone(active)
+            self.assertIsNone(metadata["gpu"])
+            self.assertEqual(metadata["pinned_gpu"], 1)
+            self.assertEqual(owner.stop_calls, 0)
+            self.assertTrue(owner.is_running())
+            self.assertEqual(list(manager.active), ["reasoning-base"])
 
-                owner.running = False
-                self.assertEqual(manager._incumbents_on(0), [])
+            owner.running = False
+            self.assertEqual(manager._incumbents_on(0), [])
 
     def test_proxy_headers_strip_credentials_and_hop_by_hop_headers(self):
         headers = entrypoint._backend_request_headers({
@@ -327,18 +318,13 @@ class DropInBlockerTests(unittest.TestCase):
             def stop(self):
                 self.stopped = True
 
-        old_registry = mm_module.registry
-        try:
-            mm_module.registry = FakeRegistry()
-            manager = entrypoint.ModelManager(gpu_count=1)
-            active = FakeActive()
-            manager.active["canonical"] = active
-            stopped = asyncio.run(manager.stop_model("alias"))
-            self.assertTrue(stopped)
-            self.assertTrue(active.stopped)
-            self.assertNotIn("canonical", manager.active)
-        finally:
-            mm_module.registry = old_registry
+        manager = ModelManager(gpu_count=1, registry=FakeRegistry(), route_publisher=lambda _: None)
+        active = FakeActive()
+        manager.active["canonical"] = active
+        stopped = asyncio.run(manager.stop_model("alias"))
+        self.assertTrue(stopped)
+        self.assertTrue(active.stopped)
+        self.assertNotIn("canonical", manager.active)
 
     def test_start_model_rolls_back_oldest_eviction_when_replacement_fails(self):
         class FakeRegistry:
@@ -380,24 +366,19 @@ class DropInBlockerTests(unittest.TestCase):
                 raise RuntimeError("replacement boom")
             active.restarted += 1
 
-        old_registry = mm_module.registry
-        try:
-            mm_module.registry = FakeRegistry()
-            manager = entrypoint.ModelManager(gpu_count=1)
-            incumbent = FakeIncumbent()
-            manager.active[incumbent.name] = incumbent
+        manager = ModelManager(gpu_count=1, registry=FakeRegistry(), route_publisher=lambda _: None)
+        incumbent = FakeIncumbent()
+        manager.active[incumbent.name] = incumbent
 
-            with patch.object(manager, "_start_active_model", side_effect=fake_start_active_model):
-                with self.assertRaises(RuntimeError) as cm:
-                    asyncio.run(manager.start_model("replacement"))
+        with patch.object(manager, "_start_active_model", side_effect=fake_start_active_model):
+            with self.assertRaises(RuntimeError) as cm:
+                asyncio.run(manager.start_model("replacement"))
 
-            self.assertIn("replacement boom", str(cm.exception))
-            self.assertIs(manager.active.get("incumbent"), incumbent)
-            self.assertNotIn("replacement", manager.active)
-            self.assertEqual(incumbent.stop_calls, 1)
-            self.assertEqual(incumbent.restarted, 1)
-        finally:
-            mm_module.registry = old_registry
+        self.assertIn("replacement boom", str(cm.exception))
+        self.assertIs(manager.active.get("incumbent"), incumbent)
+        self.assertNotIn("replacement", manager.active)
+        self.assertEqual(incumbent.stop_calls, 1)
+        self.assertEqual(incumbent.restarted, 1)
 
     def test_failed_replacement_stop_stays_tracked_as_failed(self):
         class FakeRegistry:
@@ -451,25 +432,24 @@ class DropInBlockerTests(unittest.TestCase):
         async def fake_start_active_model(active):
             raise RuntimeError("replacement boom")
 
-        old_registry = mm_module.registry
-        try:
-            mm_module.registry = FakeRegistry()
-            manager = entrypoint.ModelManager(gpu_count=1)
-            manager.active["incumbent"] = FakeIncumbent()
+        manager = ModelManager(
+            gpu_count=1,
+            registry=FakeRegistry(),
+            active_model_factory=FakeReplacement,
+            route_publisher=lambda _: None,
+        )
+        manager.active["incumbent"] = FakeIncumbent()
 
-            with patch.object(mm_module, "ActiveModel", FakeReplacement), \
-                 patch.object(manager, "_start_active_model", side_effect=fake_start_active_model):
-                with self.assertRaises(RuntimeError) as cm:
-                    asyncio.run(manager.start_model("replacement"))
+        with patch.object(manager, "_start_active_model", side_effect=fake_start_active_model):
+            with self.assertRaises(RuntimeError) as cm:
+                asyncio.run(manager.start_model("replacement"))
 
-            self.assertIn("replacement boom", str(cm.exception))
-            self.assertIn("failed to stop replacement: stop boom", str(cm.exception))
-            failed = manager.active.get("replacement")
-            self.assertIsNotNone(failed)
-            self.assertEqual(failed.status, config.MODEL_STATUS_FAILED)
-            self.assertEqual(failed.stop_calls, 1)
-        finally:
-            mm_module.registry = old_registry
+        self.assertIn("replacement boom", str(cm.exception))
+        self.assertIn("failed to stop replacement: stop boom", str(cm.exception))
+        failed = manager.active.get("replacement")
+        self.assertIsNotNone(failed)
+        self.assertEqual(failed.status, config.MODEL_STATUS_FAILED)
+        self.assertEqual(failed.stop_calls, 1)
 
     def test_failed_incumbent_cleanup_stays_tracked_when_rollback_restart_fails(self):
         class FakeRegistry:
@@ -514,27 +494,22 @@ class DropInBlockerTests(unittest.TestCase):
             active.restart_calls += 1
             raise RuntimeError("restart boom")
 
-        old_registry = mm_module.registry
-        try:
-            mm_module.registry = FakeRegistry()
-            manager = entrypoint.ModelManager(gpu_count=1)
-            incumbent = FakeIncumbent()
-            manager.active[incumbent.name] = incumbent
+        manager = ModelManager(gpu_count=1, registry=FakeRegistry(), route_publisher=lambda _: None)
+        incumbent = FakeIncumbent()
+        manager.active[incumbent.name] = incumbent
 
-            with patch.object(manager, "_start_active_model", side_effect=fake_start_active_model):
-                with self.assertRaises(RuntimeError) as cm:
-                    asyncio.run(manager.start_model("replacement"))
+        with patch.object(manager, "_start_active_model", side_effect=fake_start_active_model):
+            with self.assertRaises(RuntimeError) as cm:
+                asyncio.run(manager.start_model("replacement"))
 
-            self.assertIn("replacement boom", str(cm.exception))
-            self.assertIn("rollback failed for evicted incumbents", str(cm.exception))
-            self.assertIn("failed to stop incumbent: incumbent stop boom", str(cm.exception))
-            failed = manager.active.get("incumbent")
-            self.assertIs(failed, incumbent)
-            self.assertEqual(failed.status, config.MODEL_STATUS_FAILED)
-            self.assertEqual(failed.restart_calls, 1)
-            self.assertEqual(failed.stop_calls, 2)
-        finally:
-            mm_module.registry = old_registry
+        self.assertIn("replacement boom", str(cm.exception))
+        self.assertIn("rollback failed for evicted incumbents", str(cm.exception))
+        self.assertIn("failed to stop incumbent: incumbent stop boom", str(cm.exception))
+        failed = manager.active.get("incumbent")
+        self.assertIs(failed, incumbent)
+        self.assertEqual(failed.status, config.MODEL_STATUS_FAILED)
+        self.assertEqual(failed.restart_calls, 1)
+        self.assertEqual(failed.stop_calls, 2)
 
     def test_usage_is_recorded_from_tail_beyond_history_capture_limit(self):
         class FakeUsageStore:
@@ -551,29 +526,20 @@ class DropInBlockerTests(unittest.TestCase):
         async def consume(async_iter):
             return [chunk async for chunk in async_iter]
 
-        old_usage_store = entrypoint.usage_store
-        old_history_capture = entrypoint.MAX_HISTORY_CAPTURE_BYTES
-        old_usage_capture = entrypoint.MAX_USAGE_CAPTURE_BYTES
         fake_usage = FakeUsageStore()
-        try:
-            entrypoint.usage_store = fake_usage
-            entrypoint.MAX_HISTORY_CAPTURE_BYTES = 1
-            entrypoint.MAX_USAGE_CAPTURE_BYTES = 1024
-            chunks = asyncio.run(consume(entrypoint._record_response_stream(
-                stream(),
-                user_hash="user",
-                conversation_id=None,
-                model_name="model",
-                model_cfg={"cost": {}},
-                payload={},
-                record_history=False,
-            )))
-            self.assertEqual(len(chunks), 2)
-            self.assertEqual(fake_usage.records[0][0][2:4], (3, 4))
-        finally:
-            entrypoint.usage_store = old_usage_store
-            entrypoint.MAX_HISTORY_CAPTURE_BYTES = old_history_capture
-            entrypoint.MAX_USAGE_CAPTURE_BYTES = old_usage_capture
+        chunks = asyncio.run(consume(record_response_stream(
+            stream(),
+            user_hash="user",
+            conversation_id=None,
+            model_name="model",
+            model_cfg={"cost": {}},
+            payload={},
+            record_history=False,
+            usage_store=fake_usage,
+            max_usage_capture_bytes=1024,
+        )))
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(fake_usage.records[0][0][2:4], (3, 4))
 
     def test_cache_warm_skipped_for_remote_backend(self):
         from unittest import mock
@@ -584,21 +550,33 @@ class DropInBlockerTests(unittest.TestCase):
             called.append((args, kwargs))
             return {"ok": True}
 
-        with mock.patch.object(entrypoint, "require_api", return_value=("sub", "hash")), \
-             mock.patch.object(entrypoint.registry, "resolve", return_value="Inkling-2-Mini"), \
-             mock.patch.object(entrypoint.registry, "get", return_value={"backend": "vllm-remote"}), \
-             mock.patch.object(entrypoint, "_with_fallback", side_effect=fake_with_fallback):
-            request = mock.MagicMock()
-            request.headers = {"x-grimoire-cache-warm": "1"}
-            request.json = mock.AsyncMock(return_value={
-                "model": "Inkling-2-Mini",
-                "messages": [{"role": "user", "content": "hi"}],
-                "n_predict": 0,
-                "stream": False,
-            })
-            resp = asyncio.run(entrypoint.chat_completions(request))
+        class FakeRegistry:
+            def resolve(self, name):
+                return "Inkling-2-Mini" if name == "Inkling-2-Mini" else None
+
+            def get(self, name):
+                return {"backend": "vllm-remote"} if name == "Inkling-2-Mini" else None
+
+        reg = FakeRegistry()
+        app = entrypoint.create_app(registry=reg, manager=ModelManager(gpu_count=1, registry=reg))
+        client = TestClient(app)
+
+        with mock.patch.object(entrypoint, "_with_fallback", side_effect=fake_with_fallback):
+            resp = client.post(
+                "/v1/chat/completions",
+                headers={
+                    config.INTERNAL_AUTH_SUB_HEADER: "sub",
+                    "x-grimoire-cache-warm": "1",
+                },
+                json={
+                    "model": "Inkling-2-Mini",
+                    "messages": [{"role": "user", "content": "hi"}],
+                    "n_predict": 0,
+                    "stream": False,
+                },
+            )
             self.assertEqual(resp.status_code, 200)
-            self.assertEqual(json.loads(resp.body), {"status": "skipped", "reason": "remote_backend"})
+            self.assertEqual(resp.json(), {"status": "skipped", "reason": "remote_backend"})
             self.assertEqual(called, [])
 
     def test_ingested_model_preserves_source_mmproj(self):

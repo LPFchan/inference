@@ -1,12 +1,20 @@
 """Grimoire SSE frame builders and response text/usage extractors."""
 
+from __future__ import annotations
+
 import json
 import re
+from collections.abc import AsyncIterator
+from typing import Any
+
+from grimoire import config
+from grimoire.proxy.streaming import iter_sse_json_bytes
+from grimoire.usage import usage_store as default_usage_store
 
 _USAGE_KEY_RE = re.compile(r'"usage"\s*:\s*\{')
 
 
-def _nested(obj, *keys):
+def _nested(obj: Any, *keys: str) -> Any:
     cur = obj
     for k in keys:
         if not isinstance(cur, dict):
@@ -15,22 +23,13 @@ def _nested(obj, *keys):
     return cur
 
 
-def _extract_assistant_text(raw_bytes):
-    text = raw_bytes.decode("utf-8", errors="ignore")
-    pieces = []
+def _extract_assistant_text(raw_bytes: bytes) -> str:
+    pieces: list[str] = []
 
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if not data or data == "[DONE]":
-            continue
-        try:
-            parsed = json.loads(data)
-        except json.JSONDecodeError:
-            continue
+    for parsed in iter_sse_json_bytes(raw_bytes):
         for choice in parsed.get("choices", []) or []:
+            if not isinstance(choice, dict):
+                continue
             delta = choice.get("delta") or {}
             message = choice.get("message") or {}
             content = delta.get("content") or message.get("content") or choice.get("text")
@@ -40,6 +39,7 @@ def _extract_assistant_text(raw_bytes):
     if pieces:
         return "".join(pieces)
 
+    text = raw_bytes.decode("utf-8", errors="ignore")
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
@@ -58,7 +58,7 @@ def _extract_assistant_text(raw_bytes):
     return ""
 
 
-def _usage_from_object(data):
+def _usage_from_object(data: Any) -> dict[str, int] | None:
     if not isinstance(data, dict):
         return None
     usage = data.get("usage")
@@ -72,21 +72,20 @@ def _usage_from_object(data):
         or _nested(usage, "input_tokens_details", "cached_tokens")
     )
     try:
-        input_tokens = int(input_tokens or 0)
-        output_tokens = int(output_tokens or 0)
-        if cached_tokens is not None:
-            cached_tokens = int(cached_tokens)
+        input_tokens_int = int(input_tokens or 0)
+        output_tokens_int = int(output_tokens or 0)
+        cached_tokens_int = int(cached_tokens) if cached_tokens is not None else None
     except (TypeError, ValueError):
         return None
-    if input_tokens <= 0 and output_tokens <= 0:
+    if input_tokens_int <= 0 and output_tokens_int <= 0:
         return None
-    result = {"input_tokens": input_tokens, "output_tokens": output_tokens}
-    if cached_tokens is not None and cached_tokens > 0:
-        result["cached_tokens"] = cached_tokens
+    result = {"input_tokens": input_tokens_int, "output_tokens": output_tokens_int}
+    if cached_tokens_int is not None and cached_tokens_int > 0:
+        result["cached_tokens"] = cached_tokens_int
     return result
 
 
-def _extract_usage(raw_bytes):
+def _extract_usage(raw_bytes: bytes) -> dict[str, int] | None:
     """Extract token usage from JSON or final SSE chunks."""
     text = raw_bytes.decode("utf-8", errors="ignore")
 
@@ -98,18 +97,8 @@ def _extract_usage(raw_bytes):
     except json.JSONDecodeError:
         pass
 
-    found = None
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if not data or data == "[DONE]":
-            continue
-        try:
-            parsed = json.loads(data)
-        except json.JSONDecodeError:
-            continue
+    found: dict[str, int] | None = None
+    for parsed in iter_sse_json_bytes(raw_bytes):
         usage = _usage_from_object(parsed)
         if usage:
             found = usage
@@ -141,25 +130,14 @@ def _extract_usage(raw_bytes):
     return None
 
 
-def _extract_error_message(raw_bytes):
+def _extract_error_message(raw_bytes: bytes) -> str | None:
     """Extract an SSE or JSON error message if present."""
-    text = raw_bytes.decode("utf-8", errors="ignore")
-
-    for line in text.splitlines():
-        line = line.strip()
-        if not line.startswith("data:"):
-            continue
-        data = line[5:].strip()
-        if not data or data == "[DONE]":
-            continue
-        try:
-            parsed = json.loads(data)
-        except json.JSONDecodeError:
-            continue
-        error = parsed.get("error") if isinstance(parsed, dict) else None
+    for parsed in iter_sse_json_bytes(raw_bytes):
+        error = parsed.get("error")
         if isinstance(error, dict) and isinstance(error.get("message"), str) and error["message"]:
             return error["message"]
 
+    text = raw_bytes.decode("utf-8", errors="ignore")
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
@@ -170,7 +148,57 @@ def _extract_error_message(raw_bytes):
     return None
 
 
-def _sse_error_frames(completion_id, created, message):
+async def record_response_stream(
+    stream: AsyncIterator[bytes],
+    user_hash: str,
+    conversation_id: str | None,
+    model_name: str,
+    model_cfg: dict[str, Any],
+    payload: Any,
+    record_history: bool = False,
+    record_usage: bool = True,
+    *,
+    usage_store: Any = None,
+    max_usage_capture_bytes: int | None = None,
+) -> AsyncIterator[bytes]:
+    """Pass response chunks through while capturing head/tail bytes to record token usage."""
+    del conversation_id, payload, record_history
+    store = usage_store if usage_store is not None else default_usage_store
+    capture_cap = (
+        config.MAX_USAGE_CAPTURE_BYTES
+        if max_usage_capture_bytes is None
+        else max_usage_capture_bytes
+    )
+    usage_head = bytearray()
+    usage_tail = bytearray()
+    head_limit = min(capture_cap, 64 * 1024) if capture_cap > 0 else 0
+    truncated = False
+    try:
+        async for chunk in stream:
+            if capture_cap > 0:
+                if len(usage_head) < head_limit:
+                    usage_head.extend(chunk[: head_limit - len(usage_head)])
+                usage_tail.extend(chunk)
+                if len(usage_tail) > capture_cap:
+                    del usage_tail[: len(usage_tail) - capture_cap]
+                    truncated = True
+            yield chunk
+    finally:
+        usage = _extract_usage(bytes(usage_tail))
+        if not usage and truncated and usage_head:
+            usage = _extract_usage(bytes(usage_head))
+        if usage and record_usage:
+            store.record(
+                user_hash,
+                model_name,
+                usage["input_tokens"],
+                usage["output_tokens"],
+                cost_rates=model_cfg.get("cost"),
+                cache_read_input_tokens=usage.get("cached_tokens"),
+            )
+
+
+def _sse_error_frames(completion_id: str, created: int, message: str) -> bytes:
     """SSE error payload plus the [DONE] terminator clients expect."""
     err = {
         "id": completion_id,
@@ -178,13 +206,10 @@ def _sse_error_frames(completion_id, created, message):
         "created": created,
         "error": {"message": message, "type": "server_error"},
     }
-    return (
-        f"data: {json.dumps(err)}\n\n".encode()
-        + b"data: [DONE]\n\n"
-    )
+    return f"data: {json.dumps(err)}\n\n".encode() + b"data: [DONE]\n\n"
 
 
-def _delta_sse(completion_id, created, content, index=0):
+def _delta_sse(completion_id: str, created: int, content: str, index: int = 0) -> dict[str, Any]:
     return {
         "id": completion_id,
         "object": "chat.completion.chunk",
@@ -194,17 +219,26 @@ def _delta_sse(completion_id, created, content, index=0):
             "index": index,
             "delta": {"role": "assistant", "content": content},
             "finish_reason": None,
-        }]
+        }],
     }
 
 
-def _final_sse(completion_id, created, prompt_tokens, completion_tokens, content, ctx_size, cached_tokens=None):
-    usage = {
+def _final_sse(
+    completion_id: str,
+    created: int,
+    prompt_tokens: int,
+    completion_tokens: int,
+    content: str,
+    ctx_size: int,
+    cached_tokens: int | None = None,
+) -> dict[str, Any]:
+    del content
+    usage: dict[str, int] = {
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
     }
-    payload = {
+    payload: dict[str, Any] = {
         "id": completion_id,
         "object": "chat.completion.chunk",
         "created": created,

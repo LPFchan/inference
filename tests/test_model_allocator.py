@@ -15,7 +15,6 @@ sys.path.insert(0, str(ROOT / "src"))
 os.environ.setdefault("GRIMOIRE_REGISTRY_SEED_PATH", str(ROOT / "etc" / "models.grimoire.json"))
 os.environ.setdefault("GRIMOIRE_REGISTRY_PATH", str(Path(tempfile.gettempdir()) / "grimoire-alloc-registry.json"))
 
-import grimoire.model_manager as mm
 from grimoire.model_manager import ModelManager
 
 
@@ -57,10 +56,10 @@ def run(coro):
 
 class AllocatorTests(unittest.TestCase):
     def setUp(self):
-        self.mgr = ModelManager(gpu_count=2)
+        self.mgr = ModelManager(gpu_count=2, registry=FakeRegistry())
 
-    def _patch_registry(self, fixed=None):
-        return patch.object(mm, "registry", FakeRegistry(fixed))
+    def _set_registry(self, fixed=None):
+        self.mgr._registry = FakeRegistry(fixed)
 
     def _patch_vram(self, per_gpu):
         return patch.object(self.mgr, "_get_gpu_free_vram_mib", side_effect=lambda g: per_gpu.get(g))
@@ -70,9 +69,9 @@ class AllocatorTests(unittest.TestCase):
     def test_exclusive_pinned_refuses_pinned_exclusive_incumbent(self):
         # A pinned *unbudgeted* incumbent still blocks (exclusive owns the GPU).
         self.mgr.active = {"pin": FakeActive("pin", gpu=1, port=8011)}
-        with self._patch_registry(fixed={"pin": 1, "x": 1}):
-            with self.assertRaises(RuntimeError) as ctx:
-                run(self.mgr._allocate_gpu("x", {}))
+        self._set_registry(fixed={"pin": 1, "x": 1})
+        with self.assertRaises(RuntimeError) as ctx:
+            run(self.mgr._allocate_gpu("x", {}))
         self.assertIn("Cannot evict pinned model", str(ctx.exception))
 
     def test_exclusive_pinned_colocates_over_budgeted_pinned_incumbents(self):
@@ -82,16 +81,16 @@ class AllocatorTests(unittest.TestCase):
             "emb": FakeActive("emb", gpu=1, port=8011, cfg=BUDGETED),
             "rer": FakeActive("rer", gpu=1, port=8012, cfg=BUDGETED),
         }
-        with self._patch_registry(fixed={"emb": 1, "rer": 1, "chat": 1}):
-            gpu, evict = run(self.mgr._allocate_gpu("chat", {}))
+        self._set_registry(fixed={"emb": 1, "rer": 1, "chat": 1})
+        gpu, evict = run(self.mgr._allocate_gpu("chat", {}))
         self.assertEqual(gpu.primary, 1)
         self.assertEqual(evict, [])
 
     def test_exclusive_unpinned_prefers_empty_over_budgeted_only(self):
         # GPU 1 has only budgeted co-tenants; GPU 0 is truly empty -> pick GPU 0.
         self.mgr.active = {"emb": FakeActive("emb", gpu=1, port=8011, cfg=BUDGETED)}
-        with self._patch_registry(fixed={"emb": 1}):
-            gpu, evict = run(self.mgr._allocate_gpu("chat", {}))
+        self._set_registry(fixed={"emb": 1})
+        gpu, evict = run(self.mgr._allocate_gpu("chat", {}))
         self.assertEqual(gpu.primary, 0)
         self.assertEqual(evict, [])
 
@@ -104,8 +103,8 @@ class AllocatorTests(unittest.TestCase):
             "embA": FakeActive("embA", gpu=1, port=8011, cfg=BUDGETED),
             "embB": FakeActive("embB", gpu=1, port=8012, cfg=BUDGETED),
         }
-        with self._patch_registry(fixed={"embA": 1, "embB": 1}):
-            gpu, evict = run(self.mgr._allocate_gpu("chatB", {}))
+        self._set_registry(fixed={"embA": 1, "embB": 1})
+        gpu, evict = run(self.mgr._allocate_gpu("chatB", {}))
         self.assertEqual(gpu.primary, 0)
         self.assertEqual([n for n, _ in evict], ["chatA"])
 
@@ -116,8 +115,8 @@ class AllocatorTests(unittest.TestCase):
             "embA": FakeActive("embA", gpu=0, port=8001, cfg=BUDGETED),
             "embB": FakeActive("embB", gpu=1, port=8011, cfg=BUDGETED),
         }
-        with self._patch_registry(fixed={"embA": 0, "embB": 1}):
-            gpu, evict = run(self.mgr._allocate_gpu("chat", {}))
+        self._set_registry(fixed={"embA": 0, "embB": 1})
+        gpu, evict = run(self.mgr._allocate_gpu("chat", {}))
         self.assertEqual(gpu.primary, 0)
         self.assertEqual(evict, [])
 
@@ -126,8 +125,8 @@ class AllocatorTests(unittest.TestCase):
         old = FakeActive("old", gpu=0, port=8001, started=datetime(2020, 1, 1, tzinfo=timezone.utc))
         new = FakeActive("new", gpu=1, port=8011, started=datetime(2026, 1, 1, tzinfo=timezone.utc))
         self.mgr.active = {"old": old, "new": new}
-        with self._patch_registry():
-            gpu, evict = run(self.mgr._allocate_gpu("x", {}))
+        self._set_registry()
+        gpu, evict = run(self.mgr._allocate_gpu("x", {}))
         self.assertEqual(gpu.primary, 0)
         self.assertEqual([n for n, _ in evict], ["old"])
 
@@ -136,7 +135,8 @@ class AllocatorTests(unittest.TestCase):
     def test_budgeted_pinned_colocates_when_vram_fits(self):
         self.mgr.active = {"emb": FakeActive("emb", gpu=1, port=8011)}
         cfg = {"vram-budget-mib": 1500}
-        with self._patch_registry(fixed={"emb": 1, "rer": 1}), self._patch_vram({1: 22000}):
+        self._set_registry(fixed={"emb": 1, "rer": 1})
+        with self._patch_vram({1: 22000}):
             gpu, evict = run(self.mgr._allocate_gpu("rer", cfg))
         self.assertEqual(gpu.primary, 1)
         self.assertEqual(evict, [])
@@ -147,7 +147,8 @@ class AllocatorTests(unittest.TestCase):
             "rer": FakeActive("rer", gpu=1, port=8012),
         }
         cfg = {"vram-budget-mib": 20500}
-        with self._patch_registry(fixed={"emb": 1, "rer": 1, "chat": 1}), self._patch_vram({1: 18000}):
+        self._set_registry(fixed={"emb": 1, "rer": 1, "chat": 1})
+        with self._patch_vram({1: 18000}):
             with self.assertRaises(RuntimeError) as ctx:
                 run(self.mgr._allocate_gpu("chat", cfg))
         self.assertIn("< budget", str(ctx.exception))
@@ -155,14 +156,16 @@ class AllocatorTests(unittest.TestCase):
     def test_budgeted_pinned_evicts_nonpinned_when_needed(self):
         self.mgr.active = {"junk": FakeActive("junk", gpu=1, port=8011)}
         cfg = {"vram-budget-mib": 20500}
-        with self._patch_registry(fixed={"chat": 1}), self._patch_vram({1: 4000}):
+        self._set_registry(fixed={"chat": 1})
+        with self._patch_vram({1: 4000}):
             gpu, evict = run(self.mgr._allocate_gpu("chat", cfg))
         self.assertEqual(gpu.primary, 1)
         self.assertEqual([n for n, _ in evict], ["junk"])
 
     def test_budgeted_nvidia_smi_failure_refuses_gpu(self):
         cfg = {"vram-budget-mib": 1500}
-        with self._patch_registry(fixed={"x": 0}), self._patch_vram({0: None}):
+        self._set_registry(fixed={"x": 0})
+        with self._patch_vram({0: None}):
             with self.assertRaises(RuntimeError) as ctx:
                 run(self.mgr._allocate_gpu("x", cfg))
         self.assertIn("nvidia-smi query failed", str(ctx.exception))
@@ -173,14 +176,14 @@ class AllocatorTests(unittest.TestCase):
         # start aborts and the evicted incumbent is restored.
         cfg = {"vram-budget-mib": 20500, "file": "x"}
         junk = FakeActive("junk", gpu=0, port=8001)
-        self.mgr.active = {"junk": junk}
-
         reg = MagicMock()
         reg.resolve.side_effect = lambda n: n
         reg.get.return_value = cfg
         reg.validate.return_value = (True, "OK")
         reg.get_fixed_gpu.side_effect = lambda n: 0 if n == "chat" else None
         reg.is_fixed.side_effect = lambda n: n == "chat"  # junk is evictable
+        self.mgr = ModelManager(gpu_count=2, registry=reg, route_publisher=lambda _: None)
+        self.mgr.active = {"junk": junk}
 
         restored = []
         start_calls = []
@@ -192,11 +195,10 @@ class AllocatorTests(unittest.TestCase):
             restored.extend(n for n, _ in incumbents)
             return []
 
-        with patch.object(mm, "registry", reg), \
-             patch.object(self.mgr, "_get_gpu_free_vram_mib", side_effect=lambda g: 4000), \
+        with patch.object(self.mgr, "_get_gpu_free_vram_mib", side_effect=lambda g: 4000), \
              patch.object(self.mgr, "_start_active_model", new=AsyncMock(side_effect=fake_start)), \
              patch.object(self.mgr, "_restore_incumbents", new=AsyncMock(side_effect=fake_restore)), \
-             patch("grimoire.model_manager.asyncio.sleep", new=AsyncMock()):
+             patch("grimoire.model_manager.manager.asyncio.sleep", new=AsyncMock()):
             with self.assertRaises(RuntimeError) as ctx:
                 run(self.mgr.start_model("chat"))
 
@@ -211,7 +213,6 @@ class AllocatorTests(unittest.TestCase):
         old = FakeActive("old", gpu=0, port=8001, started=datetime(2020, 1, 1, tzinfo=timezone.utc))
         new = FakeActive("new", gpu=1, port=8011, started=datetime(2026, 1, 1, tzinfo=timezone.utc))
         old.stop = MagicMock()
-        self.mgr.active = {"old": old, "new": new}
 
         reg = MagicMock()
         reg.resolve.side_effect = lambda n: n
@@ -219,9 +220,10 @@ class AllocatorTests(unittest.TestCase):
         reg.validate.return_value = (True, "OK")
         reg.get_fixed_gpu.return_value = None
         reg.is_fixed.return_value = False
+        self.mgr = ModelManager(gpu_count=2, registry=reg, route_publisher=lambda _: None)
+        self.mgr.active = {"old": old, "new": new}
 
-        with patch.object(mm, "registry", reg), \
-             patch.object(self.mgr, "_start_active_model", new=AsyncMock()) as start:
+        with patch.object(self.mgr, "_start_active_model", new=AsyncMock()) as start:
             with self.assertRaises(RuntimeError) as ctx:
                 run(self.mgr.start_model("chat", evict=False))
 

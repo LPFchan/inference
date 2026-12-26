@@ -7,7 +7,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
 
 from grimoire.auth import require_admin
-from grimoire.plugins import plugin_manager, plugin_state_store, restore_plugin_states
+from grimoire.deps import PluginManagerDep
+from grimoire.plugins import plugin_state_store, restore_plugin_states
 
 logger = logging.getLogger(__name__)
 
@@ -105,9 +106,9 @@ load();
 
 
 @router.get("/stats/plugins")
-async def plugins_stats(request: Request):
+async def plugins_stats(request: Request, plugin_manager: PluginManagerDep):
     _, user_hash = require_admin(request)
-    restore_plugin_states(user_hash, plugin_state_store)
+    restore_plugin_states(user_hash, plugin_state_store, plugin_manager=plugin_manager)
     return plugin_manager.get_all_info()
 
 
@@ -117,7 +118,7 @@ async def plugins_page():
 
 
 @router.patch("/stats/plugins/{key}")
-async def plugins_toggle(key: str, request: Request):
+async def plugins_toggle(key: str, request: Request, plugin_manager: PluginManagerDep):
     _, user_hash = require_admin(request)
     body = await request.json()
     enabled = body.get("enabled")

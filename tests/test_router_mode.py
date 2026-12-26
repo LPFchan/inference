@@ -21,11 +21,11 @@ from fastapi.testclient import TestClient
 import grimoire.config as config
 import grimoire.entrypoint as entrypoint
 import grimoire.routes.models as models_routes
-import grimoire.routes.registry as registry_routes
+from grimoire.registry import registry
 
 
 class FakeActive:
-    def __init__(self, name, gpu=0, gpus=None, port=8001, status=entrypoint.MODEL_STATUS_LOADED):
+    def __init__(self, name, gpu=0, gpus=None, port=8001, status=config.MODEL_STATUS_LOADED):
         self.name = name
         self.gpu = gpu
         self.gpus = list(gpus) if gpus is not None else [gpu]
@@ -34,7 +34,7 @@ class FakeActive:
         self.started = datetime.now(timezone.utc)
 
     def is_running(self):
-        return self.status == entrypoint.MODEL_STATUS_LOADED
+        return self.status == config.MODEL_STATUS_LOADED
 
 
 class FakeLoraResponse:
@@ -92,7 +92,7 @@ class RouterModeContractTests(unittest.TestCase):
             404,
         )
 
-        registry_aliases = entrypoint.registry.list_all()
+        registry_aliases = registry.list_all()
         if registry_aliases:
             name = registry_aliases[0]
             response = self.client.get(
@@ -101,11 +101,11 @@ class RouterModeContractTests(unittest.TestCase):
                 headers=self.auth,
             )
             self.assertEqual(response.status_code, 200)
-            cfg = entrypoint.registry.get(name)
+            cfg = registry.get(name)
             self.assertEqual(response.json()["default_generation_settings"]["n_ctx"], cfg["ctx-size"])
 
     def test_v1_models_reports_active_status_and_capabilities(self):
-        registry_aliases = entrypoint.registry.list_all()
+        registry_aliases = registry.list_all()
         if not registry_aliases:
             self.skipTest("registry seed empty")
         name = registry_aliases[0]
@@ -114,7 +114,7 @@ class RouterModeContractTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         data = response.json()["data"]
         loaded = [e for e in data if e["id"] == name][0]
-        self.assertEqual(loaded["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
+        self.assertEqual(loaded["status"]["value"], config.MODEL_STATUS_LOADED)
         self.assertTrue(loaded["active"])
         for entry in data:
             capabilities = entry.get("capabilities", [])
@@ -129,22 +129,22 @@ class RouterModeContractTests(unittest.TestCase):
             "remote-url": "http://spark2.invalid:8888",
             "fallback": {"remote-url": "https://opencode.ai/zen/go"},
         }
-        real_get = entrypoint.registry.get
+        real_get = registry.get
         user_auth = {
             config.INTERNAL_AUTH_SUB_HEADER: "other-user",
             config.INTERNAL_AUTH_ROLE_HEADER: "user",
         }
-        with patch.object(entrypoint.registry, "list_metadata", return_value=[{"id": name}]), \
-             patch.object(entrypoint.registry, "get", side_effect=lambda n: cfg if n == name else real_get(n)):
+        with patch.object(registry, "list_metadata", return_value=[{"id": name}]), \
+             patch.object(registry, "get", side_effect=lambda n: cfg if n == name else real_get(n)):
             admin_entry = self.client.get("/v1/models", headers=self.auth).json()["data"][0]
             user_entry = self.client.get("/v1/models", headers=user_auth).json()["data"][0]
-        self.assertEqual(admin_entry["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
+        self.assertEqual(admin_entry["status"]["value"], config.MODEL_STATUS_LOADED)
         self.assertFalse(admin_entry["api_only"])
-        self.assertEqual(user_entry["status"]["value"], entrypoint.MODEL_STATUS_LOADED)
+        self.assertEqual(user_entry["status"]["value"], config.MODEL_STATUS_LOADED)
         self.assertTrue(user_entry["api_only"])
 
     def test_status_and_switch_preserve_primary_gpu_and_add_full_placement(self):
-        registry_aliases = entrypoint.registry.list_all()
+        registry_aliases = registry.list_all()
         if not registry_aliases:
             self.skipTest("registry seed empty")
         name = registry_aliases[0]
@@ -181,16 +181,16 @@ class RouterModeContractTests(unittest.TestCase):
             "remote-url": "http://mangchi.tail.lost.plus:8001",
         }
         fake_registry = FakeRegistry()
-        with patch.object(registry_routes, "registry", fake_registry):
-            response = self.client.put(
-                "/registry/model/remote-route-validation",
-                json=config_data,
-                headers=self.auth,
-            )
+        client = TestClient(entrypoint.create_app(registry=fake_registry, manager=entrypoint.manager))
+        response = client.put(
+            "/registry/model/remote-route-validation",
+            json=config_data,
+            headers=self.auth,
+        )
         self.assertEqual(response.status_code, 201)
         self.assertEqual(fake_registry.added, ("remote-route-validation", config_data))
 
-        incomplete = self.client.put(
+        incomplete = client.put(
             "/registry/model/remote-route-validation",
             json={
                 "backend": "vllm-remote",
@@ -219,23 +219,23 @@ class RouterModeContractTests(unittest.TestCase):
 
         for value in (-1, 16384):
             fake_registry = FakeRegistry()
-            with patch.object(registry_routes, "registry", fake_registry):
-                response = self.client.put(
-                    "/registry/model/output-limit-validation",
-                    json={"file": "model.gguf", "predict": value},
-                    headers=self.auth,
-                )
+            client = TestClient(entrypoint.create_app(registry=fake_registry, manager=entrypoint.manager))
+            response = client.put(
+                "/registry/model/output-limit-validation",
+                json={"file": "model.gguf", "predict": value},
+                headers=self.auth,
+            )
             self.assertEqual(response.status_code, 201, value)
             self.assertEqual(fake_registry.added[1]["predict"], value)
 
         for field, bad_val in (("predict", 0), ("predict", True), ("ctx-size", -1), ("vram-budget-mib", 0)):
             fake_registry = FakeRegistry()
-            with patch.object(registry_routes, "registry", fake_registry):
-                response = self.client.put(
-                    "/registry/model/output-limit-validation",
-                    json={"file": "model.gguf", field: bad_val},
-                    headers=self.auth,
-                )
+            client = TestClient(entrypoint.create_app(registry=fake_registry, manager=entrypoint.manager))
+            response = client.put(
+                "/registry/model/output-limit-validation",
+                json={"file": "model.gguf", field: bad_val},
+                headers=self.auth,
+            )
             self.assertEqual(response.status_code, 400, (field, bad_val))
             self.assertIsNone(fake_registry.added, (field, bad_val))
 
@@ -248,7 +248,7 @@ class RouterModeContractTests(unittest.TestCase):
         }
         with patch.object(entrypoint.manager, "clone_model", new=AsyncMock()) as clone, \
                 patch.object(entrypoint.manager, "override_metadata", return_value=metadata), \
-                patch.object(entrypoint.registry, "resolve", return_value=name):
+                patch.object(registry, "resolve", return_value=name):
             response = self.client.post(
                 f"/models/{name}/clone", json={"gpu_ids": [0, 1], "tensor_split": [1, 1]}, headers=self.auth,
             )
@@ -262,7 +262,7 @@ class RouterModeContractTests(unittest.TestCase):
             self.assertEqual(response.status_code, 400, payload)
 
     def test_alpha_get_and_post_update_active_backend_lora_scale(self):
-        registry_aliases = entrypoint.registry.list_all()
+        registry_aliases = registry.list_all()
         if not registry_aliases:
             self.skipTest("registry seed empty")
         name = registry_aliases[0]

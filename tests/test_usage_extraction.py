@@ -12,8 +12,8 @@ sys.path.insert(0, str(ROOT / "src"))
 os.environ.setdefault("GRIMOIRE_HISTORY_PATH", str(Path(tempfile.gettempdir()) / "grimoire-test-history.sqlite3"))
 os.environ.setdefault("GRIMOIRE_USAGE_PATH", str(Path(tempfile.gettempdir()) / "grimoire-test-usage.sqlite3"))
 
-import grimoire.entrypoint as entrypoint
-from grimoire.proxy.sse import _usage_from_object
+from grimoire import config
+from grimoire.proxy.sse import _usage_from_object, record_response_stream
 
 
 class UsageExtractionTests(unittest.TestCase):
@@ -73,7 +73,7 @@ class UsageExtractionTests(unittest.TestCase):
                 "prompt_tokens_details": {"cached_tokens": 120},
             },
         }).encode("utf-8")
-        self.assertGreater(len(payload_bytes), entrypoint.MAX_USAGE_CAPTURE_BYTES)
+        self.assertGreater(len(payload_bytes), config.MAX_USAGE_CAPTURE_BYTES)
 
         async def stream():
             step = 65536
@@ -84,25 +84,21 @@ class UsageExtractionTests(unittest.TestCase):
             return b"".join([chunk async for chunk in it])
 
         fake_usage = FakeUsageStore()
-        old_usage_store = entrypoint.usage_store
-        try:
-            entrypoint.usage_store = fake_usage
-            out = asyncio.run(consume(entrypoint._record_response_stream(
-                stream(),
-                user_hash="user-big",
-                conversation_id=None,
-                model_name="big-model",
-                model_cfg={"cost": {"input": 1.0, "output": 2.0}},
-                payload={"stream": False},
-                record_usage=True,
-            )))
-            self.assertEqual(len(out), len(payload_bytes))
-            self.assertEqual(len(fake_usage.records), 1)
-            args, kwargs = fake_usage.records[0]
-            self.assertEqual(args, ("user-big", "big-model", 420, 88))
-            self.assertEqual(kwargs["cache_read_input_tokens"], 120)
-        finally:
-            entrypoint.usage_store = old_usage_store
+        out = asyncio.run(consume(record_response_stream(
+            stream(),
+            user_hash="user-big",
+            conversation_id=None,
+            model_name="big-model",
+            model_cfg={"cost": {"input": 1.0, "output": 2.0}},
+            payload={"stream": False},
+            record_usage=True,
+            usage_store=fake_usage,
+        )))
+        self.assertEqual(len(out), len(payload_bytes))
+        self.assertEqual(len(fake_usage.records), 1)
+        args, kwargs = fake_usage.records[0]
+        self.assertEqual(args, ("user-big", "big-model", 420, 88))
+        self.assertEqual(kwargs["cache_read_input_tokens"], 120)
 
     def test_large_non_streaming_json_with_leading_usage_still_extracts(self):
         # JSON where "usage" appears near the start before a >1 MiB content field.
@@ -127,22 +123,18 @@ class UsageExtractionTests(unittest.TestCase):
             return b"".join([chunk async for chunk in it])
 
         fake_usage = FakeUsageStore()
-        old_usage_store = entrypoint.usage_store
-        try:
-            entrypoint.usage_store = fake_usage
-            asyncio.run(consume(entrypoint._record_response_stream(
-                stream(),
-                user_hash="user-head",
-                conversation_id=None,
-                model_name="head-model",
-                model_cfg={"cost": {}},
-                payload={"stream": False},
-                record_usage=True,
-            )))
-            self.assertEqual(len(fake_usage.records), 1)
-            self.assertEqual(fake_usage.records[0][0], ("user-head", "head-model", 15, 25))
-        finally:
-            entrypoint.usage_store = old_usage_store
+        asyncio.run(consume(record_response_stream(
+            stream(),
+            user_hash="user-head",
+            conversation_id=None,
+            model_name="head-model",
+            model_cfg={"cost": {}},
+            payload={"stream": False},
+            record_usage=True,
+            usage_store=fake_usage,
+        )))
+        self.assertEqual(len(fake_usage.records), 1)
+        self.assertEqual(fake_usage.records[0][0], ("user-head", "head-model", 15, 25))
 
 
 if __name__ == "__main__":

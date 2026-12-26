@@ -217,7 +217,7 @@ class ResidencyManager:
         if r.container:
             return self._container_running(r.container)
         if r.pgid is None:
-            return r.process.poll() is None
+            return r.process is not None and r.process.poll() is None
         try:
             os.killpg(r.pgid, 0)
             return True
@@ -312,7 +312,7 @@ class ResidencyManager:
         deadline = time.time() + timeout
         while True:
             self._reap_launcher(r)
-            if not self._group_alive(r):
+            if not await asyncio.to_thread(self._group_alive, r):
                 return True
             if time.time() >= deadline:
                 return False
@@ -341,15 +341,15 @@ class ResidencyManager:
 
     async def _reap_container(self, r: Resident) -> None:
         """Stop+remove the model's container, confirming it is gone."""
+        assert r.container is not None
         name = r.container
-        loop = asyncio.get_event_loop()
-        await loop.run_in_executor(None, self._stop_container, name, int(STOP_TIMEOUT_S))
+        await asyncio.to_thread(self._stop_container, name, int(STOP_TIMEOUT_S))
         deadline = time.time() + STOP_TIMEOUT_S + 15
-        while self._container_running(name):
+        while await asyncio.to_thread(self._container_running, name):
             if time.time() >= deadline:
                 raise RuntimeError(f"container '{name}' would not stop")
             await asyncio.sleep(0.5)
-        await loop.run_in_executor(None, self._remove_container, name)
+        await asyncio.to_thread(self._remove_container, name)
 
     def _ensure_stop_task(self, name: str) -> "asyncio.Task":
         """Return the single in-flight stop task for name, creating it if needed.
@@ -467,9 +467,7 @@ class ResidencyManager:
                     # path. Waiting a normal 60 seconds here would let a CUDA
                     # allocation continue pushing the unified-memory host.
                     if r.container:
-                        loop = asyncio.get_running_loop()
-                        await loop.run_in_executor(
-                            None,
+                        await asyncio.to_thread(
                             self._stop_container,
                             r.container,
                             STARTUP_ABORT_TIMEOUT_S,
@@ -488,11 +486,14 @@ class ResidencyManager:
                 # container instead of treating the launcher exit as failure.
                 now = time.time()
                 if now >= next_health_probe:
-                    if not self._group_alive(r):
+                    if not await asyncio.to_thread(self._group_alive, r):
                         if r.container:
-                            exit_detail = self._container_exit_detail(r.container)
+                            exit_detail = await asyncio.to_thread(
+                                self._container_exit_detail, r.container
+                            )
                         else:
-                            exit_detail = f"exit={r.process.returncode}"
+                            rc = r.process.returncode if r.process is not None else None
+                            exit_detail = f"exit={rc}"
                         raise HTTPException(
                             status_code=500,
                             detail=f"vLLM for '{r.name}' exited during startup ({exit_detail})",
@@ -545,7 +546,7 @@ class ResidencyManager:
                 raise HTTPException(status_code=404, detail=f"unknown model '{name}'")
             if name in self.resident:
                 r = self.resident[name]
-                if self._group_alive(r):
+                if await asyncio.to_thread(self._group_alive, r):
                     r.last_used = time.time()
                     return {"name": name, "status": "already-resident", "port": r.port}
                 logger.warning("discarding dead resident %s before reload", name)
@@ -565,14 +566,14 @@ class ResidencyManager:
                 # Clear any stale container with our name from a prior run, then
                 # launch. docker run -d returns immediately; the tracked entity
                 # is the named container, not the (already-exited) CLI process.
-                self._remove_container(f"mangchi-vllm-{name}")
+                await asyncio.to_thread(self._remove_container, f"mangchi-vllm-{name}")
             proc = subprocess.Popen(cmd, env=env, start_new_session=True)
             if spec.vllm_docker_image:
                 pgid = None
                 container = f"mangchi-vllm-{name}"
-                rc = proc.wait()
+                rc = await asyncio.to_thread(proc.wait)
                 if rc != 0:
-                    self._remove_container(container)
+                    await asyncio.to_thread(self._remove_container, container)
                     raise HTTPException(
                         status_code=500,
                         detail=f"docker run for '{name}' failed (rc={rc})",
@@ -633,9 +634,10 @@ class ResidencyManager:
         """
         for name, spec in self.specs.items():
             container = f"mangchi-vllm-{name}"
-            if not self._container_running(container):
+            if not await asyncio.to_thread(self._container_running, container):
                 continue
             if await self._probe_health(spec.port):
+                started_at = await asyncio.to_thread(self._container_started_at, container)
                 r = Resident(
                     name=name,
                     spec=spec,
@@ -643,7 +645,7 @@ class ResidencyManager:
                     port=spec.port,
                     container=container,
                     status="loaded",
-                    started_at=self._container_started_at(container),
+                    started_at=started_at,
                 )
                 self.resident[name] = r
                 logger.info(
@@ -656,8 +658,8 @@ class ResidencyManager:
             logger.warning(
                 "container for '%s' is running but not serving; stopping it", name
             )
-            self._stop_container(container, STOP_TIMEOUT_S)
-            self._remove_container(container)
+            await asyncio.to_thread(self._stop_container, container, int(STOP_TIMEOUT_S))
+            await asyncio.to_thread(self._remove_container, container)
 
     async def _probe_health(self, port: int) -> bool:
         try:
@@ -776,11 +778,11 @@ def create_app(manager: Optional[ResidencyManager] = None) -> FastAPI:
 
     @app.get("/models/{name}/status")
     async def model_status(name: str):
-        return mgr.status(name)
+        return await asyncio.to_thread(mgr.status, name)
 
     @app.get("/status")
     async def global_status():
-        return mgr.status()
+        return await asyncio.to_thread(mgr.status)
 
     @app.get("/healthz")
     async def healthz():
