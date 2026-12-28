@@ -74,7 +74,7 @@ costs 530 bytes per token per rank, 2.07 GiB on each Spark. The six
 requests together can use at most 2.4M tokens. The remaining pages can
 hold conversation prefixes for later turns.
 
-Both ranks use `tensorfold-dsv41:mia152-7bb86fcebe1f` with the
+Both ranks use `tensorfold-dsv41:mia152-68ee2a2acbfd` (previous: `mia152-7bb86fcebe1f`) with the
 [resident loader](resident/README.md). Changing a compatible image keeps
 the sealed weights on each Spark. The new processes start with empty KV
 state. The first start on a machine still reads the prepared weights.
@@ -233,7 +233,7 @@ Run from the root of a clean TensorFold tree at the pinned commit.
 
 ```sh
 set -eu
-for patch in "$MIA"/zig/patches-upstream/*.patch "$HERE"/{segments,engine,resident/resident,pieces}.patch; do
+for patch in "$MIA"/zig/patches-upstream/*.patch "$HERE"/{segments,engine,resident/resident,pieces,sessions-stats}.patch; do
     git apply "$patch"
 done
 ```
@@ -241,7 +241,7 @@ done
 Mia 0088, 0091 and 0093 handle images in the prefix cache. A turn after a
 screenshot resumes from the end of the previous turn. Before, the engine
 read everything after the first image again. [pieces.patch](pieces.patch)
-only reports committed prefill progress for each piece.
+only reports committed prefill progress for each piece. [sessions-stats.patch](sessions-stats.patch) wires `dsv41`'s `sessions_gpu` RAM leaves into TensorFold's standard `Status.PromptCache` and enables `GET /stats` via `DSV41_STATS=1` inside `start-mx` (preserving the loader ABI and `bank.py` portable identity for warm swaps).
 
 Mia 0081 routes image rows with the model's own image bias. It adds one
 tensor to each of the 40 main layers and changes the key of the prepared

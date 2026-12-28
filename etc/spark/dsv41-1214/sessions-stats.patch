@@ -1,0 +1,115 @@
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index caefe6fb9..8559cc67b 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -68,6 +68,7 @@ pub const LaneHost = struct {
+     decoded_rows: bool = false, // the backend prefills Request.decode_spans with decoded rows' arithmetic, cache or not
+     health: ?api.HealthSource = null,
+     fsr: ?@import("engine_status.zig").FsrSource = null, // the backend's SSD-expert cache counts; null: Status.fsr stays null
++    cache_source: ?CacheSource = null, // a family store's prompt-cache snapshot when `cache` is null
+     frame_key: ?*const fn (images: []const api.Image) u32 = null, // a family's image frame (0: text's), in the cache key
+     memory: ?api.MemorySource = null, // the backend's memory counts; null: Engine.memory reports none
+     explain: ?api.Explain = null, // the backend's words for a request it refuses; null: the error's name
+@@ -107,6 +108,7 @@ pub const LaneHost = struct {
+     keep_reply: bool = false, // opt-in exact reply-end snapshot before slot release (lane_host_reply_keep.zig)
+     reply_hook: reply_keep.Hook = .{},
+     pub const ThreadInit = struct { ctx: *anyopaque, run: *const fn (ctx: *anyopaque) anyerror!void };
++    pub const CacheSource = struct { ctx: *anyopaque, read: *const fn (ctx: *anyopaque) api.Status.PromptCache };
+     const Lesson = struct { request: *const api.LearnRequest, sink: api.LearnSink };
+     pub const Job = @import("lane_job.zig").Job;
+     pub const Load = load;
+diff --git a/zig/src/core/lane_host_status.zig b/zig/src/core/lane_host_status.zig
+index 2a6fe229f..e9402a3c5 100644
+--- a/zig/src/core/lane_host_status.zig
++++ b/zig/src/core/lane_host_status.zig
+@@ -226,6 +226,9 @@ pub fn noteLive(h: *LaneHost) void {
+                 h.st.cache_status.?.states = s.entries.items.len; // /metrics reads these every round, as before
+                 h.st.cache_status.?.bytes = s.held + s.spare();
+             }
++        } else if (h.cache_source) |src| {
++            h.st.cache_status = src.read(src.ctx);
++            h.st.disk_status = null;
+         } else {
+             h.st.cache_status = null;
+             h.st.disk_status = null;
+diff --git a/zig/src/families/deepseek_v41/serve_engine.zig b/zig/src/families/deepseek_v41/serve_engine.zig
+index df5c65a52..d495ee498 100644
+--- a/zig/src/families/deepseek_v41/serve_engine.zig
++++ b/zig/src/families/deepseek_v41/serve_engine.zig
+@@ -195,6 +195,11 @@ pub const Served = struct {
+         // /metrics' device memory: bytes this rank holds in cuda.DeviceBuffers (weights, KV pool, staging), peak
+         s.host.memory = .{ .read = readMemory };
+         s.host.health = .{ .ctx = m, .read = @import("model_health.zig").serving };
++        if (m.sessions != null) {
++            s.host.cache_source = .{ .ctx = m, .read = readPromptCache };
++            s.host.st.cache_status = readPromptCache(m);
++            s.host.st.snap.cache_status = s.host.st.cache_status;
++        }
+         @import("model_health.zig").attach(m, &s.host);
+         // TF_DSV41_PREFILL_PIECES=1: the batcher plans the rounds; served shape only, same setting on every rank
+         s.sched = null;
+@@ -350,6 +355,52 @@ pub const Served = struct {
+         try m.stream.synchronize();
+     }
+ 
++    fn readPromptCache(ctx: *anyopaque) api.Status.PromptCache {
++        const m: *model.Model = @ptrCast(@alignCast(ctx));
++        const ss = m.sessions orelse return .{};
++        const st = &ss.store;
++        const pool = st.pool;
++        var out: api.Status.PromptCache = .{
++            .bytes = st.bounded_total + pool.entryOnlyBytes(),
++            .hits = st.stats.hits_ram + st.stats.hits_disk,
++            .kept = st.stats.saves,
++            .evicted = st.stats.chat_evictions + st.stats.drops,
++            .budget_bytes = st.policy.ram_bytes,
++        };
++        var count: u64 = 0;
++        var id = st.newest;
++        while (id != @import("kv").sessions.store.none) {
++            const e = st.index.get(id);
++            const older = e.extra.older;
++            if (e.ram and e.extra.job == null and st.index.isLeaf(id)) {
++                var borrowers: u32 = 0;
++                if (e.extra.pages.len > 0) {
++                    const pg0 = e.extra.pages[0];
++                    if (pool.slot_refs[pg0] > 0) {
++                        for (pool.slots.items, 0..) |sl, si| {
++                            if (si < m.gt.releasing.len and m.gt.releasing[si]) continue;
++                            if (sl.len > 0 and sl.mapped()[0] == pg0) borrowers += 1;
++                        }
++                    }
++                }
++                if (count < out.entries.len) {
++                    const bbytes: u64 = if (e.extra.bounded) |b| b.vtable.nbytes(b.ptr) else 0;
++                    out.entries[@intCast(count)] = .{
++                        .id = e.key,
++                        .at = @intCast(@min(e.pos, std.math.maxInt(u32))),
++                        .bytes = bbytes + @as(u64, e.extra.pages.len) * pool.layout.pageBytes(pool.world),
++                        .borrowers = borrowers,
++                    };
++                }
++                count += 1;
++            }
++            id = older;
++        }
++        out.states = count;
++        out.entry_count = @min(count, out.entries.len);
++        return out;
++    }
++
+     fn readMemory(_: ?*anyopaque, reset_peak: bool) ?api.Memory {
+         const u = @import("cuda").usage(reset_peak);
+         return .{ .active = u.device, .cache = 0, .peak = u.peak };
+diff --git a/zig/src/server/main.zig b/zig/src/server/main.zig
+index 567104511..8e6df979d 100644
+--- a/zig/src/server/main.zig
++++ b/zig/src/server/main.zig
+@@ -175,6 +175,7 @@ pub fn main(init: std.process.Init) !u8 {
+     }
+     // taken once, before the load: serving keeps the parent recorded now, so an exit during the load stops it
+     const inherited = if (args.listen_fd) |fd| @import("listen_fd.zig").open(fd) orelse return 2 else null;
++    if (!args.dashboard and !args.confidential and std.mem.eql(u8, init.environ_map.get("DSV41_STATS") orelse "", "1")) args.dashboard = true;
+     api.prompt_cache.status.named.store(args.dashboard, .monotonic); // before any store keeps a state
+     if (witness.refusal(args, witness.keysNamed(a, args, init.environ_map.get("TENSORFOLD_API_KEY") orelse ""))) |why| {
+         std.debug.print("tensorfold: {s}\n", .{why});
