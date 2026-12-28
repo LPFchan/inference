@@ -1,0 +1,83 @@
+diff --git a/zig/src/core/lane_rounds.zig b/zig/src/core/lane_rounds.zig
+index fa660640c..d9bb21f0c 100644
+--- a/zig/src/core/lane_rounds.zig
++++ b/zig/src/core/lane_rounds.zig
+@@ -133,6 +133,7 @@ fn round(h: *LaneHost, rd: Rounds) bool {
+         if (b.damaged) load.fellBack(h, job); // its saved prefix was dropped: it prefills from 0 and is still served
+         rd.vtable.began(rd.ctx, @intFromPtr(job), b.damaged);
+     }
++    if (admits.items.len > 0) status.publish(h);
+     // this round's pieces, a decode round of the streams decoding, then the prompts whose rows are in
+     rd.vtable.plan(rd.ctx, &h.pieces, &h.finals) catch |e| {
+         ends.failed(h, e);
+diff --git a/zig/src/families/deepseek_v41/draft/lanes.zig b/zig/src/families/deepseek_v41/draft/lanes.zig
+index 83b4aba4e..d6f56e39c 100644
+--- a/zig/src/families/deepseek_v41/draft/lanes.zig
++++ b/zig/src/families/deepseek_v41/draft/lanes.zig
+@@ -115,6 +115,7 @@ pub const Lanes = struct {
+         v.join = join;
+         v.pieces = roundPieces;
+         v.finals = roundFinals;
++        v.reports_fill = true;
+         break :blk v;
+     };
+     /// Options.steps: the lane host fills prompts a step at a time over the pieces, other streams' rounds between
+@@ -215,6 +216,7 @@ pub const Lanes = struct {
+         try x.ingest(st, ids.len - tr, rows);
+         try x.streams.put(x.gpa, s, st);
+         x.by_slot[slot] = st;
++        s.fill_at.store(@intCast(ids.len), .monotonic);
+     }
+ 
+     /// A prompt in pieces (lane_host.zig `Rounds`): new slot, drafter context and depth reset, target admits/restores.
+@@ -244,6 +246,7 @@ pub const Lanes = struct {
+         const b = try x.target.begin(slot, s.prompt());
+         try x.streams.put(x.gpa, s, st);
+         x.by_slot[slot] = st;
++        s.fill_at.store(@intCast(b.at), .monotonic);
+         return .{ .cached = b.at, .damaged = b.damaged, .why = if (b.miss) |m| iface.Target.missWhy(m) else null };
+     }
+ 
+@@ -251,7 +254,8 @@ pub const Lanes = struct {
+         const x = self(ptr);
+         const st = try x.get(s);
+         try x.settle();
+-        return x.target.piece(st.slot, s.prompt(), start, end, save);
++        try x.target.piece(st.slot, s.prompt(), start, end, save);
++        s.fill_at.store(@intCast(end), .monotonic);
+     }
+ 
+     /// A round's pieces of several streams: the target's (one forward over their slots' rows where it can).
+@@ -264,7 +268,8 @@ pub const Lanes = struct {
+             const st = try x.get(p.stream);
+             q.* = .{ .slot = st.slot, .ids = p.stream.prompt(), .start = p.start, .end = p.end, .save = p.save };
+         }
+-        return x.target.runPieces(ps[0..list.len]);
++        try x.target.runPieces(ps[0..list.len]);
++        for (list) |p| p.stream.fill_at.store(@intCast(p.end), .monotonic);
+     }
+ 
+     /// A round's finished prompts before their finishes: the target's shared work (their decoder replays in one run).
+@@ -285,7 +290,8 @@ pub const Lanes = struct {
+         const ids = s.prompt();
+         try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
+         const pick = if (s.logprobs) |k| try x.target.scoredPrompt(st.slot, ids, s.sampling, ids.len, k, &st.first_row, true) else try x.target.finish(st.slot, ids, s.sampling, ids.len);
+-        return x.finished(st, ids, pick);
++        try x.finished(st, ids, pick);
++        s.fill_at.store(@intCast(ids.len), .monotonic);
+     }
+ 
+     /// `finish` without the last token's window (TF_DSV41_TAIL_JOIN); true when the target ran the row anyway.
+@@ -297,10 +303,12 @@ pub const Lanes = struct {
+         try x.target.firstMask(st.slot, try first_mask.take(x, st, s));
+         if (try x.target.tail(st.slot, ids, s.sampling, ids.len)) |first_| {
+             try x.finished(st, ids, first_);
++            s.fill_at.store(@intCast(ids.len), .monotonic);
+             return false;
+         }
+         st.len = ids.len - 1;
+         st.base = st.len;
++        s.fill_at.store(@intCast(st.len), .monotonic);
+         return true;
+     }
+ 
