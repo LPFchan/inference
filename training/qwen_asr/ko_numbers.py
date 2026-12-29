@@ -1,0 +1,161 @@
+"""Korean number rules for the v011 training targets and diagnostic gates (DEC-20261101-003).
+
+Preserve the original experiment's heuristics for comparable scores. Apply canonical()
+to both sides of a Korean diagnostic comparison only. It can collapse non-numbers
+such as 이번 to 2번. Keep it out of primary FLEURS scoring and subtitle rendering.
+
+style() resolves an annotated (written)/(spoken) pair the usual Korean way: native counts up to
+ten stay in Hangul (한 번, 두 명, 둘 다), clock hours and everything else use digits (2시, 10월, 30분),
+and spoken 만/억 amounts are grouped by 만 (72만 원). canonical() rewrites both a reference and a
+hypothesis so that any spelling of the same number before a counter compares equal.
+"""
+
+import re
+
+UNITS = {
+    "한": 1,
+    "하나": 1,
+    "두": 2,
+    "둘": 2,
+    "세": 3,
+    "셋": 3,
+    "네": 4,
+    "넷": 4,
+    "다섯": 5,
+    "여섯": 6,
+    "일곱": 7,
+    "여덟": 8,
+    "아홉": 9,
+}
+TENS = {
+    "열": 10,
+    "스물": 20,
+    "스무": 20,
+    "서른": 30,
+    "마흔": 40,
+    "쉰": 50,
+    "예순": 60,
+    "일흔": 70,
+    "여든": 80,
+    "아흔": 90,
+}
+SINO = {
+    "영": 0,
+    "공": 0,
+    "일": 1,
+    "이": 2,
+    "삼": 3,
+    "사": 4,
+    "오": 5,
+    "육": 6,
+    "칠": 7,
+    "팔": 8,
+    "구": 9,
+}
+SMALL = {"십": 10, "백": 100, "천": 1000}
+BIG = {"만": 10**4, "억": 10**8, "조": 10**12}
+COUNTERS = sorted(
+    set(
+        """
+원 명 분 개 번 배 대 초 시 시간 살 세 월 일 년 주 주일 주년 개월 달 층 차 차로 장 권 잔 마리 병 벌 켤레 송이
+그루 군데 곳 가지 등 위 점 회 호 호선 호실 퍼센트 프로 킬로 킬로미터 미터 센티 센치 그램 도 박 쪽 통 줄 판
+학년 반 인분 사람 가구 채 바퀴 걸음 시즌 단계 부 편 곡 화 교시 학기 년도 일째 달러 엔 위안 유로 박스 팩 세트
+""".split()
+    ),
+    key=len,
+    reverse=True,
+)
+COUNTER = "|".join(COUNTERS)
+NATIVE = (
+    f"(?:{'|'.join(sorted(TENS, key=len, reverse=True))})?"
+    f"(?:{'|'.join(sorted(UNITS, key=len, reverse=True))})?"
+)
+CHUNK = rf"(?:\d[\d,]*|[{''.join(SINO)}{''.join(SMALL)}{''.join(BIG)}]+)"
+SINO_EXPR = rf"{CHUNK}(?:(?<=[만억조])\s?{CHUNK})*"
+NUMBER = re.compile(rf"(?<![가-힣\d])({NATIVE}|{SINO_EXPR})\s?({COUNTER})")
+STANDALONE = re.compile(r"(?<![가-힣\d])(하나|둘|셋|넷)(?![가-힣])")
+DIGIT_BIG = re.compile(r"(?<![\d,])(\d[\d,]*\s?[만억조](?:\s?\d[\d,]*\s?[만억조]?)*)")
+
+
+def native_value(word):
+    m = re.fullmatch(rf"({'|'.join(TENS)})?({'|'.join(UNITS)})?", word)
+    if not word or not m:
+        return None
+    return TENS.get(m.group(1) or "", 0) + UNITS.get(m.group(2) or "", 0)
+
+
+def sino_value(expr):
+    """Value of digits and Sino-Korean numerals mixed, e.g. 칠십이만, 2만 5000, 1억 5천만; None if not a number."""
+    expr = expr.replace(" ", "").replace(",", "")
+    total = section = 0
+    num, i = None, 0
+    while i < len(expr):
+        c = expr[i]
+        if c.isdigit():
+            j = i
+            while j < len(expr) and expr[j].isdigit():
+                j += 1
+            num, i = int(expr[i:j]), j
+            continue
+        if c in SINO:
+            num = SINO[c]
+        elif c in SMALL:
+            section += (1 if num is None else num) * SMALL[c]
+            num = None
+        elif c in BIG:
+            total += ((section + (num or 0)) or 1) * BIG[c]
+            section, num = 0, None
+        else:
+            return None
+        i += 1
+    return total + section + (num or 0)
+
+
+def value(expr):
+    native = native_value(expr)
+    return native if native is not None else sino_value(expr)
+
+
+def canonical(text):
+    """Every number written before a counter, in digits or Hangul, as digits: 두 명 = 2명, 만 원 = 1만 원 = 10,000원."""
+    text = text.replace("시월", "10월").replace("유월", "6월")
+
+    def normalize_counter(match):
+        number, counter = match.groups()
+        parsed = value(number) if number else None
+        return match.group(0) if parsed is None else f"{parsed}{counter}"
+
+    text = NUMBER.sub(normalize_counter, text)
+    text = DIGIT_BIG.sub(lambda m: str(sino_value(m.group(1))), text)
+    text = STANDALONE.sub(lambda m: str(UNITS[m.group(1)]), text)
+    return re.sub(r"(?<=\d),(?=\d{3})", "", text)
+
+
+def grouped(n):
+    """72만, 2만 5000, 1억 5000만: Korean grouping by 만."""
+    parts = [(n // 10**8, "억"), (n // 10**4 % 10**4, "만"), (n % 10**4, "")]
+    return " ".join(f"{v}{u}" for v, u in parts if v)
+
+
+def style(written, spoken):
+    """The target text for one annotated (written)/(spoken) pair."""
+    written, spoken = written.strip(), spoken.strip()
+    m = re.match(rf"({NATIVE})(?:\s?({COUNTER}))?", spoken)
+    if (
+        m
+        and m.group(1)
+        and m.group(2) != "시"
+        and (native_value(m.group(1)) or 99) <= 10
+        and (m.group(2) or not spoken[m.end() :].strip())
+    ):
+        return spoken
+    d = re.match(r"(\d[\d,]*)(.*)", written)
+    if d and re.search("[만억]", spoken) and int(d.group(1).replace(",", "")) >= 10**4:
+        number, rest = grouped(int(d.group(1).replace(",", ""))), d.group(2)
+        # 72만 원 but 2만 5000원: a counter after a Hangul unit is spaced, after a digit it is not.
+        return number + (
+            " " + rest.lstrip()
+            if number[-1] in "만억" and re.match(r"\s?[가-힣]", rest)
+            else rest.lstrip()
+        )
+    return written
