@@ -21,6 +21,7 @@ from typing import Any
 DEFAULT_MAX_ENTRIES = 4096
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_TTL_SECONDS = 24.0 * 60.0 * 60.0
+DEFAULT_MAX_RESTORE_BYTES_PER_REQUEST = 4 * 1024 * 1024
 
 
 class ReasoningReplayCache:
@@ -99,11 +100,14 @@ class ReasoningReplayCache:
         *,
         user_hash: str,
         model_name: str,
+        max_restore_bytes: int = DEFAULT_MAX_RESTORE_BYTES_PER_REQUEST,
     ) -> int:
         """Restore placeholder or missing `reasoning_content` on assistant tool-call turns."""
         if not isinstance(messages, list):
             return 0
         restored = 0
+        restored_bytes = 0
+        seen_ids: set[str] = set()
         for msg in messages:
             if not isinstance(msg, dict) or msg.get("role") != "assistant":
                 continue
@@ -120,13 +124,19 @@ class ReasoningReplayCache:
                 if not isinstance(tc, dict):
                     continue
                 tc_id = tc.get("id")
-                if not isinstance(tc_id, str) or not tc_id:
+                if not isinstance(tc_id, str) or not tc_id or tc_id in seen_ids:
                     continue
+                seen_ids.add(tc_id)
                 text = self.lookup(user_hash, model_name, tc_id)
                 if text:
                     recalled.append(text)
             if recalled:
-                msg["reasoning_content"] = "\n".join(dict.fromkeys(recalled))
+                merged = "\n".join(dict.fromkeys(recalled))
+                merged_bytes = len(merged.encode("utf-8"))
+                if restored_bytes + merged_bytes > max_restore_bytes:
+                    break
+                msg["reasoning_content"] = merged
+                restored_bytes += merged_bytes
                 restored += 1
         return restored
 

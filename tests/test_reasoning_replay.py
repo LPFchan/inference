@@ -16,6 +16,7 @@ class ReasoningReplayCacheTests(unittest.TestCase):
         cache = ReasoningReplayCache()
         raw = "  step 1\nstep 2  "
         cache.remember("u1", "DeepSeek-V4.1-Flash-1214", ["call_a", "call_b"], raw)
+        cache.remember("u1", "DeepSeek-V4.1-Flash-1214", ["call_c"], raw)
 
         messages = [
             {"role": "user", "content": "hi"},
@@ -32,7 +33,7 @@ class ReasoningReplayCacheTests(unittest.TestCase):
             {
                 "role": "assistant",
                 "tool_calls": [
-                    {"id": "call_a", "type": "function", "function": {"name": "exec", "arguments": "{}"}},
+                    {"id": "call_c", "type": "function", "function": {"name": "exec", "arguments": "{}"}},
                 ],
             },
         ]
@@ -42,6 +43,25 @@ class ReasoningReplayCacheTests(unittest.TestCase):
         # Parallel tool calls share one reasoning block and must not duplicate it.
         self.assertEqual(messages[1]["reasoning_content"], raw)
         self.assertEqual(messages[4]["reasoning_content"], raw)
+
+    def test_caps_repeated_ids_and_total_restored_bytes_per_request(self):
+        cache = ReasoningReplayCache()
+        cache.remember("u1", "m1", ["call_1"], "a" * 100)
+        cache.remember("u1", "m1", ["call_2"], "b" * 100)
+
+        messages = [
+            {"role": "assistant", "reasoning_content": " ", "tool_calls": [{"id": "call_1"}]},
+            # Duplicate tool_call_id in the same request must not amplify payload size.
+            {"role": "assistant", "reasoning_content": " ", "tool_calls": [{"id": "call_1"}]},
+            # Second distinct id would exceed max_restore_bytes=150.
+            {"role": "assistant", "reasoning_content": " ", "tool_calls": [{"id": "call_2"}]},
+        ]
+
+        restored = cache.restore_messages(messages, user_hash="u1", model_name="m1", max_restore_bytes=150)
+        self.assertEqual(restored, 1)
+        self.assertEqual(messages[0]["reasoning_content"], "a" * 100)
+        self.assertEqual(messages[1]["reasoning_content"], " ")
+        self.assertEqual(messages[2]["reasoning_content"], " ")
 
     def test_preserves_existing_reasoning_and_unknown_placeholders(self):
         cache = ReasoningReplayCache()
