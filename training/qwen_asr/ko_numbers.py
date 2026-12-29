@@ -1,7 +1,6 @@
 """Korean number rules for the v011 training targets and diagnostic gates (DEC-20261101-003).
 
-Preserve the original experiment's heuristics for comparable scores. Apply canonical()
-to both sides of a Korean diagnostic comparison only. It can collapse non-numbers
+Apply canonical() to both sides of a Korean diagnostic comparison only. It can collapse non-numbers
 such as 이번 to 2번. Keep it out of primary FLEURS scoring and subtitle rendering.
 
 style() resolves an annotated (written)/(spoken) pair the usual Korean way: native counts up to
@@ -66,15 +65,20 @@ COUNTERS = sorted(
     reverse=True,
 )
 COUNTER = "|".join(COUNTERS)
-NATIVE = (
-    f"(?:{'|'.join(sorted(TENS, key=len, reverse=True))})?"
-    f"(?:{'|'.join(sorted(UNITS, key=len, reverse=True))})?"
-)
-CHUNK = rf"(?:\d[\d,]*|[{''.join(SINO)}{''.join(SMALL)}{''.join(BIG)}]+)"
-SINO_EXPR = rf"{CHUNK}(?:(?<=[만억조])\s?{CHUNK})*"
+NATIVE_TENS = "|".join(sorted(TENS, key=len, reverse=True))
+NATIVE_UNITS = "|".join(sorted(UNITS, key=len, reverse=True))
+# An empty native form would let the counter 일 consume the start of 일억.
+NATIVE = rf"(?:(?:{NATIVE_TENS})(?:{NATIVE_UNITS})?|(?:{NATIVE_UNITS}))"
+# A chunk can mix digits and units (5천). Only spaces after large units
+# split a number into chunks, as in 1억 5천만.
+CHUNK = rf"(?:[\d{''.join(SINO)}{''.join(SMALL)}{''.join(BIG)}]|(?<=\d),(?=\d))+"
+SINO_EXPR = rf"{CHUNK}(?:(?<=[만억조])\s{CHUNK})*"
 NUMBER = re.compile(rf"(?<![가-힣\d])({NATIVE}|{SINO_EXPR})\s?({COUNTER})")
 STANDALONE = re.compile(r"(?<![가-힣\d])(하나|둘|셋|넷)(?![가-힣])")
-DIGIT_BIG = re.compile(r"(?<![\d,])(\d[\d,]*\s?[만억조](?:\s?\d[\d,]*\s?[만억조]?)*)")
+DIGIT_TAIL = r"(?:[\d십백천만억조]|(?<=\d),(?=\d))*"
+DIGIT_BIG = re.compile(
+    rf"(?<![\d,])(\d[\d,]*\s?[만억조]{DIGIT_TAIL}(?:\s\d{DIGIT_TAIL})*)"
+)
 
 
 def native_value(word):
@@ -122,7 +126,7 @@ def canonical(text):
 
     def normalize_counter(match):
         number, counter = match.groups()
-        parsed = value(number) if number else None
+        parsed = value(number)
         return match.group(0) if parsed is None else f"{parsed}{counter}"
 
     text = NUMBER.sub(normalize_counter, text)

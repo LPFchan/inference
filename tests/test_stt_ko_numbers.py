@@ -51,6 +51,22 @@ def test_equivalent_counter_spellings():
         )
 
 
+def test_sino_one_and_mixed_amounts():
+    for text, expected in [
+        ("일 분", "1분"),
+        ("일 년", "1년"),
+        ("일 원", "1원"),
+        ("일억 원", "100000000원"),
+        ("2만 5천원", "25000원"),
+        ("2만5천 원", "25000원"),
+        ("1억 5천만 원", "150000000원"),
+        ("삼천200원", "3200원"),
+        ("1억 5천만", "150000000"),
+        ("1억 5천만, 그리고", "150000000, 그리고"),
+    ]:
+        assert canonical(text) == expected
+
+
 def test_ordinary_words():
     for text in [
         "한국 사람",
