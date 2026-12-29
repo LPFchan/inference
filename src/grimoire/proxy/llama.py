@@ -11,6 +11,10 @@ from grimoire import config
 from grimoire.chat_template import apply_chat_template_kwargs
 from grimoire.proxy import anthropic
 from grimoire.proxy.client import get_proxy_client, send_while_connected
+from grimoire.proxy.reasoning_replay import (
+    ReasoningTurnRecorder,
+    reasoning_replay_cache as default_reasoning_replay_cache,
+)
 from grimoire.proxy.sse import record_response_stream
 from grimoire.proxy.streaming import (
     SSE_LINE_PREFIXES,
@@ -155,7 +159,9 @@ def _apply_model_logit_bias(payload, model_cfg):
     return payload
 
 
-def _normalize_response_payload(data, model_name, seen_tool_call_ids=None):
+def _normalize_response_payload(
+    data, model_name, seen_tool_call_ids=None, reasoning_recorder=None
+):
     """Rewrite echoed backend model ids and normalize response fields in place.
 
     Returns True when `data` was modified.
@@ -194,24 +200,32 @@ def _normalize_response_payload(data, model_name, seen_tool_call_ids=None):
                 if isinstance(reasoning, str) and reasoning and not obj.get("reasoning_content"):
                     obj["reasoning_content"] = reasoning
                     changed = True
-                if field == "delta" and seen_tool_call_ids is not None:
-                    tool_calls = obj.get("tool_calls")
-                    if isinstance(tool_calls, list):
-                        for t_idx, tc in enumerate(tool_calls):
-                            if not isinstance(tc, dict):
+                if reasoning_recorder is not None:
+                    rc = obj.get("reasoning_content")
+                    if isinstance(rc, str) and rc:
+                        reasoning_recorder.add_reasoning(choice_idx, rc)
+                tool_calls = obj.get("tool_calls")
+                if isinstance(tool_calls, list):
+                    for t_idx, tc in enumerate(tool_calls):
+                        if not isinstance(tc, dict):
+                            continue
+                        tc_id = tc.get("id")
+                        if not isinstance(tc_id, str) or not tc_id:
+                            continue
+                        tc_slot = tc.get("index", t_idx)
+                        if field == "delta" and seen_tool_call_ids is not None:
+                            key = (choice_idx, tc_slot)
+                            if seen_tool_call_ids.get(key) == tc_id:
+                                del tc["id"]
+                                changed = True
                                 continue
-                            tc_id = tc.get("id")
-                            if isinstance(tc_id, str) and tc_id:
-                                key = (choice_idx, tc.get("index", t_idx))
-                                if seen_tool_call_ids.get(key) == tc_id:
-                                    del tc["id"]
-                                    changed = True
-                                else:
-                                    seen_tool_call_ids[key] = tc_id
+                            seen_tool_call_ids[key] = tc_id
+                        if reasoning_recorder is not None:
+                            reasoning_recorder.add_tool_call_id(choice_idx, tc_slot, tc_id)
     return changed
 
 
-def _rewrite_sse_line(line, model_name, seen_tool_call_ids=None):
+def _rewrite_sse_line(line, model_name, seen_tool_call_ids=None, reasoning_recorder=None):
     body = extract_sse_data(line)
     if body is None:
         return line
@@ -225,12 +239,14 @@ def _rewrite_sse_line(line, model_name, seen_tool_call_ids=None):
         data = json.loads(body)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return line
-    if isinstance(data, dict) and _normalize_response_payload(data, model_name, seen_tool_call_ids):
+    if isinstance(data, dict) and _normalize_response_payload(
+        data, model_name, seen_tool_call_ids, reasoning_recorder
+    ):
         return b"data: " + json.dumps(data).encode() + eol
     return line
 
 
-def _rewrite_chunk_model(chunk, model_name):
+def _rewrite_chunk_model(chunk, model_name, reasoning_recorder=None):
     """Normalize one response chunk (SSE event(s) or whole JSON body).
 
     Rewrites echoed backend model ids back to the public alias, aliases
@@ -243,7 +259,7 @@ def _rewrite_chunk_model(chunk, model_name):
     if stripped.startswith(b"data:"):
         seen_tool_call_ids = {}
         parts = [
-            _rewrite_sse_line(line, model_name, seen_tool_call_ids)
+            _rewrite_sse_line(line, model_name, seen_tool_call_ids, reasoning_recorder)
             for line in chunk.splitlines(keepends=True)
         ]
         return b"".join(parts)
@@ -251,51 +267,61 @@ def _rewrite_chunk_model(chunk, model_name):
         data = json.loads(chunk)
     except (json.JSONDecodeError, UnicodeDecodeError):
         return chunk
-    if isinstance(data, dict) and _normalize_response_payload(data, model_name):
+    if isinstance(data, dict) and _normalize_response_payload(
+        data, model_name, reasoning_recorder=reasoning_recorder
+    ):
         return json.dumps(data).encode()
     return chunk
 
 
-async def _rewrite_stream_model(stream, model_name):
+async def _rewrite_stream_model(stream, model_name, reasoning_recorder=None):
     """Yield response chunks with model ids and vLLM response fields normalized."""
     buf = SSELineBuffer(keepends=True)
     is_sse = None
     seen_tool_call_ids = {}
 
-    async for chunk in stream:
-        if not chunk:
-            continue
-        if is_sse is True:
-            lines = buf.feed(chunk)
-            if lines:
-                yield b"".join(
-                    _rewrite_sse_line(line, model_name, seen_tool_call_ids) for line in lines
-                )
-            continue
-
-        buf.append_raw(chunk)
-        if is_sse is None:
-            stripped = buf.raw_bytes().lstrip()
-            if not stripped:
+    try:
+        async for chunk in stream:
+            if not chunk:
                 continue
-            if stripped.startswith(SSE_LINE_PREFIXES):
-                is_sse = True
-                lines = buf.drain_lines()
+            if is_sse is True:
+                lines = buf.feed(chunk)
                 if lines:
                     yield b"".join(
-                        _rewrite_sse_line(line, model_name, seen_tool_call_ids) for line in lines
+                        _rewrite_sse_line(line, model_name, seen_tool_call_ids, reasoning_recorder)
+                        for line in lines
                     )
-            elif any(p.startswith(stripped) for p in SSE_LINE_PREFIXES):
                 continue
-            else:
-                is_sse = False
 
-    rest = buf.flush()
-    if rest:
-        if is_sse:
-            yield _rewrite_sse_line(rest, model_name, seen_tool_call_ids)
-        else:
-            yield _rewrite_chunk_model(rest, model_name)
+            buf.append_raw(chunk)
+            if is_sse is None:
+                stripped = buf.raw_bytes().lstrip()
+                if not stripped:
+                    continue
+                if stripped.startswith(SSE_LINE_PREFIXES):
+                    is_sse = True
+                    lines = buf.drain_lines()
+                    if lines:
+                        yield b"".join(
+                            _rewrite_sse_line(
+                                line, model_name, seen_tool_call_ids, reasoning_recorder
+                            )
+                            for line in lines
+                        )
+                elif any(p.startswith(stripped) for p in SSE_LINE_PREFIXES):
+                    continue
+                else:
+                    is_sse = False
+
+        rest = buf.flush()
+        if rest:
+            if is_sse:
+                yield _rewrite_sse_line(rest, model_name, seen_tool_call_ids, reasoning_recorder)
+            else:
+                yield _rewrite_chunk_model(rest, model_name, reasoning_recorder)
+    finally:
+        if reasoning_recorder is not None:
+            reasoning_recorder.commit()
 
 
 async def _proxy_chat(
@@ -313,6 +339,7 @@ async def _proxy_chat(
     reg=None,
     usage_store=None,
     plugins=None,
+    reasoning_cache=None,
 ):
     """Forward a chat request, tracking inflight/KV slot/upstream in a single lifecycle.
 
@@ -324,6 +351,10 @@ async def _proxy_chat(
     del history_conversation_id
     active_registry = reg if reg is not None else registry
     active_plugins = plugins if plugins is not None else plugin_manager
+    active_reasoning_cache = (
+        reasoning_cache if reasoning_cache is not None else default_reasoning_replay_cache
+    )
+    reasoning_scope_user = user_hash or ""
 
     active.inflight = getattr(active, "inflight", 0) + 1
     slot_guard = None
@@ -349,6 +380,12 @@ async def _proxy_chat(
         backend_model_id = await active.get_backend_model_id()
         payload["model"] = backend_model_id
         claude = anthropic.is_anthropic(active_cfg)
+        if not claude:
+            active_reasoning_cache.restore_messages(
+                payload.get("messages"),
+                user_hash=reasoning_scope_user,
+                model_name=requested_name,
+            )
         url = _active_backend_url(active, "v1/messages" if claude else "v1/chat/completions")
         headers = _remote_headers(active, request, user_hash)
         validated_conversation_id = conversation_id if isinstance(conversation_id, str) else None
@@ -423,7 +460,16 @@ async def _proxy_chat(
         else:
             aliases = model_cfg.get("aliases") or ()
             response_name = requested_model if requested_model in aliases else requested_name
-        stream = _rewrite_stream_model(stream, response_name)
+        reasoning_recorder = (
+            ReasoningTurnRecorder(
+                active_reasoning_cache,
+                user_hash=reasoning_scope_user,
+                model_name=requested_name,
+            )
+            if not claude and upstream.status_code == 200
+            else None
+        )
+        stream = _rewrite_stream_model(stream, response_name, reasoning_recorder)
         if user_hash:
             stream = record_response_stream(
                 stream,
