@@ -74,7 +74,7 @@ costs 530 bytes per token per rank, 2.07 GiB on each Spark. The six
 requests together can use at most 2.4M tokens. The remaining pages can
 hold conversation prefixes for later turns.
 
-Both ranks use `tensorfold-dsv41:mia152-3ca56428d6ce` (previous: `mia152-68ee2a2acbfd`) with the
+Both ranks use `tensorfold-dsv41:mia152-1ec5015781f3` (previous: `mia152-3ca56428d6ce`) with the
 [resident loader](resident/README.md). Changing a compatible image keeps
 the sealed weights on each Spark. The new processes start with empty KV
 state. The first start on a machine still reads the prepared weights.
@@ -84,9 +84,9 @@ Set these variables **on both ranks** in addition to the split settings.
 | Variable | Value | Purpose |
 | --- | ---: | --- |
 | `TF_DSV41_EX_STACKS` | `1` | Reuse the loaded expert weights. Saves 0.55 GiB per rank. |
-| `TF_DSV41_PREFILL_ROWS` | `1024` | Use 1,024-token prefill segments with the corresponding ring kernels. The patched EXL3 TP2 path sizes expert scratch for 512 rows. |
+| `TF_DSV41_PREFILL_ROWS` | `2048` | Use 2,048-token prefill segments with the `RING=4096` kernels. |
 | `TF_DSV41_PREFILL_PIECES` | `1` | Admit other requests between prefill pieces. |
-| `TF_DSV41_PREFILL_DECODE_ROWS` | `512` | Default cap on rows per round when a stream is decoding. |
+| `TF_DSV41_PREFILL_DECODE_ROWS` | `2048` | Keep full 2,048-row prefill pieces while another stream decodes (overrides the 512-row default). |
 | `TF_SSE_PACE` | `1` | Smooth ordinary text bursts with a 35 ms maximum hold per burst. |
 | `TF_DSV41_GRAPHS_MAX` | `24` | Limit the CUDA graph cache. |
 | `TF_DSV41_PROGRAMS_MAX` | `64` | Limit the host program cache. |
@@ -144,7 +144,14 @@ Grimoire then uses the hosted fallback.
 
 ### Verification on the two Sparks
 
-These checks ran with four slots and an idle limit of eight.
+On 2026-12-29, `mia152-1ec5015781f3` (`TF_DSV41_PREFILL_ROWS=2048`, `TF_DSV41_PREFILL_DECODE_ROWS=2048`, Blackwell SM121 PTX `mx_load` and `_dsfp4_rows` kernels, `pf2048-ptxmx` assets) cold-booted in 158 s reading all 44 prepared files per rank (0 built, 0 written). Boot estimates were **5.40 GiB** worst serving on spark2 (`7.94 GiB` idle, `5.46 GiB` floor under multi-slot 301k+267k+167k load) and **7.18 GiB** on spark1 (`9.74 GiB` idle, `7.85 GiB` under load), clearing both the 4.0 GiB hard floor and 5.0 GiB target.
+
+- Idle-GB10 bit-exactness checks passed: `check_mxfp4.py` (`rtol=0, atol=0` for ratios 1 and 2), `check_dsfp4.py` (all 65,024 finite E2M1×E4M3 pairs + BF16 tails bit-for-bit including signed zero), and `check_nvfp4.py` (9,159 rows + both gather paths).
+- GB10 microbenchmark of `_stream_rb2` (2,048 query rows at 300k context) dropped from **296.36 ms** (`dfeda15c7b26`) to **148.80 ms** (`f2aab1860080`, 1.99× faster).
+- Live cold prefill: 33k needle retrieval `AZURE-5803` at **2,525 tok/s** avg (2,817 tok/s early); 156.8k cold alone at **2,026 tok/s** avg (76.4 s); 267k needle retrieval `TEAL-7821` passed; 301.2k cold while other slots decoded finished in **186.1 s** (**1,540 tok/s** avg, 1,812 → 1,326 tok/s, vs 978 tok/s avg / 295.3 s for 289k on the prior 1,024-row build).
+- Gateway smoke tests on `DeepSeek-V4.1-Flash-1214`, alias `DeepSeek-V4.1-Flash-1017`, and tool calling passed.
+
+Earlier checks below ran with four slots and an idle limit of eight.
 
 These checks ran on `mia152-7bb86fcebe1f` on 2026-12-23. The cold
 switch from `mia14d` took 189.6 s from stop to health. Each rank read all
@@ -293,19 +300,24 @@ into a 68-byte record. Use a fresh directory for each build.
 3. Build the native planner with `zig build dsv41-assets` in the
    runtime tree. For each `TF_TP_RANK` run
    `tf-dsv41-assets aot-needs sigs.json needs-r$TF_TP_RANK.json`
-   with the split serving settings and original signatures. Both ranks
-   enumerated 291,242 programs with 128 kernel signatures.
+   with the split serving settings (`TF_DSV41_PREFILL_ROWS=2048`) and original
+   signatures. Both ranks enumerated 348,080 programs with 128 kernel signatures.
 4. Apply [index.patch](index.patch) to the original Triton reference
-   `c4646171`. Use `triton-tools-c2ff5c72` and SM121. Run
-   [check_mxfp4.py](check_mxfp4.py) with the patched Python sources and
-   `dsv41_zig_triton` on the import path on an idle Spark. Check the
-   packed bytes, paged stores, decoded keys, rotated queries, scores and
-   top 512 selections against the reference.
-5. Build 29 index variants, three additional window variants for
-   `RING=2048` and 27 main-cache variants. The latter cover 18
-   normalizers, four stores and five attention kernels. The two
-   plans require 128 signatures. The assembled manifest has 131
-   entries including three retained window variants.
+   `c4646171`. It implements MXFP4 index storage (`mx_load` uses contiguous
+   64-byte loads, a single 32-bit scale load, and Blackwell SM121 PTX
+   `cvt.rn.f16x2.e2m1x2` / `cvt.rn.bf16x2.f32`) and split NVFP4 prefill
+   attention (`_dsfp4_rows` uses SM121 PTX `cvt.rn.f16x2.e2m1x2` and
+   `cvt.rn.f16x2.e4m3x2`). Use `triton-tools-c2ff5c72` and SM121. Run
+   [check_mxfp4.py](check_mxfp4.py) and [check_dsfp4.py](check_dsfp4.py) with
+   the patched Python sources and `dsv41_zig_triton` on the import path on an
+   idle Spark. Check the packed bytes, paged stores, decoded keys, rotated
+   queries, scores, top 512 selections and all 65,024 finite E2M1×E4M3 pairs
+   against the references.
+5. Build 29 index variants and 27 main-cache variants (18 normalizers, four
+   stores and five `RING=4096` attention kernels) for `PREFILL_ROWS=2048`,
+   yielding 128 assembled manifest entries (`max shared = 98,304 B`). For
+   `PREFILL_ROWS=1024`, [index_assets.py](index_assets.py) also plans three
+   `RING=2048` window variants (131 entries total).
 
 Use [index_assets.py](index_assets.py) with absolute paths. Set `BASE` to
 the original split FP8 assets, `PLANS` to the directory with the two new
@@ -315,7 +327,7 @@ the recipe image. No GPU is required for the compilation.
 
 ```sh
 python3 index_assets.py plan "$BASE" "$PLANS" "$WORK"
-for name in index ring main; do
+for name in index main; do # add `ring` when planning RING=2048 (PREFILL_ROWS=1024)
   python3 "$TOOLS/triton_fill.py" compile --py "$REF/src" \
     --options "$TOOLS/dsv41_triton_options.json" --arch 121 \
     --needs "$WORK/$name.json" --out "$WORK/$name"
@@ -336,8 +348,9 @@ rotations, ties, group closure, padding and noncontiguous page tables.
 python3 check_nvfp4.py "$WORK/assets/aot" "$FATBINS/dsv41_kvsplit.fatbin"
 ```
 
-The verified manifest SHA-256 is
-`33fac79f34bc61303d3772d242a229af114c8e94b565a9316848158a3749e835`.
+The verified `pf2048-ptxmx` manifest SHA-256 is
+`098fc2c98d5a8e6412ff06622c00df747a684532024f9cb9e48df1998791aaa4` (previous
+`pf1024-fourmx`: `33fac79f34bc61303d3772d242a229af114c8e94b565a9316848158a3749e835`).
 The image checks this digest before starting either rank. For a different
 build, verify the new manifest and set `AOT_SHA` to its digest in a fresh
 Dockerfile before deriving the new image tag.

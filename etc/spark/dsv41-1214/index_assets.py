@@ -18,7 +18,7 @@ def plans(directory):
     kernels = []
     for rank in (0, 1):
         plan = json.loads((directory / f"needs-r{rank}.json").read_bytes())
-        require(plan["limit"] == 524288 and plan["slots"] == 4, "unexpected plan dimensions")
+        require(plan["limit"] == 524288 and plan["slots"] in (4, 6, 8, 12), "unexpected plan dimensions")
         for item in plan["kernels"]:
             if item not in kernels:
                 kernels.append(item)
@@ -30,8 +30,15 @@ def signature(kernel):
     return json.dumps({k: v for k, v in kernel.items() if k != "launches"}, sort_keys=True)
 
 
+def ring_size_of(plan):
+    rings = {k["consts"]["RING"] for k in plan["kernels"] if k["fn"] in ("_kv_store", "_fused") and k["consts"]["RING"] >= 2048}
+    require(rings in ({2048}, {4096}), f"unexpected RING set: {rings}")
+    return next(iter(rings))
+
+
 def selections(base, current):
     before, after = plans(base), plans(current)
+    ring_size = ring_size_of(after)
     packed = []
     for item in before["kernels"]:
         c = item["consts"]
@@ -52,20 +59,23 @@ def selections(base, current):
             for name in ("v_stride", "s_stride"):
                 require(prior["runtime"][name]["div16"] and c["PSH"] > 0, "unexpected split store")
                 prior["runtime"][name]["div16"] = False
-        if fn in ("_kv_store", "_fused") and c["RING"] == 2048:
+        if ring_size == 2048 and fn in ("_kv_store", "_fused") and c["RING"] == 2048:
             prior["consts"]["RING"] = 4096
             if not c.get("COMP"):
                 ring.append(item)
         require(signature(prior) in previous, f"unknown kernel signature for {fn}")
-    require((len(packed), len(ring), len(main)) == (29, 3, 27), "unexpected kernel sets")
-    return {"index": dict(before, kernels=packed),
-            "ring": dict(after, kernels=sorted(ring, key=signature)),
-            "main": dict(after, kernels=main)}
+    expected_ring = 3 if ring_size == 2048 else 0
+    require((len(packed), len(ring), len(main)) == (29, expected_ring, 27),
+            f"unexpected kernel sets: {(len(packed), len(ring), len(main))}")
+    out = {"index": dict(before, kernels=packed), "main": dict(after, kernels=main)}
+    if ring:
+        out["ring"] = dict(after, kernels=sorted(ring, key=signature))
+    return out
 
 
 def plan_build(base, current, work):
     inputs = selections(base, current)
-    work.mkdir()
+    work.mkdir(exist_ok=True)
     for name, plan in inputs.items():
         (work / f"{name}.json").write_text(json.dumps(plan, indent=1 if name == "ring" else None))
 
@@ -81,11 +91,14 @@ def packed_index(k):
 
 def assemble(base, current, work):
     """Use a new tree. Even though the Triton signature is unchanged, the index stride has changed."""
-    for name, plan in selections(base, current).items():
+    selected = selections(base, current)
+    ring_size = ring_size_of(plans(current))
+    group_names = tuple(selected.keys())
+    for name, plan in selected.items():
         require(plan == json.loads((work / f"{name}.json").read_bytes()), "compile inputs have changed")
     manifest = json.loads((base / "aot/aot.json").read_bytes())
     groups = {name: json.loads((work / name / "aot.json").read_bytes())["kernels"]
-              for name in ("index", "ring", "main")}
+              for name in group_names}
     retained, expected = [], []
     expected_index = []
     for k in manifest["kernels"]:
@@ -105,7 +118,7 @@ def assemble(base, current, work):
                 if v["name"] in ("v_stride", "s_stride"):
                     require(not v["div16"], "unexpected original store alignment")
                     v["div16"] = True
-        if fn in ("_kv_store", "_fused") and c["RING"]["int"] == 4096:
+        if ring_size == 2048 and fn in ("_kv_store", "_fused") and c["RING"]["int"] == 4096:
             new["consts"]["RING"]["int"] = 2048
         elif not (fused or store or fn == "_pool_norm"):
             continue
@@ -113,15 +126,19 @@ def assemble(base, current, work):
     require(len(retained) == 72, "unexpected original assets")
     require(set(map(compiled_key, expected_index)) == set(map(compiled_key, groups["index"])),
             "index ABI changed")
-    require(set(map(compiled_key, expected)) == set(map(compiled_key, groups["main"] + groups["ring"])),
+    main_and_ring = groups["main"] + groups.get("ring", [])
+    require(set(map(compiled_key, expected)) == set(map(compiled_key, main_and_ring)),
             "incompatible store or prefill ABI")
     previous = {k["hash"] for k in manifest["kernels"]}
     manifest["kernels"] = retained.copy()
     for name, kernels in groups.items():
         require(not any(k["hash"] in previous for k in kernels), f"stale {name} kernel")
+        for k in kernels:
+            require(k["shared"] <= 101376, f"{k['name']} exceeds SM121 shared memory: {k['shared']}")
         manifest["kernels"].extend(kernels)
-    require(len(manifest["kernels"]) == len(set(map(compiled_key, manifest["kernels"]))) == 131,
-            "missing or duplicate signature")
+    expected_total = 131 if ring_size == 2048 else 128
+    require(len(manifest["kernels"]) == len(set(map(compiled_key, manifest["kernels"]))) == expected_total,
+            f"missing or duplicate signature: {len(manifest['kernels'])} != {expected_total}")
 
     out = work / "assets"
     require(not out.resolve().is_relative_to(base.resolve()), "cannot stage under original assets")
