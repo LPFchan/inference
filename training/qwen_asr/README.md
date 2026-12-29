@@ -349,6 +349,16 @@ takes the reference's word breaks, so spacing alone never counts as an error.
 recipe's two seeds pool their errors per clip, and every gate, including the
 paired bootstrap, runs on the pooled errors.
 
+For the [v011 Korean number experiment](../../records/decisions/DEC-20261101-003-qwen-asr-korean-number-style.md),
+`ko_numbers.style(written, spoken)` selects the target for an annotated pair.
+Apply `ko_numbers.canonical(text)` to **both** sides of a diagnostic comparison
+before scoring. It treats 두 명 and 2명 as equivalent and can also rewrite
+ordinary words such as 이번. This version corrects numbers starting with
+일, mixed amounts such as 2만 5천원 and decimals such as 1.5만 원. It also
+preserves digit sequences and leading zeros (영일공 호 → 010호). Diagnostic
+scores for these cases can differ from v011. The primary FLEURS scorer
+remains unchanged.
+
 ### External probe
 
 `evaluate --external PROBE.jsonl` transcribes a frozen external manifest instead
