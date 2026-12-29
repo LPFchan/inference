@@ -10,6 +10,7 @@ hypothesis so that any spelling of the same number before a counter compares equ
 """
 
 import re
+from decimal import Decimal
 
 UNITS = {
     "한": 1,
@@ -71,14 +72,17 @@ NATIVE_UNITS = "|".join(sorted(UNITS, key=len, reverse=True))
 NATIVE = rf"(?:(?:{NATIVE_TENS})(?:{NATIVE_UNITS})?|(?:{NATIVE_UNITS}))"
 # A chunk can mix digits and units (5천). Only spaces after large units
 # split a number into chunks, as in 1억 5천만.
-CHUNK = rf"(?:[\d{''.join(SINO)}{''.join(SMALL)}{''.join(BIG)}]|(?<=\d),(?=\d))+"
+# Consume separators only between digits, keeping sentence punctuation outside.
+DIGITS = r"\d+(?:,\d+)*(?:\.\d+)?"
+CHUNK = rf"(?:[\d{''.join(SINO)}{''.join(SMALL)}{''.join(BIG)}]|(?<=\d)[,.](?=\d)|(?<=\d)\s(?=[만억조]))+"
 SINO_EXPR = rf"{CHUNK}(?:(?<=[만억조])\s{CHUNK})*"
-NUMBER = re.compile(rf"(?<![가-힣\d])({NATIVE}|{SINO_EXPR})\s?({COUNTER})")
+NUMBER = re.compile(rf"(?<![가-힣\d.])({NATIVE}|{SINO_EXPR})\s?({COUNTER})")
 STANDALONE = re.compile(r"(?<![가-힣\d])(하나|둘|셋|넷)(?![가-힣])")
-DIGIT_TAIL = r"(?:[\d십백천만억조]|(?<=\d),(?=\d))*"
+DIGIT_TAIL = r"(?:[\d십백천만억조]|(?<=\d)[,.](?=\d))*"
 DIGIT_BIG = re.compile(
-    rf"(?<![\d,])(\d[\d,]*\s?[만억조]{DIGIT_TAIL}(?:\s\d{DIGIT_TAIL})*)"
+    rf"(?<![\d,.])({DIGITS}\s?[만억조]{DIGIT_TAIL}(?:\s\d{DIGIT_TAIL})*)"
 )
+COEFFICIENT = re.compile(DIGITS)
 
 
 def native_value(word):
@@ -90,16 +94,15 @@ def native_value(word):
 
 def sino_value(expr):
     """Value of digits and Sino-Korean numerals mixed, e.g. 칠십이만, 2만 5000, 1억 5천만; None if not a number."""
-    expr = expr.replace(" ", "").replace(",", "")
+    expr = "".join(expr.split())
     total = section = 0
     num, i = None, 0
     while i < len(expr):
         c = expr[i]
-        if c.isdigit():
-            j = i
-            while j < len(expr) and expr[j].isdigit():
-                j += 1
-            num, i = int(expr[i:j]), j
+        if match := COEFFICIENT.match(expr, i):
+            digits = match.group().replace(",", "")
+            num = Decimal(digits) if "." in digits else int(digits)
+            i = match.end()
             continue
         if c in SINO:
             num = SINO[c]
@@ -107,7 +110,9 @@ def sino_value(expr):
             section += (1 if num is None else num) * SMALL[c]
             num = None
         elif c in BIG:
-            total += ((section + (num or 0)) or 1) * BIG[c]
+            # A bare 만 implies one unit, whereas 0.0만 explicitly means zero.
+            coefficient = 1 if num is None and not section else section + (num or 0)
+            total += coefficient * BIG[c]
             section, num = 0, None
         else:
             return None
@@ -124,13 +129,19 @@ def canonical(text):
     """Every number written before a counter, in digits or Hangul, as digits: 두 명 = 2명, 만 원 = 1만 원 = 10,000원."""
     text = text.replace("시월", "10월").replace("유월", "6월")
 
-    def normalize_counter(match):
-        number, counter = match.groups()
-        parsed = value(number)
-        return match.group(0) if parsed is None else f"{parsed}{counter}"
+    def normalize(match):
+        parsed = value(match[1])
+        if parsed is None:
+            return match[0]
+        digits = (
+            format(parsed.normalize(), "f")
+            if isinstance(parsed, Decimal)
+            else str(parsed)
+        )
+        return digits + (match[2] if match.lastindex == 2 else "")
 
-    text = NUMBER.sub(normalize_counter, text)
-    text = DIGIT_BIG.sub(lambda m: str(sino_value(m.group(1))), text)
+    text = NUMBER.sub(normalize, text)
+    text = DIGIT_BIG.sub(normalize, text)
     text = STANDALONE.sub(lambda m: str(UNITS[m.group(1)]), text)
     return re.sub(r"(?<=\d),(?=\d{3})", "", text)
 

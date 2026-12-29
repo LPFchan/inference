@@ -67,6 +67,25 @@ def test_sino_one_and_mixed_amounts():
         assert canonical(text) == expected
 
 
+def test_decimal_amounts_are_consumed_as_a_whole():
+    for text, expected in [
+        ("1.5만 원", "15000원"),
+        ("1.5 만 원", "15000원"),
+        ("0.05억", "5000000"),
+        ("1억 2.5만 원", "100025000원"),
+        ("1.5만 2천원", "17000원"),
+        ("1.5천 원, 2명", "1500원, 2명"),
+        ("1.00001만 원", "10000.1원"),
+        ("0.0만 원", "0원"),
+        ("3.14초", "3.14초"),
+        ("1,234.5만 원", "12345000원"),
+        (".5만 원", ".5만 원"),
+        ("1.5만 원. 2만 원", "15000원. 20000원"),
+    ]:
+        assert canonical(text) == expected
+    assert canonical("1.5만 원") == canonical("1만 5000원")
+
+
 def test_ordinary_words():
     for text in [
         "한국 사람",
