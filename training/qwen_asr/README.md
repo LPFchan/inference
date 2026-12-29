@@ -354,7 +354,8 @@ For the [v011 Korean number experiment](../../records/decisions/DEC-20261101-003
 Apply `ko_numbers.canonical(text)` to **both** sides of a diagnostic comparison
 before scoring. It treats 두 명 and 2명 as equivalent and can also rewrite
 ordinary words such as 이번. This version corrects numbers starting with
-일, mixed amounts such as 2만 5천원 and decimals such as 1.5만 원. Diagnostic
+일, mixed amounts such as 2만 5천원 and decimals such as 1.5만 원. It also
+preserves digit sequences and leading zeros (영일공 호 → 010호). Diagnostic
 scores for these cases can differ from v011. The primary FLEURS scorer
 remains unchanged.
 

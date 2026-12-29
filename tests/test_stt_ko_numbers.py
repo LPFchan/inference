@@ -67,6 +67,18 @@ def test_sino_one_and_mixed_amounts():
         assert canonical(text) == expected
 
 
+def test_digit_readings_preserve_the_entire_identifier():
+    bus = canonical("이공이 번 버스")
+    assert bus == canonical("202번 버스") == canonical("이백이 번 버스")
+    assert bus != canonical("이 번 버스")
+    assert canonical("일이삼사 번") == "1234번"
+    assert canonical("영일공 호") == canonical("010호") == "010호"
+    assert canonical("영일공 호") != canonical("10호")
+    assert canonical("1이3 번") == "123번"
+    assert canonical("이공이만 원") == "2020000원"
+    assert canonical("일곱 명") == "7명"
+
+
 def test_decimal_amounts_are_consumed_as_a_whole():
     for text, expected in [
         ("1.5만 원", "15000원"),

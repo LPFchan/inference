@@ -39,19 +39,8 @@ TENS = {
     "여든": 80,
     "아흔": 90,
 }
-SINO = {
-    "영": 0,
-    "공": 0,
-    "일": 1,
-    "이": 2,
-    "삼": 3,
-    "사": 4,
-    "오": 5,
-    "육": 6,
-    "칠": 7,
-    "팔": 8,
-    "구": 9,
-}
+SINO = "영공일이삼사오육칠팔구"
+SINO_DIGITS = str.maketrans(SINO, "00123456789")
 SMALL = {"십": 10, "백": 100, "천": 1000}
 BIG = {"만": 10**4, "억": 10**8, "조": 10**12}
 COUNTERS = sorted(
@@ -74,7 +63,7 @@ NATIVE = rf"(?:(?:{NATIVE_TENS})(?:{NATIVE_UNITS})?|(?:{NATIVE_UNITS}))"
 # split a number into chunks, as in 1억 5천만.
 # Consume separators only between digits, keeping sentence punctuation outside.
 DIGITS = r"\d+(?:,\d+)*(?:\.\d+)?"
-CHUNK = rf"(?:[\d{''.join(SINO)}{''.join(SMALL)}{''.join(BIG)}]|(?<=\d)[,.](?=\d)|(?<=\d)\s(?=[만억조]))+"
+CHUNK = rf"(?:[\d{SINO}{''.join(SMALL)}{''.join(BIG)}]|(?<=\d)[,.](?=\d)|(?<=\d)\s(?=[만억조]))+"
 SINO_EXPR = rf"{CHUNK}(?:(?<=[만억조])\s{CHUNK})*"
 NUMBER = re.compile(rf"(?<![가-힣\d.])({NATIVE}|{SINO_EXPR})\s?({COUNTER})")
 STANDALONE = re.compile(r"(?<![가-힣\d])(하나|둘|셋|넷)(?![가-힣])")
@@ -94,7 +83,8 @@ def native_value(word):
 
 def sino_value(expr):
     """Value of digits and Sino-Korean numerals mixed, e.g. 칠십이만, 2만 5000, 1억 5천만; None if not a number."""
-    expr = "".join(expr.split())
+    # Read adjacent digits as a single coefficient, including mixed forms like 1이3.
+    expr = "".join(expr.split()).translate(SINO_DIGITS)
     total = section = 0
     num, i = None, 0
     while i < len(expr):
@@ -104,9 +94,7 @@ def sino_value(expr):
             num = Decimal(digits) if "." in digits else int(digits)
             i = match.end()
             continue
-        if c in SINO:
-            num = SINO[c]
-        elif c in SMALL:
+        if c in SMALL:
             section += (1 if num is None else num) * SMALL[c]
             num = None
         elif c in BIG:
@@ -130,15 +118,17 @@ def canonical(text):
     text = text.replace("시월", "10월").replace("유월", "6월")
 
     def normalize(match):
+        suffix = match[2] if match.lastindex == 2 else ""
+        # Keep leading zeros in identifiers such as 영일공 호 (010호).
+        digits = match[1].translate(SINO_DIGITS)
+        if digits.isdecimal():
+            return digits + suffix
         parsed = value(match[1])
         if parsed is None:
             return match[0]
-        digits = (
-            format(parsed.normalize(), "f")
-            if isinstance(parsed, Decimal)
-            else str(parsed)
-        )
-        return digits + (match[2] if match.lastindex == 2 else "")
+        if isinstance(parsed, Decimal):
+            return format(parsed.normalize(), "f") + suffix
+        return str(parsed) + suffix
 
     text = NUMBER.sub(normalize, text)
     text = DIGIT_BIG.sub(normalize, text)
